@@ -5,6 +5,7 @@ const suite = benchSuite({
   summary: "EVM transaction execution (ETH transfer, storage+log contract, keccak loop, CREATE, SHA256 precompile)",
   srcs: [
     "src/blob_fee.zig",
+    "src/bn254_fast.zig",
     "src/console_log.zig",
     "src/database/state_store.zig",
     "src/evm_backend.zig",

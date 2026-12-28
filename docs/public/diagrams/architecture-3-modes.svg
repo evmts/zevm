@@ -51,7 +51,7 @@
 
   <!-- Top badges -->
   <rect x="816" y="26" width="268" height="32" rx="16" fill="#0f292a" stroke="#14b8a6" stroke-opacity="0.5"/>
-  <text x="950" y="46" text-anchor="middle" class="badge" fill="#5eead4">ZIG 0.15.2 · 0-BYTE LIGHT ISOLATION</text>
+  <text x="950" y="46" text-anchor="middle" class="badge" fill="#5eead4">ZIG 0.17.1 · 0-BYTE LIGHT ISOLATION</text>
 
   <!-- COLUMN 1: FULL NODE -->
   <g transform="translate(36, 94)">

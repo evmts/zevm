@@ -80,10 +80,10 @@ fn anySlotIn(haystack: []const StorageSlotKey, needles: []const StorageSlotKey) 
 
 /// Deduplicated read and write sets of one executed transaction.
 pub const TxAccessSet = struct {
-    accounts_read: std.ArrayListUnmanaged([20]u8) = .empty,
-    accounts_written: std.ArrayListUnmanaged([20]u8) = .empty,
-    storage_read: std.ArrayListUnmanaged(StorageSlotKey) = .empty,
-    storage_written: std.ArrayListUnmanaged(StorageSlotKey) = .empty,
+    accounts_read: std.ArrayList([20]u8) = .empty,
+    accounts_written: std.ArrayList([20]u8) = .empty,
+    storage_read: std.ArrayList(StorageSlotKey) = .empty,
+    storage_written: std.ArrayList(StorageSlotKey) = .empty,
 
     pub fn init() TxAccessSet {
         return .{};
@@ -156,8 +156,8 @@ pub const TxAccessSet = struct {
 /// Keys whose upstream value differs between the old fork block and the new
 /// head. Entries are deduplicated.
 pub const UpstreamStateDiff = struct {
-    changed_accounts: std.ArrayListUnmanaged([20]u8) = .empty,
-    changed_storage: std.ArrayListUnmanaged(StorageSlotKey) = .empty,
+    changed_accounts: std.ArrayList([20]u8) = .empty,
+    changed_storage: std.ArrayList(StorageSlotKey) = .empty,
 
     pub fn init() UpstreamStateDiff {
         return .{};
@@ -193,8 +193,8 @@ pub const LocalTxEntry = struct {
     caller: primitives.Address,
     raw_tx: []u8,
     access_set: TxAccessSet,
-    cached_account_deltas: std.ArrayListUnmanaged(AccountDelta) = .empty,
-    cached_storage_deltas: std.ArrayListUnmanaged(StorageDelta) = .empty,
+    cached_account_deltas: std.ArrayList(AccountDelta) = .empty,
+    cached_storage_deltas: std.ArrayList(StorageDelta) = .empty,
     cached_gas_used: u64,
     cached_status: bool,
     original_block_number: u64,
@@ -248,7 +248,7 @@ pub const RebaseTracker = struct {
     poll_interval_ms: u64 = 1000,
     stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     worker_thread: ?std.Thread = null,
-    local_txs: std.ArrayListUnmanaged(LocalTxEntry) = .empty,
+    local_txs: std.ArrayList(LocalTxEntry) = .empty,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -314,9 +314,9 @@ pub const RebaseTracker = struct {
         old_block: u64,
         new_block: u64,
     ) !UpstreamStateDiff {
-        var accounts: std.ArrayListUnmanaged([20]u8) = .empty;
+        var accounts: std.ArrayList([20]u8) = .empty;
         defer accounts.deinit(allocator);
-        var slots: std.ArrayListUnmanaged(StorageSlotKey) = .empty;
+        var slots: std.ArrayList(StorageSlotKey) = .empty;
         defer slots.deinit(allocator);
 
         const url = blk: {

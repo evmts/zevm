@@ -784,7 +784,7 @@
     {
       "event": "change.updated",
       "flow": "checks/review",
-      "description": "Re-review every updated Change before maintainer merge"
+      "description": "Review each updated Change before merge through GitHub"
     },
     {
       "event": "change.landed",
@@ -796,9 +796,9 @@
     }
   ],
   "github": {
-    "mirror": "push",
+    "mirror": "pull",
     "issues": "two-way",
-    "changes": "land",
+    "changes": "send-upstream",
     "protectedPaths": [
       ".smithers",
       ".agents/uphill",

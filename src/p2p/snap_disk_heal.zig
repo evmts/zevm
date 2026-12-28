@@ -211,17 +211,17 @@ pub fn persistTrieBuiltCheckpoint(
     if (n > 0) try kv.write(ops[0..n], false);
 
     var marker: [33]u8 = undefined;
-    marker[0] = 2; // v2: strict bottom-up parent commitment invariant
+    marker[0] = 3; // v2 single-worker builds could omit missing code and storage.
     marker[1..33].* = root;
     try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = &marker }}, true);
 }
 
-/// Reads the persisted v2 `snap:trie_built` account root if present.
+/// Reads the persisted v3 `snap:trie_built` account root if present.
 pub fn loadTrieBuiltRoot(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?[32]u8 {
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(allocator);
     if (!try kv.get(.meta, trie_built_meta_key, &scratch, allocator)) return null;
-    if (scratch.items.len != 33 or scratch.items[0] != 2) return null;
+    if (scratch.items.len != 33 or scratch.items[0] != 3) return null;
     return scratch.items[1..33].*;
 }
 
@@ -259,14 +259,14 @@ pub const DiskHealer = struct {
     /// Concurrent `GetTrieNodes` batches per round (`1` for tests, up to `16` for Mainnet).
     parallel_fetches: usize = 1,
 
-    frontier: std.ArrayListUnmanaged(Pending) = .empty,
-    inflight_parents: std.ArrayListUnmanaged(InflightParent) = .empty,
-    free_parent_ids: std.ArrayListUnmanaged(u32) = .empty,
+    frontier: std.ArrayList(Pending) = .empty,
+    inflight_parents: std.ArrayList(InflightParent) = .empty,
+    free_parent_ids: std.ArrayList(u32) = .empty,
     pending_storage: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     pending_codes: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     scratch: std.ArrayList(u8) = .empty,
     old_node_scratch: std.ArrayList(u8) = .empty,
-    round_ops: std.ArrayListUnmanaged(kv_mod.Op) = .empty,
+    round_ops: std.ArrayList(kv_mod.Op) = .empty,
     round_arena: ?std.heap.ArenaAllocator = null,
     zero_progress_rounds: u8 = 0,
     persisted_loaded: bool = false,
@@ -477,8 +477,8 @@ pub const DiskHealer = struct {
         mutex: native_io.Mutex = .{},
         work_cond: native_io.Condition = .{},
         done_cond: native_io.Condition = .{},
-        work_queue: std.ArrayListUnmanaged(Pending) = .empty,
-        completed_queue: std.ArrayListUnmanaged(CompletedBatch) = .empty,
+        work_queue: std.ArrayList(Pending) = .empty,
+        completed_queue: std.ArrayList(CompletedBatch) = .empty,
         in_flight: usize = 0,
         shutdown: bool = false,
         fatal_err: ?anyerror = null,
@@ -584,7 +584,7 @@ pub const DiskHealer = struct {
             return .healed;
         }
 
-        var drained = std.ArrayListUnmanaged(CompletedBatch).empty;
+        var drained = std.ArrayList(CompletedBatch).empty;
         defer drained.deinit(self.allocator);
         var reply_map = std.AutoHashMapUnmanaged([32]u8, []const u8).empty;
         defer reply_map.deinit(self.allocator);
@@ -611,7 +611,7 @@ pub const DiskHealer = struct {
                     pipe.work_cond.broadcast();
                     continue;
                 }
-                std.mem.swap(std.ArrayListUnmanaged(CompletedBatch), &drained, &pipe.completed_queue);
+                std.mem.swap(std.ArrayList(CompletedBatch), &drained, &pipe.completed_queue);
             }
 
             var consumed: usize = 0;
@@ -859,7 +859,7 @@ pub const DiskHealer = struct {
         // Build merged `TrieNodePathSet` list matching go-ethereum's `Merge()`:
         // - Account node: `[compact_path]` (len 1)
         // - Storage nodes sharing `account`: `[account_hash, compact_1, compact_2, ...]` (len >= 2)
-        var path_sets = std.ArrayListUnmanaged([]const []const u8).empty;
+        var path_sets = std.ArrayList([]const []const u8).empty;
         var i: usize = 0;
         while (i < batch.len) {
             if (batch[i].account) |ah| {
@@ -1053,7 +1053,7 @@ pub const DiskHealer = struct {
         if (self.pending_codes.count() == 0) return .healed;
 
         // Filter out hashes already present in `.code` before launching network fetches.
-        var queue = std.ArrayListUnmanaged([32]u8).empty;
+        var queue = std.ArrayList([32]u8).empty;
         defer queue.deinit(self.allocator);
         {
             var keys = try self.allocator.alloc([32]u8, self.pending_codes.count());
@@ -1384,7 +1384,7 @@ const TestMockServer = struct {
         defer self.mutex.unlock();
         var backing: std.ArrayList(u8) = .empty;
         errdefer backing.deinit(alloc);
-        var offsets = std.ArrayListUnmanaged(struct { start: usize, len: usize }).empty;
+        var offsets = std.ArrayList(struct { start: usize, len: usize }).empty;
         defer offsets.deinit(alloc);
         var tmp: std.ArrayList(u8) = .empty;
         defer tmp.deinit(alloc);
@@ -1420,7 +1420,7 @@ const TestMockServer = struct {
 
         var backing: std.ArrayList(u8) = .empty;
         errdefer backing.deinit(alloc);
-        var offsets = std.ArrayListUnmanaged(struct { start: usize, len: usize }).empty;
+        var offsets = std.ArrayList(struct { start: usize, len: usize }).empty;
         defer offsets.deinit(alloc);
         var tmp: std.ArrayList(u8) = .empty;
         defer tmp.deinit(alloc);
@@ -1836,4 +1836,18 @@ test "DiskHealer bottom-up commit never masks unhealed subtrees across repivot" 
     // Rebuilding ALL local tries from flat `.accounts` MUST match P2 state_root byte-for-byte!
     const rebuilt = try local_sink.buildLocalTries();
     try std.testing.expectEqualSlices(u8, &p2_root, &rebuilt);
+}
+
+test "single-worker build checkpoint requires verified repair list on resume" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    const kv = mem.backend();
+    const root = @as([32]u8, @splat(1));
+    const legacy = [_]u8{2} ++ root;
+    try kv.write(&.{.{ .column = .meta, .key = trie_built_meta_key, .value = &legacy }}, true);
+    try std.testing.expect(try loadTrieBuiltRoot(a, kv) == null);
+    try persistTrieBuiltCheckpoint(a, kv, root, &.{@as([32]u8, @splat(2))}, &.{@as([32]u8, @splat(3))});
+    try std.testing.expectEqual(root, (try loadTrieBuiltRoot(a, mem.backend())).?);
+    try std.testing.expect(try hasPersistedHealWork(a, mem.backend()));
 }

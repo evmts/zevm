@@ -884,6 +884,11 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
         block3b_bad.hash = primitives.Hash.keccak256(bad_hdr_rlp);
     }
 
+    const tx_a = tx_encoding.transactionHash(block2a.body.transactions[0].raw);
+    const tx_b = tx_encoding.transactionHash(block2b.body.transactions[0].raw);
+    const tx_c = tx_encoding.transactionHash(block3b.body.transactions[0].raw);
+    try std.testing.expect(!std.mem.eql(u8, &tx_a, &tx_b));
+
     const rlp_2b = try encodeTestBlockRlp(allocator, &block2b);
     defer allocator.free(rlp_2b);
     const rlp_3b = try encodeTestBlockRlp(allocator, &block3b);
@@ -939,8 +944,16 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2a, null)).status);
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.setEngineCanonicalHead(block2a.hash)).status);
 
+        const host = rt.full.?;
+        try std.testing.expectEqual(tx_a, host.staged_hashes.lookup(&block2a).?[0]);
+        try std.testing.expectEqual(@as(u64, 2), (try host.node.chain.getTxLocation(tx_a)).?.block_number);
+
         // Stage non-canonical sibling 2B without promoting it.
         try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, (try rt.importEnginePayloadBlock(block2b, null)).status);
+        try std.testing.expect(host.staged_hashes.lookup(&block2a) == null);
+        try std.testing.expectEqual(tx_b, host.staged_hashes.lookup(&block2b).?[0]);
+        try std.testing.expect((try host.node.chain.getTxLocation(tx_b)) == null);
+        try std.testing.expect((try host.node.chain.getTxLocation(tx_a)) != null);
         try std.testing.expectEqual(@as(usize, 0), rt.log_index.logs.items.len);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -1060,9 +1073,127 @@ test "NodeRuntime flat_lsm persisted rewind: newPayload isolation, finality floo
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
+        const host = rt.full.?;
+        try std.testing.expect(host.staged_hashes.lookup(&block3b) == null);
+        try std.testing.expect((try host.node.chain.getTxLocation(tx_a)) == null);
+        try std.testing.expectEqual(@as(u64, 2), (try host.node.chain.getTxLocation(tx_b)).?.block_number);
+        try std.testing.expectEqual(@as(u64, 3), (try host.node.chain.getTxLocation(tx_c)).?.block_number);
         const logs_b = try full_fallback.getLogs(arena.allocator(), &rt, .{ .from_block = 2, .to_block = 3 });
         try std.testing.expectEqual(@as(usize, 2), logs_b.len);
         try std.testing.expectEqualSlices(u8, &topic_bb, &logs_b[0].topics[0]);
         try std.testing.expectEqualSlices(u8, &topic_cc, &logs_b[1].topics[0]);
     }
+}
+
+test "flat_lsm rejects dev snapshots before publishing an unusable handle" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(dir);
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = dir,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+    });
+    defer rt.deinit();
+    const next = rt.next_snapshot_id;
+    try std.testing.expectError(error.ModeUnsupported, rt.snapshot());
+    try std.testing.expectEqual(next, rt.next_snapshot_id);
+    try std.testing.expectEqual(@as(u32, 0), rt.snapshots.count());
+    try std.testing.expectEqual(@as(usize, 0), rt.state.snapshots.items.len);
+    try rt.mineBlocks(1, 12);
+    try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+}
+test "NodeRuntime flat_lsm receipt commitment rejects a bad root and accepts the original block" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(datadir);
+
+    var producer = try runtime_mod.NodeRuntime.init(allocator, .{});
+    defer producer.deinit();
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = datadir,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+    });
+    defer rt.deinit();
+
+    const genesis = (try producer.blockchain.getBlockByNumber(0)).?;
+    producer.base_fee = try block_builder.expectedBaseFeePerGas(&genesis.header);
+    const recipient = genesis_mod.DEV_ACCOUNTS[1].address;
+    for (0..64) |nonce| try submitSignedLegacyCall(allocator, &producer, nonce, recipient, &.{});
+    // The single-call helper updates the pool's base nonce on each submission.
+    try producer.pool.setNonce(genesis_mod.DEV_ACCOUNTS[0].address, 0);
+    try producer.mineBlocks(1, 12);
+    const block = (try producer.blockchain.getBlockByNumber(1)).?;
+    try std.testing.expectEqual(@as(usize, 64), block.body.transactions.len);
+
+    var bad = block;
+    bad.header.receipts_root[0] ^= 1;
+    const encoded = try primitives.BlockHeader.rlpEncode(&bad.header, allocator);
+    defer allocator.free(encoded);
+    bad.hash = primitives.Hash.keccak256(encoded);
+    const rejected = try rt.importEnginePayloadBlock(bad, null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.invalid, rejected.status);
+    try std.testing.expectEqual(@as(u64, 0), rt.head_block_number);
+
+    const staged = try rt.importEnginePayloadBlock(block, null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, staged.status);
+    try std.testing.expectEqual(@as(u64, 0), rt.head_block_number);
+    const promoted = try rt.setEngineCanonicalHead(block.hash);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
+    try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+    try std.testing.expectEqual(block.hash, rt.full.?.node.head_hash);
+}
+
+test "Engine import routes all four system calls through the configured backend" {
+    if (comptime !runtime_full.enabled) return error.SkipZigTest;
+    const fixtures = @import("runtime_full_fixtures_test.zig");
+    const Recorder = struct {
+        targets: [4]primitives.Address = undefined,
+        count: usize = 0,
+
+        fn execute(ctx: ?*anyopaque, alloc: std.mem.Allocator, request: evm_backend.ExecutionRequest) evm_backend.ExecuteError!evm_backend.ExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count < self.targets.len) self.targets[self.count] = request.to orelse return error.EvmInitError;
+            self.count += 1;
+            return evm_backend.default_backend.execute(alloc, request);
+        }
+    };
+    const allocator = std.testing.allocator;
+    // No transactions, so only block-level calls can reach the recorder.
+    const config = hardfork_schedule.chainConfigForHardfork(.OSAKA);
+    var producer = try runtime_mod.NodeRuntime.init(allocator, .{ .hardfork_config = config });
+    defer producer.deinit();
+    const parent = (try producer.blockchain.getBlockByNumber(0)).?;
+    producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent.header);
+    producer.setNextBlockTimestamp(parent.header.timestamp + 12);
+    try producer.mineBlocks(1, 12);
+    const block = (try producer.blockchain.getBlockByNumber(1)).?;
+
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    var recorder = Recorder{};
+    var rt = try runtime_mod.NodeRuntime.init(allocator, .{
+        .datadir = datadir.path,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+        .hardfork_config = config,
+        .evm_backend = .{ .external = .{ .context = &recorder, .execute = Recorder.execute } },
+    });
+    defer rt.deinit();
+    const imported = try rt.importEnginePayloadBlock(block, null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, imported.status);
+    try std.testing.expectEqual(@as(usize, 4), recorder.count);
+    try std.testing.expectEqualDeep([_]primitives.Address{
+        block_builder.BEACON_ROOTS_ADDRESS,
+        block_builder.HISTORY_STORAGE_ADDRESS,
+        block_builder.WITHDRAWAL_REQUESTS_ADDRESS,
+        block_builder.CONSOLIDATION_REQUESTS_ADDRESS,
+    }, recorder.targets);
 }

@@ -60,7 +60,7 @@ pub const Peer = struct {
 };
 
 pub const Table = struct {
-    peers: std.AutoArrayHashMapUnmanaged(PeerId, Peer) = .empty,
+    peers: std.array_hash_map.Auto(PeerId, Peer) = .empty,
     policy: Policy = .{},
 
     pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {

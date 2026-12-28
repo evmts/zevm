@@ -15,6 +15,7 @@ const hardfork_schedule = @import("../../hardfork_schedule.zig");
 const light_heads = @import("../../light_query_head.zig");
 const rpc_parse = @import("../parse.zig");
 const trace_call = @import("trace_call.zig");
+const simulation_inspection = @import("simulation_inspection.zig");
 const runtime_full = @import("../../node/runtime_full.zig");
 const full_fallback = @import("full_chain_fallback.zig");
 
@@ -53,6 +54,7 @@ const TransactionRequest = struct {
     nonce: ?u64 = null,
     chain_id: ?u64 = null,
     tx_type: ?u8 = null,
+    has_access_list: bool = false,
     access_list_addresses: u64 = 0,
     access_list_storage_keys: u64 = 0,
     access_list: []primitives.Transaction.AccessListItem = &.{},
@@ -102,6 +104,8 @@ const ExecutionResult = struct {
 const ExecuteOptions = struct {
     tracer: ?*guillotine_mini.trace.Tracer = null,
     inspector: ?guillotine_mini.Inspector = null,
+    /// Only the upper-bound estimation run borrows this output.
+    estimate_path: ?*bool = null,
     allow_failure: bool = false,
     persist_state: bool = false,
     increment_nonce: bool = false,
@@ -121,6 +125,7 @@ pub const EstimateOptions = struct {
 
 const SimulateOptions = struct {
     trace_transfers: bool = false,
+    zevm_trace: bool = false,
     validation: bool = false,
     return_full_transactions: bool = false,
 };
@@ -220,6 +225,13 @@ const SimulatedTransfer = struct {
     from: primitives.Address,
     to: primitives.Address,
     value: u256,
+};
+
+/// The output list owns bytes. Execution details are values, independent of
+/// both the EVM arena and the consensus receipt.
+const SimulatedOutput = struct {
+    bytes: []u8 = &.{},
+    execution: tx_processor.ExecutionInfo = undefined,
 };
 
 const SimulatedBlockData = struct {
@@ -464,7 +476,7 @@ pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRunti
     const payload = TraceResponse{ .tracer = &tracer, .result = result };
     const json = try std.json.Stringify.valueAlloc(allocator, payload, .{});
     defer allocator.free(json);
-    // Keep numeric token ownership in the returned Value. Zig 0.15 parses
+    // Keep numeric token ownership in the returned Value. Zig parses
     // numbers into scalars without freeing their token allocation otherwise.
     // ResponseEnvelope frees number_string and serializes it as a JSON number.
     return std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{ .allocate = .alloc_always, .parse_numbers = false });
@@ -931,8 +943,10 @@ pub fn handleEthSimulateV1(
         setSimulationRpcErrorStatic(-38026, "too many blocks");
         return error.SimulationRpcError;
     }
+    const request_trace = try optionalBool(payload, "zevmTrace") orelse false;
     const options = SimulateOptions{
         .trace_transfers = try optionalBool(payload, "traceTransfers") orelse false,
+        .zevm_trace = request_trace and block_state_calls.len == 1,
         .validation = try optionalBool(payload, "validation") orelse false,
         .return_full_transactions = try optionalBool(payload, "returnFullTransactions") orelse false,
     };
@@ -941,6 +955,7 @@ pub fn handleEthSimulateV1(
     while (field_it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "blockStateCalls") or
             std.mem.eql(u8, entry.key_ptr.*, "traceTransfers") or
+            std.mem.eql(u8, entry.key_ptr.*, "zevmTrace") or
             std.mem.eql(u8, entry.key_ptr.*, "validation") or
             std.mem.eql(u8, entry.key_ptr.*, "returnFullTransactions"))
         {
@@ -1059,6 +1074,8 @@ pub fn handleEthSimulateV1(
         else
             &[_]std.json.Value{};
 
+        var block_options = options;
+        block_options.zevm_trace = options.zevm_trace and gap_blocks == 0 and calls.len == 1;
         const block_data = try appendSimulatedBlock(
             allocator,
             rt,
@@ -1069,7 +1086,7 @@ pub fn handleEthSimulateV1(
             parent_hash,
             block_request.get("stateOverrides"),
             calls,
-            options,
+            block_options,
             &remaining_request_gas,
             &nonce_tracker,
             &precompile_moves,
@@ -1232,6 +1249,7 @@ fn parseTransactionRequest(allocator: std.mem.Allocator, value: std.json.Value) 
             tx.tx_type = @intCast(tx_type);
         } else if (std.mem.eql(u8, key, "accessList")) {
             try parseAccessList(allocator, field, &tx);
+            tx.has_access_list = true;
         } else if (std.mem.eql(u8, key, "blobVersionedHashes") or
             std.mem.eql(u8, key, "blobs") or
             std.mem.eql(u8, key, "commitments") or
@@ -1481,7 +1499,7 @@ fn applyStateOverrides(
             } else if (std.mem.eql(u8, field_name, "state")) {
                 if (@TypeOf(state) == *guillotine_mini.StateOverlayHost) {
                     try state.applyOverrides(&.{.{ .address = address, .override = .{ .state = &.{} } }});
-                } else try clearAccountStorage(allocator, state, address);
+                } else try clearAccountStorage(state, address);
                 try applyStorageOverrides(state, address, field_value);
             } else if (std.mem.eql(u8, field_name, "stateDiff")) {
                 try applyStorageOverrides(state, address, field_value);
@@ -1522,23 +1540,10 @@ fn finishOverrideWrite(result: anytype) !void {
     if (@TypeOf(result) != void) try result;
 }
 
-fn clearAccountStorage(
-    allocator: std.mem.Allocator,
-    state: anytype,
-    address: primitives.Address,
-) !void {
-    // Zero each known slot through the journaled setter. Removing the slot map
-    // from the cache directly bypasses the journal, so a revert that does not
-    // restore the whole cache would leave the live contract without storage.
-    var keys: std.ArrayList(u256) = .empty;
-    defer keys.deinit(allocator);
-    if (state.journaled_state.storage_cache.cache.getPtr(address)) |slots| {
-        try keys.ensureTotalCapacity(allocator, slots.count());
-        var it = slots.keyIterator();
-        while (it.next()) |key| keys.appendAssumeCapacity(key.*);
-    }
-    for (keys.items) |key| try state.setStorage(address, key, 0);
-
+fn clearAccountStorage(state: anytype, address: primitives.Address) !void {
+    // Journal the clear even for a cold account. This zeros cached slots and
+    // masks upstream storage until rollback, while allowing subsequent writes.
+    try state.markStorageCleared(address);
     var account = state.journaled_state.account_cache.get(address) orelse return;
     account.storage_root = primitives.State.EMPTY_TRIE_ROOT;
     try state.journaled_state.putAccount(address, account);
@@ -1653,7 +1658,7 @@ fn simulateBlock(
     parent_hash: [32]u8,
     state_overrides: ?std.json.Value,
     calls: []const std.json.Value,
-    options: SimulateOptions,
+    input_options: SimulateOptions,
     call_results: *std.json.Array,
     remaining_request_gas: *u64,
     nonce_tracker: *std.ArrayList(SimulatedNonceState),
@@ -1669,6 +1674,10 @@ fn simulateBlock(
     );
     block_ctx.blob_base_fee = blob_fee_override orelse rt.dev_runtime.config.blob_base_fee orelse blob_params.baseFee(excess_blob_gas);
     const fork = rt.hardforkForBlockContext(block_ctx);
+    // EIP-7708 makes transfer logs part of the receipt. Do not trace or
+    // synthesize duplicates on these blocks, even in a cross-fork request.
+    var options = input_options;
+    options.trace_transfers = input_options.trace_transfers and fork.isBefore(.AMSTERDAM);
     if (state_overrides) |overrides| {
         try applyStateOverrides(allocator, &rt.state, overrides, precompile_moves, fork);
     }
@@ -1698,9 +1707,9 @@ fn simulateBlock(
         for (receipts.items) |receipt| receipt.deinit(allocator);
         receipts.deinit(allocator);
     }
-    var outputs: std.ArrayList([]u8) = .empty;
+    var outputs = std.ArrayList(SimulatedOutput).empty;
     defer {
-        for (outputs.items) |output| allocator.free(output);
+        for (outputs.items) |output| allocator.free(output.bytes);
         outputs.deinit(allocator);
     }
     var transfer_sets: std.ArrayList([]SimulatedTransfer) = .empty;
@@ -1718,6 +1727,13 @@ fn simulateBlock(
 
     var gas_used: u64 = 0;
     var blob_gas_used: u64 = 0;
+
+    var session: simulation_inspection.Session = undefined;
+    const inspection: ?*simulation_inspection.Session = if (options.zevm_trace and calls.len == 1) blk: {
+        try session.init(allocator, &rt.state);
+        break :blk &session;
+    } else null;
+    defer if (inspection) |observer| observer.deinit();
 
     for (calls) |call_value| {
         var request = try parseTransactionRequest(allocator, call_value);
@@ -1740,22 +1756,38 @@ fn simulateBlock(
         var simulated_tx = try buildSimulatedTransaction(allocator, rt, request, block_ctx, call_gas, options, nonce_tracker);
         errdefer simulated_tx.deinit(allocator);
 
-        var output: []u8 = &.{};
+        var output = SimulatedOutput{};
         var output_owned = true;
-        errdefer if (output_owned) allocator.free(output);
-        var balance_changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
+        errdefer if (output_owned) allocator.free(output.bytes);
+        var balance_changes = std.ArrayList(host_adapter.HostAdapter.BalanceChange).empty;
         defer balance_changes.deinit(allocator);
         if (options.trace_transfers) {
             adapter.balance_change_allocator = allocator;
             adapter.balance_changes = &balance_changes;
         }
-        var receipt = try processSimulatedTransaction(allocator, rt, &adapter, host, simulated_tx, block_ctx, options, prepared_precompile_overrides.overrides, &output, if (preserved_empty_accounts != null) &touched_accounts else null);
+        var receipt = try processSimulatedTransaction(
+            allocator,
+            rt,
+            host,
+            simulated_tx,
+            block_ctx,
+            options,
+            prepared_precompile_overrides.overrides,
+            &output,
+            if (preserved_empty_accounts != null) &touched_accounts else null,
+            if (inspection) |observer| observer.mux.inspector() else null,
+        );
         adapter.balance_change_allocator = null;
         adapter.balance_changes = null;
         // `receipts` owns the receipt once it is appended; freeing it here as
         // well would double-free it when the list is released.
         var receipt_owned = true;
         errdefer if (receipt_owned) receipt.deinit(allocator);
+        if (inspection) |observer| {
+            if (output.execution.evaluator == .guillotine_mini) {
+                try observer.capture(receipt, simulated_tx.gas, block_ctx.block_coinbase);
+            }
+        }
 
         const tx_gas_used = std.math.cast(u64, receipt.gas_used) orelse return error.InvalidParams;
         gas_used = std.math.add(u64, gas_used, tx_gas_used) catch {
@@ -1868,6 +1900,13 @@ fn simulateBlock(
     }
 
     const size = try simulatedBlockSize(allocator, header, requests_hash, raw_txs.items, fork);
+    if (inspection) |observer| {
+        if (try observer.finish()) |value| {
+            var owned = value;
+            errdefer deinitJsonValue(allocator, &owned);
+            try putOwnedJsonValue(&call_results.items[0].object, allocator, "zevmInspection", owned);
+        }
+    }
     const owned_transactions = try transactions.toOwnedSlice(allocator);
     transactions = .empty;
     return .{
@@ -1893,16 +1932,15 @@ fn simulateBlock(
 fn processSimulatedTransaction(
     allocator: std.mem.Allocator,
     rt: *runtime.NodeRuntime,
-    adapter: *host_adapter.HostAdapter,
     host: guillotine_mini.HostInterface,
     simulated_tx: SimulatedTransaction,
     block_ctx: guillotine_mini.BlockContext,
     options: SimulateOptions,
     precompile_overrides: []const guillotine_mini.PrecompileOverride,
-    output: *[]u8,
+    output: *SimulatedOutput,
     touched_accounts: ?*std.AutoHashMap(primitives.Address, void),
+    passive_inspector: ?guillotine_mini.Inspector,
 ) !primitives.Receipt.Receipt {
-    _ = adapter;
     const legacy_tx = primitives.Transaction.LegacyTransaction{
         .nonce = simulated_tx.nonce,
         .gas_price = simulated_tx.max_fee_per_gas orelse simulated_tx.gas_price orelse 0,
@@ -1945,7 +1983,9 @@ fn processSimulatedTransaction(
         .skip_transaction_gas_limit_validation = !options.validation,
         .skip_fee_balance_check = !options.validation,
         .skip_nonce_state_increment = false,
-        .capture_output = output,
+        .capture_output = &output.bytes,
+        .capture_execution = &output.execution,
+        .passive_inspector = passive_inspector,
         .touched_accounts = touched_accounts,
     };
     return tx_processor.processTransactionWithOptions(
@@ -1975,6 +2015,10 @@ fn processSimulatedTransaction(
         },
         error.GasPriceBelowBaseFee => {
             setSimulationRpcErrorStatic(-38012, "err: max fee per gas less than block base fee");
+            return error.SimulationRpcError;
+        },
+        error.UnsupportedTransactionType => {
+            setSimulationRpcErrorStatic(-32602, "transaction type not supported by this hardfork");
             return error.SimulationRpcError;
         },
         error.TipExceedsFeeCap, error.NonceMismatch => {
@@ -2011,7 +2055,7 @@ fn buildSimulatedTransaction(
 ) !SimulatedTransaction {
     const from = request.from orelse primitives.Address.ZERO_ADDRESS;
     const nonce = try nextSimulatedNonce(allocator, rt, nonce_tracker, from, request.nonce, options.validation);
-    const tx_type = request.tx_type orelse inferredSimulatedTxType(request);
+    const tx_type = try simulatedTxType(request, rt.hardforkForBlockContext(block_ctx));
     if (request.chain_id) |requested_chain_id| {
         if (requested_chain_id != rt.chain_id) {
             setSimulationRpcErrorFmt(-32000, "chainId does not match node's (have={d}, want={d})", .{ requested_chain_id, rt.chain_id });
@@ -2114,8 +2158,15 @@ fn consumeSimulatedNonce(
     return nonce;
 }
 
-fn inferredSimulatedTxType(request: TransactionRequest) u8 {
+fn simulatedTxType(request: TransactionRequest, fork: guillotine_mini.Hardfork) !u8 {
+    if (fork.isBefore(.LONDON) and (request.max_fee_per_gas != null or request.max_priority_fee_per_gas != null)) {
+        setSimulationRpcErrorStatic(-32602, "dynamic fee fields require London");
+        return error.SimulationRpcError;
+    }
+    if (request.tx_type) |explicit| return explicit;
     if (request.blob_versioned_hashes.len != 0) return 3;
+    // Even an empty access list identifies a typed envelope before London.
+    if (fork.isBefore(.LONDON)) return if (request.has_access_list) 1 else 0;
     return 2;
 }
 
@@ -2276,6 +2327,36 @@ fn estimateGas(
     return estimateGasWithOptions(allocator, rt, tx, block_ctx, .{ .capture_console_logs = capture_console_logs });
 }
 
+/// Without GAS or a child call/creation, a smaller limit can only stop
+/// execution earlier. No opcode can use it to choose a cheaper path. Look
+/// at executed opcodes only: initcode often contains arbitrary runtime code.
+const EstimatePath = struct {
+    evm: *guillotine_mini.Evm(.{}),
+    fixed_cost: *bool,
+
+    fn inspector(self: *EstimatePath) guillotine_mini.Inspector {
+        return .{
+            .ptr = self,
+            .vtable = &.{ .onEnter = enter, .onOpcode = gasDependent },
+            // GAS, CREATE, CALL, CALLCODE, DELEGATECALL, CREATE2, STATICCALL.
+            .opcode_mask = guillotine_mini.OpcodeMask.fromOpcodes(&.{ 0x5a, 0xf0, 0xf1, 0xf2, 0xf4, 0xf5, 0xfa }),
+        };
+    }
+
+    fn enter(ptr: *anyopaque, event: guillotine_mini.inspector.FrameEnterEvent) void {
+        const self: *EstimatePath = @ptrCast(@alignCast(ptr));
+        self.fixed_cost.* = event.depth == 1 and !event.is_precompile;
+    }
+
+    fn gasDependent(ptr: *anyopaque, _: guillotine_mini.inspector.OpcodeEvent) void {
+        const self: *EstimatePath = @ptrCast(@alignCast(ptr));
+        self.fixed_cost.* = false;
+        // The decision is final. Stop observing subsequent opcodes and
+        // child frames, even for loops that execute GAS on every iteration.
+        self.evm.clearInspector();
+    }
+};
+
 fn estimateGasWithOptions(
     allocator: std.mem.Allocator,
     rt: anytype,
@@ -2299,22 +2380,42 @@ fn estimateGasWithOptions(
     }
 
     // Only the full-gas run may record console logs; the search probes never do.
-    var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, options);
+    // Frontier allows an underfunded code deposit. Amsterdam introduces a
+    // separate state gas reservoir. Keep the original search for both.
+    var fixed_cost = false;
+    var full_options = options;
+    const unobserved = @TypeOf(rt) != *light_exec.Session and options.inspector == null and options.tracer == null;
+    if (unobserved and fork.isAtLeast(.HOMESTEAD) and fork.isBefore(.AMSTERDAM)) {
+        full_options.estimate_path = &fixed_cost;
+    }
+    var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, full_options);
+    // Gas spent before refunds is a lower bound on a fixed path. Probe that
+    // bound first: an SSTORE can still need the EIP-2200 stipend to proceed.
+    var low = if (fixed_cost) @max(intrinsic, high_result.gas_used) else intrinsic;
     high_result.deinit(allocator);
 
     var probe_options = options;
     probe_options.capture_console_logs = false;
-    var low = intrinsic;
+    // The RPC arena can retain a full frame stack per probe. Recycle scratch
+    // space only within this search, after each EVM and its output are gone.
+    // A failed reset just leaves less capacity for the next allocation.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var try_bound = fixed_cost;
     while (low < high) {
-        const mid = low + (high - low) / 2;
-        var attempt = executeOnceWithOptions(allocator, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
+        const mid = if (try_bound) low else low + (high - low) / 2;
+        const recycle = unobserved and !try_bound;
+        if (recycle) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const probe = if (recycle) scratch.allocator() else allocator;
+        try_bound = false;
+        var attempt = executeOnceWithOptions(probe, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
             error.ExecutionFailed => {
                 low = mid + 1;
                 continue;
             },
             else => return err,
         };
-        attempt.deinit(allocator);
+        attempt.deinit(probe);
         high = mid;
     }
 
@@ -2525,6 +2626,13 @@ fn executeMessage(
     defer evm.deinit();
     if (options.tracer) |tracer| evm.setTracer(tracer);
     if (options.inspector) |insp| evm.setInspector(insp);
+    var path: EstimatePath = undefined;
+    if (options.estimate_path) |fixed_cost| {
+        std.debug.assert(options.inspector == null and options.tracer == null);
+        path = .{ .evm = &evm, .fixed_cost = fixed_cost };
+        evm.setInspector(path.inspector());
+    }
+    defer if (options.estimate_path != null) evm.clearInspector();
     evm.precompile_overrides = effective_overrides;
     // EIP-2930: the declared access list is charged in `intrinsicGas`, so its
     // entries must be warm during execution.
@@ -2761,7 +2869,7 @@ fn hexBytes(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Value {
 fn simulateCallValueFromReceipt(
     allocator: std.mem.Allocator,
     receipt: primitives.Receipt.Receipt,
-    output: []const u8,
+    result: SimulatedOutput,
     tx: SimulatedTransaction,
     transfers: []const SimulatedTransfer,
     options: SimulateOptions,
@@ -2773,25 +2881,34 @@ fn simulateCallValueFromReceipt(
         deinitJsonValue(allocator, &cleanup);
     }
     const success = if (receipt.status) |status| status.success else true;
+    const output = result.bytes;
+    std.debug.assert(success == (result.execution.failure == null));
     try putOwnedJsonValue(&obj, allocator, "returnData", try hexBytes(allocator, if (success) output else &.{}));
     try putOwnedJsonValue(&obj, allocator, "logs", try simulateLogsValue(allocator, receipt, tx, transfers, options, next_log_index));
     try putOwnedJsonValue(&obj, allocator, "gasUsed", try hexQuantityU256(allocator, receipt.gas_used));
-    try putOwnedJsonValue(&obj, allocator, "maxUsedGas", try hexQuantityU256(allocator, receipt.gas_used));
+    try putOwnedJsonValue(&obj, allocator, "maxUsedGas", try hexQuantity(allocator, result.execution.max_used_gas));
     try putOwnedJsonValue(&obj, allocator, "status", .{ .string = try allocator.dupe(u8, if (success) "0x1" else "0x0") });
-    if (!success) {
+    if (options.zevm_trace) {
+        try putOwnedJsonValue(&obj, allocator, "zevmEvaluator", .{ .string = try allocator.dupe(u8, @tagName(result.execution.evaluator)) });
+    }
+    if (result.execution.failure) |failure| {
         var err_obj: std.json.ObjectMap = .empty;
         errdefer {
             var cleanup = std.json.Value{ .object = err_obj };
             deinitJsonValue(allocator, &cleanup);
         }
-        const out_of_gas = output.len == 0 and receipt.gas_used >= tx.gas;
-        if (out_of_gas) {
-            try putOwnedJsonValue(&err_obj, allocator, "message", .{ .string = try allocator.dupe(u8, "out of gas") });
-            try putOwnedJsonValue(&err_obj, allocator, "code", .{ .integer = -32015 });
-        } else {
+        if (failure == .revert) {
             try putOwnedJsonValue(&err_obj, allocator, "message", .{ .string = try revertErrorMessage(allocator, output) });
             try putOwnedJsonValue(&err_obj, allocator, "code", .{ .integer = 3 });
             try putOwnedJsonValue(&err_obj, allocator, "data", try hexBytes(allocator, output));
+        } else {
+            const message = switch (failure) {
+                .out_of_gas => "out of gas",
+                .invalid_opcode => "invalid opcode",
+                else => "vm execution error",
+            };
+            try putOwnedJsonValue(&err_obj, allocator, "message", .{ .string = try allocator.dupe(u8, message) });
+            try putOwnedJsonValue(&err_obj, allocator, "code", .{ .integer = -32015 });
         }
         try putOwnedJsonValue(&obj, allocator, "error", .{ .object = err_obj });
     }
@@ -3394,7 +3511,7 @@ fn putOwnedJsonValue(
 
 fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
     switch (value.*) {
-        .string => |text| allocator.free(text),
+        .number_string, .string => |text| allocator.free(text),
         .array => |*array| {
             for (array.items) |*item| deinitJsonValue(allocator, item);
             array.deinit();

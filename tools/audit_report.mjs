@@ -54,7 +54,7 @@ if (hasFlag("--run") || !fs.existsSync(inputPath)) {
     stdio: "inherit",
     env: {
       ...process.env,
-      PATH: prependZig015(process.env.PATH ?? ""),
+      PATH: prependPinnedZig(process.env.PATH ?? ""),
     },
   });
   if (res.status !== 0) {
@@ -79,8 +79,8 @@ function findUphillBin() {
   return null;
 }
 
-function prependZig015(currentPath) {
-  const zvmZigDir = path.join(process.env.HOME ?? "", ".zvm", "0.15.2");
+function prependPinnedZig(currentPath) {
+  const zvmZigDir = path.join(process.env.HOME ?? "", ".zvm", "0.17.1");
   if (fs.existsSync(path.join(zvmZigDir, "zig"))) {
     return `${zvmZigDir}:${currentPath}`;
   }
@@ -383,7 +383,7 @@ function buildFixPrompt(opp) {
     `- Metric: ${metric}${item}`,
     `- Current: ${opp.value ?? "fail"} -> Target: ${opp.target ?? "pass"} (+${opp.gain ?? 0} pts)`,
     `- Verify with: uphill ${cat} --compact && node tools/audit_report.mjs`,
-    `- Keep all work inside Smithers Cloud / jj workflow and never modify protected paths without maintainer approval.`,
+    `- Use jj and verify protected paths with independent review and required CI before merging through GitHub.`,
   ].join("\n");
 }
 
@@ -819,7 +819,7 @@ const html = `<!doctype html>
     </div>
     <div class="card stat-card">
       <h3>Pinned Native Siblings</h3>
-      <div class="stat-big">Zig 0.15.2</div>
+      <div class="stat-big">Zig 0.17.1</div>
       <div class="muted small mono">Canonical deterministic pins in native-dependencies.json</div>
       <div class="pin-badges">
         <span class="pin-badge">voltaire ${esc((nativePins?.voltaire?.revision ?? "n/a").slice(0, 8))}</span>
@@ -883,7 +883,7 @@ const html = `<!doctype html>
   <section class="footer-grid">
     <div class="card">
       <h3 style="margin-top:0">Smithers Cloud Trust Boundary</h3>
-      <p class="small muted">Approvals and merges are locked to authenticated humans. Non-maintainers are encouraged to run local and PR checks, while trunk cache writes stay isolated to main CI.</p>
+      <p class="small muted">Authorized maintainers and agents can merge independently reviewed PRs on GitHub after required checks pass. Non-maintainers are encouraged to run local and PR checks, while trunk cache writes stay isolated to main CI.</p>
       <div class="mono small">MCP: https://smithers.sh/evmts/zevm/mcp</div>
       <div class="mono small">Cache: https://build.smithers.sh (split read/write)</div>
       <div class="mono small">Docs index: ${esc(homeJson?.docs ?? "https://zevm.sh/docs/llms.txt")}</div>
@@ -918,7 +918,7 @@ const html = `<!doctype html>
       <button class="copy-btn" type="button" data-copy="${esc(untrustedCmdSnippet)}">Copy command</button>
     </div>
     <pre class="code-block">${esc(untrustedCmdSnippet)}</pre>
-    <p class="small muted" style="margin-bottom:0">Trust boundary: approvals and merges are locked to authenticated maintainers (<code>person</code>). External contributor runs are encouraged and never write to trunk cache on <code>build.smithers.sh</code>.</p>
+    <p class="small muted" style="margin-bottom:0">Trust boundary: GitHub merges require authorization, independent review and passing checks. External contributor runs are encouraged and never write to trunk cache on <code>build.smithers.sh</code>.</p>
   </div>
 </div>
 <script type="application/json" id="auditJsonData">${safeScriptEmbed(feedJsonText)}</script>

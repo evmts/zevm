@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/node/engine_pending.zig:71 (append)
+;; --- src/node/engine_pending.zig:102 (append)
 ;;   |     pub fn append(self: *PendingChain, allocator: std.mem.Allocator, block: PendingBlock) void {
 ;;   |         var owned = block;
 ;;   |         const tip = self.tipHash() orelse {
@@ -28,7 +28,7 @@
 ;;   |         };
 ;;   |         std.debug.assert(self.blocks.items.len <= MAX_PENDING_BLOCKS);
 ;;   |     }
-;; --- src/node/engine_pending.zig:92 (trimTo)
+;; --- src/node/engine_pending.zig:123 (trimTo)
 ;;   |     pub fn trimTo(self: *PendingChain, allocator: std.mem.Allocator, canonical_head: [32]u8) void {
 ;;   |         for (self.blocks.items, 0..) |block, index| {
 ;;   |             if (std.mem.eql(u8, &block.hash, &canonical_head)) {
@@ -37,7 +37,7 @@
 ;;   |             }
 ;;   |         }
 ;;   |     }
-;; --- src/node/engine_pending.zig:115 (dropPrefix)
+;; --- src/node/engine_pending.zig:146 (dropPrefix)
 ;;   |     pub fn dropPrefix(self: *PendingChain, allocator: std.mem.Allocator, count: usize) void {
 ;;   |         std.debug.assert(count > 0 and count <= self.blocks.items.len);
 ;;   |         const new_base = self.blocks.items[count - 1].hash;

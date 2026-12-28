@@ -4,7 +4,7 @@ const jsonrpc = @import("jsonrpc");
 
 pub const Cache = struct {
     entries: std.ArrayList(Entry) = .empty,
-    method_index: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(usize)) = .empty,
+    method_index: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
 
     pub fn loadFromGenesisPath(
         allocator: std.mem.Allocator,

@@ -800,8 +800,10 @@ fn checkSubmission(rt: *NodeRuntime, bytes: []const u8) !void {
     try rt.setBalance(sender, balance);
     try rt.setMiningConfig(.manual);
     const submitted = submit.handleSendTransaction(alloc, rt, try request(a, addr, gas, price, value));
-    if (gas < 21000 or gas > rt.dev_runtime.config.block_gas_limit) {
+    if (gas < 21000) {
         try t.expectError(error.IntrinsicGasExceedsLimit, submitted);
+    } else if (gas > rt.dev_runtime.config.block_gas_limit) {
+        try t.expectError(error.BlockGasLimitExceeded, submitted);
     } else if (cost > balance) {
         try t.expectError(error.InsufficientBalance, submitted);
     } else {

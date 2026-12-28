@@ -9,7 +9,7 @@ pub const nodekey_file_name = "nodekey";
 
 /// Parses a comma-separated `--bootnodes` list into caller-owned enodes.
 pub fn parseBootnodes(allocator: std.mem.Allocator, text: []const u8) ![]enode.Enode {
-    var list = std.ArrayListUnmanaged(enode.Enode).empty;
+    var list = std.ArrayList(enode.Enode).empty;
     errdefer list.deinit(allocator);
     var it = std.mem.tokenizeScalar(u8, text, ',');
     while (it.next()) |item| {

@@ -305,7 +305,7 @@ pub const PathEngine = struct {
         d: *const model_mod.Dirty,
     ) ![32]u8 {
         const se = try self.storageEntry(address, d.reset);
-        var muts: std.ArrayListUnmanaged(zevm.pathtrie.Mutation) = .empty;
+        var muts: std.ArrayList(zevm.pathtrie.Mutation) = .empty;
         if (se.fresh) {
             var it = acc.slots.iterator();
             while (it.next()) |e| try muts.append(arena, try slotMutation(arena, e.key_ptr.*, e.value_ptr.*));
@@ -325,7 +325,7 @@ pub const PathEngine = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var muts: std.ArrayListUnmanaged(zevm.pathtrie.Mutation) = .empty;
+        var muts: std.ArrayList(zevm.pathtrie.Mutation) = .empty;
         for (self.model.dirty.keys(), self.model.dirty.values()) |address, *d| {
             if (self.model.accounts.getPtr(address)) |acc| {
                 const storage_root = try self.syncStorage(arena, address, acc, d);

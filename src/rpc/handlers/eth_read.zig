@@ -481,7 +481,7 @@ pub fn handleWeb3ClientVersion(
     _: *const runtime.NodeRuntime,
     _: void,
 ) !std.json.Value {
-    return .{ .string = try std.fmt.allocPrint(allocator, "zevm/v" ++ cli.VERSION ++ "/{s}/{s}/zig0.15.2", .{
+    return .{ .string = try std.fmt.allocPrint(allocator, "zevm/v" ++ cli.VERSION ++ "/{s}/{s}/zig0.17.1", .{
         @tagName(builtin.os.tag),
         @tagName(builtin.cpu.arch),
     }) };
@@ -748,7 +748,7 @@ fn parseQuantityToU256(q: jsonrpc.types.Quantity) !u256 {
     return rpc_parse.parseQuantity(u256, q) catch return error.InvalidQuantity;
 }
 
-fn parseStorageSlotToU256(q: jsonrpc.types.Quantity) !u256 {
+pub fn parseStorageSlotToU256(q: jsonrpc.types.Quantity) !u256 {
     switch (q.value) {
         .string => |text| {
             if (rpc_parse.isHash32(text)) {

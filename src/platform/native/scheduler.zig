@@ -15,7 +15,7 @@ pub const NativeScheduler = struct {
 
     allocator: std.mem.Allocator,
     mutex: native_io.Mutex = .{},
-    tasks: std.ArrayListUnmanaged(*TaskSlot) = .empty,
+    tasks: std.ArrayList(*TaskSlot) = .empty,
     next_handle: platform_scheduler.TaskHandle = 1,
 
     const vtable = platform_scheduler.Scheduler.VTable{

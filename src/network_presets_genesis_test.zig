@@ -175,6 +175,49 @@ test "preset datadir restarts on the same network and refuses another network" {
     try std.testing.expectEqual(@as(usize, 2), names);
 }
 
+/// The engine that `--network` selects by default.
+fn fullNodeConfig(
+    preset: *const network_presets.Preset,
+    genesis_path: []const u8,
+    datadir: []const u8,
+) runtime.NodeConfig {
+    var config = nodeConfig(preset, genesis_path);
+    config.datadir = datadir;
+    config.storage_engine = .flat_lsm;
+    config.cache_mb = 16;
+    return config;
+}
+
+test "flat_lsm preset datadir restarts on the same network and refuses another network" {
+    if (comptime !runtime.NodeRuntime.full_node_enabled) return;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try datadirPath(allocator, &tmp);
+    defer allocator.free(dir_path);
+
+    const hoodi = &network_presets.HOODI;
+    const hoodi_path = try network_presets_genesis.materialize(allocator, hoodi, dir_path);
+    defer allocator.free(hoodi_path);
+    const sepolia = &network_presets.SEPOLIA;
+    const sepolia_path = try network_presets_genesis.materialize(allocator, sepolia, dir_path);
+    defer allocator.free(sepolia_path);
+
+    for (0..2) |_| {
+        var rt = try runtime.NodeRuntime.init(allocator, fullNodeConfig(hoodi, hoodi_path, dir_path));
+        defer rt.deinit();
+        const stored = std.fmt.bytesToHex((try rt.full.?.node.chain.getCanonicalHash(0)).?, .lower);
+        try std.testing.expectEqualStrings(GETH_HOODI_GENESIS, &stored);
+    }
+    if (runtime.NodeRuntime.init(allocator, fullNodeConfig(sepolia, sepolia_path, dir_path))) |opened| {
+        var rt = opened;
+        rt.deinit();
+        return error.ForeignDatadirOpened;
+    } else |err| try std.testing.expectEqual(error.DataDirChainIdMismatch, err);
+    var rt = try runtime.NodeRuntime.init(allocator, fullNodeConfig(hoodi, hoodi_path, dir_path));
+    rt.deinit();
+}
+
 test "materialize without a datadir writes under the per-user temp directory" {
     const allocator = std.testing.allocator;
     const expected_dir = try network_presets_genesis.userTempDirPath(allocator);
@@ -202,7 +245,7 @@ fn expectAllocShape(
     var seen_code: usize = 0;
     var seen_slots: usize = 0;
     var previous: ?[20]u8 = null;
-    while (try it.next()) |account| : (seen += 1) {
+    while (try it.next(std.testing.io)) |account| : (seen += 1) {
         if (previous) |address| try std.testing.expect(std.mem.order(u8, &address, account.address) == .lt);
         previous = account.address.*;
         if (account.code.len > 0) seen_code += 1;
@@ -257,7 +300,7 @@ test "AccountIterator rejects malformed blobs" {
     for (malformed) |blob| {
         var it = try Iterator.init(blob);
         const result = while (true) {
-            const next = it.next() catch |err| break err;
+            const next = it.next(std.testing.io) catch |err| break err;
             if (next == null) break error.TestUnexpectedResult;
         };
         try std.testing.expectEqual(error.InvalidAllocBlob, result);

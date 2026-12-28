@@ -4,7 +4,7 @@ Run this disciplined, evidence-driven loop for every performance optimization wa
 
 ## Protocol
 
-1. **Isolate your lane & bootstrap exact Zig 0.15.2**
+1. **Isolate your lane & bootstrap exact Zig 0.17.1**
    ```bash
    jj --no-pager workspace add /Users/williamcory/devx-lanes/<topic> -r main
    source scripts/agent-env

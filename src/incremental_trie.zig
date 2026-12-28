@@ -266,9 +266,9 @@ const BranchNode = struct {
 
 pub const IncrementalSecureTrie = struct {
     allocator: std.mem.Allocator,
-    leaves: std.ArrayListUnmanaged(LeafNode) = .empty,
-    exts: std.ArrayListUnmanaged(ExtNode) = .empty,
-    branches: std.ArrayListUnmanaged(BranchNode) = .empty,
+    leaves: std.ArrayList(LeafNode) = .empty,
+    exts: std.ArrayList(ExtNode) = .empty,
+    branches: std.ArrayList(BranchNode) = .empty,
     free_leaf_head: u32 = FREE_NONE,
     free_ext_head: u32 = FREE_NONE,
     free_branch_head: u32 = FREE_NONE,

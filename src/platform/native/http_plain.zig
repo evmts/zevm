@@ -205,7 +205,7 @@ fn readHttpResponse(
         if (cl > max_body_bytes) return error.ResponseTooLarge;
     }
 
-    var headers_list: std.ArrayListUnmanaged(platform_http.OwnedHeader) = .empty;
+    var headers_list: std.ArrayList(platform_http.OwnedHeader) = .empty;
     errdefer {
         for (headers_list.items) |*h| h.deinit(allocator);
         headers_list.deinit(allocator);

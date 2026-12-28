@@ -30,7 +30,7 @@ pub const Server = struct {
     allocator: std.mem.Allocator,
     /// Serializes snap serving and guards `snapshots`.
     mutex: native_io.Mutex = .{},
-    snapshots: std.ArrayListUnmanaged(Snapshot) = .empty,
+    snapshots: std.ArrayList(Snapshot) = .empty,
     clock: u64 = 0,
     snapshots_built: u64 = 0,
     requests_served: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),

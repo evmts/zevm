@@ -61,7 +61,7 @@ pub const Scheduler = struct {
     config: Config,
     chain: Chain,
     table: sync_peers.Table,
-    requests: std.AutoArrayHashMapUnmanaged(u64, Request) = .empty,
+    requests: std.array_hash_map.Auto(u64, Request) = .empty,
     next_request_id: u64 = 1,
     session: ?session_mod.Session = null,
     session_seq: u64 = 0,
@@ -130,7 +130,7 @@ pub const Scheduler = struct {
 
     /// Expires requests, ends a session nobody can serve, starts a session
     /// when a peer extends the local tip, and assigns work to idle peers.
-    pub fn poll(self: *Scheduler, now_ms: i64, out: *std.ArrayListUnmanaged(Action)) !void {
+    pub fn poll(self: *Scheduler, now_ms: i64, out: *std.ArrayList(Action)) !void {
         try self.expire(now_ms, out);
         if (self.session != null and !self.serviceable(now_ms)) self.endSession(.unavailable);
         if (self.session == null) self.startSession(now_ms);
@@ -150,7 +150,7 @@ pub const Scheduler = struct {
         }
     }
 
-    fn expire(self: *Scheduler, now_ms: i64, out: *std.ArrayListUnmanaged(Action)) !void {
+    fn expire(self: *Scheduler, now_ms: i64, out: *std.ArrayList(Action)) !void {
         var index: usize = 0;
         while (index < self.requests.count()) {
             const request_id = self.requests.keys()[index];
@@ -354,7 +354,7 @@ pub const Scheduler = struct {
         peer: sync_peers.PeerId,
         amount: i32,
         now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
+        out: *std.ArrayList(Action),
     ) !void {
         if (self.table.penalize(peer, amount, now_ms)) try out.append(self.allocator, .{ .drop_peer = peer });
     }
@@ -379,7 +379,7 @@ pub const Scheduler = struct {
         request_id: u64,
         headers: []const []const u8,
         now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
+        out: *std.ArrayList(Action),
     ) !void {
         return responses.onHeaders(self, peer_id, request_id, headers, now_ms, out);
     }
@@ -390,7 +390,7 @@ pub const Scheduler = struct {
         request_id: u64,
         bodies: []const []const u8,
         now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
+        out: *std.ArrayList(Action),
     ) !void {
         return responses.onBodies(self, peer_id, request_id, bodies, now_ms, out);
     }
@@ -412,7 +412,7 @@ pub const Scheduler = struct {
         self: *Scheduler,
         result: ImportResult,
         now_ms: i64,
-        out: *std.ArrayListUnmanaged(Action),
+        out: *std.ArrayList(Action),
     ) !void {
         const session = &(self.session orelse return);
         switch (result) {

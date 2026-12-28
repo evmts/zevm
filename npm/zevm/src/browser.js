@@ -44,11 +44,13 @@ async function instantiate(wasm, fetcher, defaultAsset) {
     },
     proc_exit(status) { throw new Error(`ZEVM exited with status ${status}`); },
   };
-  const module = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
-  api = (await WebAssembly.instantiate(module, {
+  // Let the engine recognize precompiled modules even when they come from another window.
+  const result = await WebAssembly.instantiate(wasm, {
     wasi_snapshot_preview1: wasi,
     env: { js_opcode_callback: () => 0, js_precompile_callback: () => 0 },
-  })).exports;
+  });
+  // Bytes yield { module, instance } while a module yields the instance directly.
+  api = (result.instance ?? result).exports;
   api._initialize();
   return api;
 }

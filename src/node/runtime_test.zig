@@ -1169,10 +1169,24 @@ test "snapshot table is bounded and evicts the oldest snapshot" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
 
+    const addr = primitives.Address.fromU256(777);
     const first = try rt.snapshot();
-    for (0..runtime.MAX_SNAPSHOTS) |_| _ = try rt.snapshot();
+    const count = 2 * runtime.MAX_SNAPSHOTS;
+    for (1..count + 1) |i| {
+        try rt.setBalance(addr, i);
+        _ = try rt.snapshot();
+    }
     try std.testing.expectEqual(@as(u32, runtime.MAX_SNAPSHOTS), rt.snapshots.count());
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.snapshots.items.len);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.journaled_state.account_cache.checkpoints.items.len);
     try std.testing.expect(!(try rt.revertToSnapshot(first)));
+    try rt.setBalance(addr, 999);
+    try std.testing.expect(try rt.revertToSnapshot(first + count));
+    try std.testing.expectEqual(@as(u256, count), try rt.getBalance(addr));
+    try std.testing.expect(try rt.revertToSnapshot(first + runtime.MAX_SNAPSHOTS + 1));
+    try std.testing.expectEqual(@as(u256, runtime.MAX_SNAPSHOTS + 1), try rt.getBalance(addr));
+    try std.testing.expectEqual(@as(usize, 0), rt.state.snapshots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), rt.state.journaled_state.account_cache.checkpoints.items.len);
 }
 
 test "engine payload jobs are bounded and evict the oldest job" {
@@ -1263,6 +1277,16 @@ test "NodeRuntime snapshot OOM at the cap keeps the oldest snapshot" {
         if (i == 0) first_id = id;
     }
     try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.snapshots.count());
+
+    // At capacity even repeated upstream probes must fail before allocating.
+    // The next public id and all caller checkpoints remain available.
+    const next_id = rt.next_snapshot_id;
+    const budget = failing.alloc_index;
+    for (0..32) |_| try std.testing.expectError(error.TooManySnapshots, rt.takeProbeSnapshot());
+    try std.testing.expectEqual(budget, failing.alloc_index);
+    try std.testing.expectEqual(next_id, rt.next_snapshot_id);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.snapshots.items.len);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.journaled_state.account_cache.checkpoints.items.len);
 
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, rt.snapshot());
@@ -1839,6 +1863,7 @@ test "engine trie caches built on a fresh import state survive adoption and drop
     try expectEngineHeadMatches(&dst, &src, 2);
     try std.testing.expect(dst.engine_account_trie_cache.last_round_updates <= 8);
     try std.testing.expect(dst.engine_account_trie_cache.last_round_updates < leaf_count);
+    try std.testing.expect(dst.engine_account_trie_cache.round_synced < leaf_count);
     try std.testing.expect(dst.engine_storage_trie_cache.entries.get(large).?.valid);
 
     // A sibling of block 2 replays from block 1 and fails: the storage trie
@@ -1850,9 +1875,165 @@ test "engine trie caches built on a fresh import state survive adoption and drop
     const rejected = try dst.importEnginePayloadBlock(invalid, null);
     try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, rejected.status);
     try std.testing.expect(!dst.engine_storage_trie_cache.entries.get(large).?.valid);
+    try std.testing.expect(!dst.engine_account_trie_cache.valid);
 
     // The engine import state at block 2 still extends correctly.
     try importAndForkchoice(&dst, block_3);
     try expectEngineHeadMatches(&dst, &src, 3);
     try expectSameReceipts(&dst, &src, &tx_hashes);
+}
+
+fn siblingPayload(original: primitives.Block.Block, tag: []const u8) !primitives.Block.Block {
+    var sibling = original;
+    sibling.header.extra_data = tag;
+    sibling.hash = try block_builder.computeHeaderHashWithRequestsHash(
+        std.testing.allocator,
+        &sibling.header,
+        sibling.header.requests_hash,
+    );
+    return sibling;
+}
+
+test "engine reuses alternating non-head parents and drops checkpoints across state generations" {
+    const allocator = std.testing.allocator;
+    var src = try runtime.NodeRuntime.init(allocator, null);
+    defer src.deinit();
+    var tx_hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&src, &tx_hashes);
+    var dst = try runtime.NodeRuntime.init(allocator, null);
+    defer dst.deinit();
+    for (1..4) |n| try importAndForkchoice(&dst, (try src.blockchain.getBlockByNumber(n)).?);
+    const second = (try src.blockchain.getBlockByNumber(2)).?;
+    const third = (try src.blockchain.getBlockByNumber(3)).?;
+    const valid = runtime.EnginePayloadImportStatus.valid;
+
+    // Both parents are behind the canonical head. The second miss can extend
+    // the first checkpoint. Neither repeated sibling may execute an ancestor.
+    const a = try siblingPayload(second, "a");
+    const b = try siblingPayload(third, "b");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(a, null)).status);
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(b, null)).status);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_parents.replayed_blocks);
+    try std.testing.expectEqual(@as(u64, 1), dst.engine_import_genesis_replays);
+    const hits = dst.engine_parents.hits;
+    var bad = second;
+    bad.header.state_root[0] ^= 1;
+    bad = try siblingPayload(bad, "bad");
+    const rejected_sibling = try dst.importEnginePayloadBlock(bad, null);
+    try std.testing.expectEqual(runtime.EnginePayloadImportStatus.invalid, rejected_sibling.status);
+    const c = try siblingPayload(second, "c");
+    const d = try siblingPayload(third, "d");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(c, null)).status);
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(d, null)).status);
+    try std.testing.expectEqual(hits + 3, dst.engine_parents.hits);
+    try std.testing.expectEqual(@as(u64, 2), dst.engine_parents.replayed_blocks);
+    try expectEngineHeadMatches(&dst, &src, 3);
+    try expectSameReceipts(&dst, &src, &tx_hashes);
+
+    const snap = try dst.snapshot();
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+    const e = try siblingPayload(second, "e");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(e, null)).status);
+    try std.testing.expectEqual(@as(u64, 3), dst.engine_parents.replayed_blocks);
+    try std.testing.expect(try dst.revertToSnapshot(snap));
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+    const f = try siblingPayload(second, "f");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(f, null)).status);
+    try dst.setBalance(genesis.DEV_ACCOUNTS[0].address, 42);
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+    const g = try siblingPayload(second, "g");
+    try std.testing.expectEqual(valid, (try dst.importEnginePayloadBlock(g, null)).status);
+    try dst.reset(.keep_current);
+    try std.testing.expect(dst.engine_parents.entries[0] == null);
+}
+
+test "GPU shadow checks mined transfers, creation, storage and logs from a local node" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.GpuRequiresLocalState, runtime.NodeRuntime.init(a, .{
+        .gpu_shadow = true,
+        .datadir = "unused",
+    }));
+    var rt = try runtime.NodeRuntime.init(a, .{ .gpu_shadow = true });
+    defer rt.deinit();
+    try std.testing.expectError(error.GpuRequiresLocalState, rt.reset(.{ .replace = .{ .url = "http://localhost" } }));
+    var hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&rt, &hashes);
+    try std.testing.expectEqual(6, rt.gpu_shadow.?.checked);
+    try std.testing.expectEqual(0, rt.gpu_shadow.?.skipped);
+    try std.testing.expectEqual(0, rt.gpu_shadow.?.mismatches);
+    try std.testing.expectEqual(3, rt.head_block_number);
+    try expectEngineHeadMatches(&rt, &rt, 3);
+}
+
+test "child fee history: mining ranks by the overridden fee and charges that price" {
+    const allocator = std.testing.allocator;
+    // At base 90 the capped sender wins 11 to 10. At 91 the tips tie
+    // and the higher fee cap wins. At 100 the capped sender pays a tip of 1.
+    for ([_]u8{ 90, 91, 100 }) |base| {
+        var rt = try runtime.NodeRuntime.init(allocator, null);
+        defer rt.deinit();
+        rt.base_fee = 1;
+        rt.dev_runtime.config.next_block_base_fee_per_gas = base;
+        const to = runtime.DEFAULT_DEV_ACCOUNTS[3];
+        var hashes: [2][32]u8 = undefined;
+        for ([_]u8{ 101, 120 }, [_]u8{ 100, 10 }, 0..) |cap, priority, i| {
+            // Unsigned dev transfers through the pool, with a typed envelope
+            // for chain 31337, nonce zero, gas 21000 and no data or value.
+            const raw = [_]u8{ 2, 0xe4, 0x82, 0x7a, 0x69, 0x80, priority, cap, 0x82, 0x52, 0x08, 0x94 } ++
+                to.bytes ++ [_]u8{ 0x80, 0x80, 0xc0, 0x80, 0x80, 0x80 };
+            hashes[i] = tx_encoding.transactionHash(&raw);
+            try rt.pool.add(allocator, .{
+                .sender = runtime.DEFAULT_DEV_ACCOUNTS[i + 1],
+                .nonce = 0,
+                .gas_limit = 21_000,
+                .max_fee_per_gas = cap,
+                .max_priority_fee_per_gas = priority,
+                .receipt_type = .eip1559,
+                .to = to,
+                .hash = hashes[i],
+                .raw = &raw,
+            });
+        }
+
+        try rt.mineBlocks(1, 0);
+        const block = (try rt.blockchain.getBlockByNumber(1)).?;
+        try std.testing.expectEqual(@as(u256, base), block.header.base_fee_per_gas.?);
+        try std.testing.expectEqual(@as(usize, 2), block.body.transactions.len);
+        const first: usize = if (base == 90) 0 else 1;
+        for ([_]usize{ first, 1 - first }, 0..) |sender, index| {
+            const mined = tx_encoding.transactionHash(block.body.transactions[index].raw);
+            try std.testing.expectEqualSlices(u8, &hashes[sender], &mined);
+            const receipt = rt.receipt_index.getByTxHash(mined).?;
+            const price: u256 = if (sender == 0) 101 else base + 10;
+            try std.testing.expectEqual(price, receipt.effective_gas_price);
+        }
+    }
+}
+
+test "GPU execution mines value calls and storage with CPU-equivalent receipts, balances and cached roots" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var cpu = try runtime.NodeRuntime.init(a, null);
+    defer cpu.deinit();
+    var gpu = try runtime.NodeRuntime.init(a, .{ .gpu_execute = true, .gpu_min_calls = 1 });
+    defer gpu.deinit();
+    // Give both chains identical timestamps, even across slow pipeline compilation.
+    for ([_]*runtime.NodeRuntime{ &cpu, &gpu }) |node| {
+        node.time_offset = -@as(i128, std.math.maxInt(u64));
+        node.setNextBlockTimestamp(1_800_000_000);
+    }
+    var hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&cpu, &hashes);
+    try mineEngineTestChain(&gpu, &hashes);
+    // Creation uses CPU. Each subsequent block mixes a plain transfer with
+    // a payable contract that writes 20 slots and emits a log.
+    try std.testing.expectEqual(1, gpu.gpu_shadow.?.fallbacks);
+    try std.testing.expectEqual(2, gpu.gpu_shadow.?.executed);
+    try std.testing.expectEqual(0, gpu.gpu_shadow.?.checked);
+    try expectEngineHeadMatches(&gpu, &cpu, 3);
+    try expectSameReceipts(&gpu, &cpu, &hashes);
+    const contract = gpu.receipt_index.getByTxHash(hashes[0]).?.contract_address.?;
+    try std.testing.expectEqual(16, try gpu.state.getBalance(contract));
+    for (0..20) |i| try std.testing.expectEqual(9, try gpu.state.getStorage(contract, i));
 }

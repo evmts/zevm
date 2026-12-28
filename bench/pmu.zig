@@ -1,4 +1,4 @@
-//! Cross-architecture hardware PMU and OS resource counter collector for ZEVM (Zig 0.15.2).
+//! Cross-architecture hardware PMU and OS resource counter collector for ZEVM (Zig 0.17.1).
 //!
 //! - On Linux (`x86_64`, `aarch64`): opens hardware performance counters directly
 //!   via `perf_event_open(2)` (`cycles`, `instructions`, `branches`, `branch_misses`,

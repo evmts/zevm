@@ -69,7 +69,10 @@ pub fn planRequest(gpa: std.mem.Allocator, raw: []const u8) !Plan {
     if (elements.len > 0 and elements.len <= rpc_pipeline.DEFAULT_MAX_BATCH_SIZE) {
         const items = try a.alloc(Item, elements.len);
         for (elements, items) |element, *item| {
-            item.* = try planItem(a, try std.json.Stringify.valueAlloc(a, element, .{}), element);
+            // A nested array is one invalid member. Replaying it verbatim
+            // would give the pipeline a second top-level executable batch.
+            const raw_item = if (element == .array) "null" else try std.json.Stringify.valueAlloc(a, element, .{});
+            item.* = try planItem(a, raw_item, element);
         }
         return .{ .arena = arena, .items = items, .batch = true };
     }
@@ -85,15 +88,14 @@ fn parseValue(a: std.mem.Allocator, raw: []const u8) !std.json.Value {
 fn planItem(a: std.mem.Allocator, request: []const u8, value: std.json.Value) !Item {
     var item = Item{ .request = request, .id_json = "null", .notification = false, .probe = false };
     if (value != .object) return item;
-    if (value.object.get("id")) |id| {
+    const raw_id = value.object.get("id");
+    if (raw_id) |id| {
         item.id_json = try std.json.Stringify.valueAlloc(a, id, .{});
-    } else {
-        item.notification = true;
     }
-    const method = value.object.get("method") orelse return item;
-    if (method != .string) return item;
+    const method = rpc_pipeline.requestMethod(value.object) orelse return item;
+    item.notification = raw_id == null;
     item.probe = for (no_probe_methods) |name| {
-        if (std.mem.eql(u8, name, method.string)) break false;
+        if (std.mem.eql(u8, name, method)) break false;
     } else true;
     return item;
 }
@@ -114,11 +116,71 @@ test "planRequest splits a batch and probes only state-changing methods" {
     try std.testing.expectEqualStrings("7", plan.items[3].request);
 }
 
+test "planRequest does not silence or probe malformed request objects" {
+    const raw =
+        \\[{},{"method":"evm_mine"},{"jsonrpc":"1.0","method":"evm_mine"},{"jsonrpc":"2.0","method":false},{"id":4}]
+    ;
+    var plan = try planRequest(std.testing.allocator, raw);
+    defer plan.deinit();
+    try std.testing.expectEqual(@as(usize, 5), plan.items.len);
+    try std.testing.expectEqualStrings("4", plan.items[4].id_json);
+    for (plan.items) |item| {
+        try std.testing.expect(!item.notification and !item.probe);
+    }
+}
+
 test "planRequest keeps malformed and empty batches whole for the pipeline" {
     inline for (.{ "{", "[]", "\"x\"" }) |raw| {
         var plan = try planRequest(std.testing.allocator, raw);
         defer plan.deinit();
         try std.testing.expect(!plan.batch);
         try std.testing.expectEqualStrings(raw, plan.items[0].request);
+    }
+}
+
+test "planRequest never dispatches a nested batch as a standalone request" {
+    const a = std.testing.allocator;
+    const raw =
+        \\[[{"jsonrpc":"2.0","id":8,"method":"evm_mine"}],[],7,{"jsonrpc":"2.0","method":"eth_chainId"}]
+    ;
+    var plan = try planRequest(a, raw);
+    defer plan.deinit();
+    const Handler = struct {
+        fn unexpected(_: std.mem.Allocator, _: []const u8, _: ?std.json.Value) anyerror!std.json.Value {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const registry = @import("rpc/dispatcher.zig").HandlerRegistry{ .on_method = Handler.unexpected };
+    try std.testing.expectEqual(@as(usize, 4), plan.items.len);
+    for (plan.items[0..3]) |item| {
+        try std.testing.expect(!item.probe and !item.notification);
+        const result = (try rpc_pipeline.handleJsonRpcBytes(a, item.request, &registry, .{})).?;
+        defer a.free(result);
+        try std.testing.expectEqualStrings(
+            \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}
+        , result);
+    }
+    try std.testing.expect(plan.items[3].notification);
+}
+
+test "only valid no-id calls disappear from both planner and pipeline (9997720)" {
+    const a = std.testing.allocator;
+    const registry = @import("rpc/dispatcher.zig").HandlerRegistry{};
+    const versions = [_][]const u8{ "null", "2", "\"1.0\"", "\"2.0\"" };
+    const methods = [_][]const u8{ "null", "0", "[]", "\"unknown\"" };
+    for (versions, 0..) |version, i| {
+        for (methods, 0..) |method, j| {
+            for ([_][]const u8{ "", ",\"id\":null", ",\"id\":1" }, 0..) |id, k| {
+                var buffer: [96]u8 = undefined;
+                const raw = try std.fmt.bufPrint(&buffer, "{{\"jsonrpc\":{s},\"method\":{s}{s}}}", .{ version, method, id });
+                var plan = try planRequest(a, raw);
+                defer plan.deinit();
+                const silent = i == 3 and j == 3 and k == 0;
+                try std.testing.expectEqual(silent, plan.items[0].notification);
+                const response = try rpc_pipeline.handleJsonRpcBytes(a, raw, &registry, .{});
+                defer if (response) |bytes| a.free(bytes);
+                try std.testing.expectEqual(silent, response == null);
+            }
+        }
     }
 }

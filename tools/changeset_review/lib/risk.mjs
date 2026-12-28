@@ -187,7 +187,7 @@ export function computeRiskAssessment(telemetry, config) {
   const protectedCount = telemetry.governance?.protectedHits?.length || 0;
   if (protectedCount > 0) {
     govScore += Math.min(48, 22 + protectedCount * 7);
-    govFactors.push(`Modifies ${protectedCount} protected path(s) requiring maintainer review`);
+    govFactors.push(`Modifies ${protectedCount} protected path(s) requiring independent review`);
   }
   const pinChanges = telemetry.governance?.nativePinDiffs?.length || 0;
   if (pinChanges > 0) {

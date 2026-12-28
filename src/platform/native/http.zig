@@ -248,7 +248,7 @@ pub const NativeHttpTransport = struct {
         }
 
         // Capture response headers (e.g., Eth-Consensus-Version for Beacon API).
-        var headers_list: std.ArrayListUnmanaged(platform_http.OwnedHeader) = .empty;
+        var headers_list: std.ArrayList(platform_http.OwnedHeader) = .empty;
         errdefer {
             for (headers_list.items) |*h| h.deinit(allocator);
             headers_list.deinit(allocator);

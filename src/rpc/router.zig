@@ -78,7 +78,7 @@ pub const RpcRouter = struct {
     allocator: std.mem.Allocator,
     platform: platform.PlatformServices = platform.PlatformServices.freestanding(),
     mode_label: []const u8 = "trusted",
-    modules: std.ArrayListUnmanaged(RpcModule) = .empty,
+    modules: std.ArrayList(RpcModule) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, services: platform.PlatformServices) RpcRouter {
         return .{

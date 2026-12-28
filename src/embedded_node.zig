@@ -21,6 +21,7 @@ const node_runtime = @import("node/runtime.zig");
 const platform = @import("platform/root.zig");
 const post_quantum = @import("post_quantum.zig");
 const rpc_dispatcher = @import("rpc/dispatcher.zig");
+const rpc_parse = @import("rpc/parse.zig");
 const rpc_wiring = @import("rpc/dispatch_wiring.zig");
 const rpc_pipeline = @import("rpc/pipeline.zig");
 
@@ -45,6 +46,8 @@ pub const Config = struct {
     enable_pq_precompiles: ?bool = null,
     fork_url: ?[]const u8 = null,
     fork_block_number: ?u64 = null,
+    fork_block_hash: ?[]const u8 = null,
+    fork_cache_dir: ?[]const u8 = null,
     /// Persistent full-node data directory (native only; rejected on WASM).
     datadir: ?[]const u8 = null,
     /// Disk storage engine: `"flat_lsm"` or `"legacy_disk"` (native only).
@@ -135,6 +138,8 @@ fn stringFieldsAreStrings(config_json: []const u8) bool {
     for ([_][]const u8{
         "hardfork",
         "fork_url",
+        "fork_block_hash",
+        "fork_cache_dir",
         "datadir",
         "storage_engine",
         "era1_dir",
@@ -159,6 +164,7 @@ pub fn createNode(config_json: []const u8, transport: Transport) ?*EmbeddedNode 
     defer parsed.deinit();
     const config = parsed.value;
     const resolved = resolveConfig(config) orelse return null;
+    const block_hash = if (config.fork_block_hash) |text| rpc_parse.parseHash32String(text) catch return null else null;
     if (comptime builtin.cpu.arch.isWasm()) {
         if (config.datadir != null or config.storage_engine != null or
             config.era1_dir != null or config.genesis_alloc_path != null) return null;
@@ -177,6 +183,9 @@ pub fn createNode(config_json: []const u8, transport: Transport) ?*EmbeddedNode 
         .post_quantum = resolved.post_quantum,
         .fork_url = config.fork_url,
         .fork_block_number = config.fork_block_number,
+        .fork_block_hash = block_hash,
+        // SDK clients share fork options across hosts. Wasm has no disk cache.
+        .fork_cache_dir = if (comptime builtin.cpu.arch.isWasm()) null else config.fork_cache_dir,
         .datadir = config.datadir,
         .genesis_alloc_path = config.genesis_alloc_path,
         .platform = services,
@@ -313,7 +322,11 @@ fn stepItem(self: *EmbeddedNode, op: *EmbeddedNode.Operation, item: embedded_nod
         }
         if (self.http.fault) |fault| return .{ .failed = fault };
     }
-    if (item.probe and !op.probed and self.runtime.fork_backend != null) {
+    // Dispatch a failed strict lookup directly to obtain its JSON-RPC error.
+    // There is no verified root for a rollback probe in that case.
+    const strict_failed = self.runtime.fork_header_status == .failed and
+        self.runtime.fork_config != null and self.runtime.fork_config.?.block_hash != null;
+    if (item.probe and !op.probed and self.runtime.fork_backend != null and !strict_failed) {
         const settled = probeStep(self, item.request) catch |err| return .{ .failed = err };
         if (!settled) return .pending;
         op.probed = true;

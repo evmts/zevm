@@ -103,7 +103,7 @@ pub const ManualScheduler = struct {
     };
 
     allocator: std.mem.Allocator,
-    tasks: std.ArrayListUnmanaged(Task) = .empty,
+    tasks: std.ArrayList(Task) = .empty,
     next_handle: TaskHandle = 1,
 
     const vtable = Scheduler.VTable{

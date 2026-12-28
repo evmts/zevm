@@ -42,9 +42,59 @@ fn defaultBlockCtx(number: u64) guillotine_mini.BlockContext {
 pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
+    var args = try init.args.iterateAllocator(allocator);
+    defer args.deinit();
+    _ = args.skip();
+    if (args.next()) |first| {
+        if (std.mem.eql(u8, first, "--metal")) return benchMetal(allocator);
+    }
+
     const cfg = try harness.parseArgs(allocator, init.args, "block-builder");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
+
+    // 9f54b20: compare the Engine body counter with the previous full
+    // serialization path on one shared workload. Header encoding is
+    // outside the counter benchmark, as in executionPayloadRlpSize.
+    {
+        const raw = try allocator.alloc(u8, 1024);
+        defer allocator.free(raw);
+        @memset(raw, 2);
+        var txs: [128]primitives.BlockBody.TransactionData = undefined;
+        for (&txs) |*tx| tx.* = .{ .raw = raw };
+        var header = primitives.BlockHeader.init();
+        header.base_fee_per_gas = 7;
+        header.withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
+        var buf: [1024]u8 = undefined;
+        const Ctx = struct {
+            allocator: std.mem.Allocator,
+            header: primitives.BlockHeader.BlockHeader,
+            header_size: usize,
+            body: primitives.BlockBody.BlockBody,
+        };
+        var ctx = Ctx{
+            .allocator = allocator,
+            .header = header,
+            .header_size = (try primitives.BlockHeader.rlpEncodeInto(&header, &buf)).?.len,
+            .body = .{ .transactions = &txs, .ommers = &.{}, .withdrawals = &.{} },
+        };
+        const serialized = try primitives.Block.from(&ctx.header, &ctx.body, allocator);
+        if (serialized.size != zevm.block_builder.executionPayloadRlpSize(ctx.header_size, &txs, &.{}))
+            return error.UnexpectedBlockSize;
+
+        try runner.run("block_builder/payload_size_count_128", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                const size = zevm.block_builder.executionPayloadRlpSize(c.header_size, c.body.transactions, c.body.withdrawals);
+                std.mem.doNotOptimizeAway(size);
+            }
+        }.f, .{});
+        try runner.run("block_builder/payload_size_serialize_128", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                const block = try primitives.Block.from(&c.header, &c.body, c.allocator);
+                std.mem.doNotOptimizeAway(block.size);
+            }
+        }.f, .{});
+    }
 
     // 1. Empty block build
     {
@@ -350,4 +400,124 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     try runner.finish();
+}
+
+const Workload = enum { log, storage, compute, hash };
+
+fn contractCode(a: std.mem.Allocator, workload: Workload) ![]u8 {
+    var code: std.ArrayList(u8) = .empty;
+    errdefer code.deinit(a);
+    // Seed a 256-bit word with the sender's input, then emit the result.
+    try code.appendSlice(a, &.{ 0x5f, 0x35 });
+    switch (workload) {
+        .log => {},
+        .storage => try code.appendSlice(a, &.{ 0x80, 0x33, 0x55 }), // SSTORE(CALLER, input)
+        .compute => {
+            // Loop 1024 times with a live accumulator and a decreasing counter.
+            try code.appendSlice(a, &.{
+                0x61, 0x04, 0x00, 0x5b, 0x90, 0x60, 3, 0x02, 0x60, 7, 0x01, 0x90,
+                0x60, 1,    0x90, 0x03, 0x80, 0x60, 5, 0x57, 0x50,
+            });
+        },
+        .hash => {
+            // Each hash depends on the previous one.
+            for (0..128) |_| try code.appendSlice(a, &.{ 0x5f, 0x52, 0x61, 4, 0, 0x5f, 0x20 });
+        },
+    }
+    try code.appendSlice(a, &.{ 0x5f, 0x52, 0x60, 32, 0x5f, 0xa0, 0x00 });
+    return code.toOwnedSlice(a);
+}
+
+const TimedBlock = struct {
+    result: zevm.block_builder.BlockResult,
+    ns: u64,
+};
+
+fn timeBlock(
+    a: std.mem.Allocator,
+    txs: []const zevm.tx_processor.ExecutionTx,
+    code: []const u8,
+    session: ?*zevm.block_builder.MetalSession,
+) !TimedBlock {
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = zevm.host_adapter.HostAdapter{ .state = &sm };
+    for (txs) |tx| try sm.setBalance(tx.caller, 1_000_000_000_000_000_000);
+    try sm.setCode(txs[0].tx.to.?, code);
+    var ctx = defaultBlockCtx(1);
+    ctx.block_gas_limit = 60_000_000;
+    ctx.block_timestamp = 1_720_000_000; // Cancun, before Prague activation.
+    const started = std.Io.Clock.awake.now(harness.io());
+    var result = try zevm.block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), txs, ctx, .{
+        .gpu_shadow = session,
+        .fork = .cancun,
+        .hardfork_config = .{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+    });
+    const ns: u64 = @intCast(@max(0, std.Io.Clock.awake.now(harness.io()).nanoseconds - started.nanoseconds));
+    errdefer result.deinit(a);
+    for (result.receipts) |receipt| {
+        if (!receipt.status.?.success or receipt.logs.len != 1 or receipt.logs[0].data.len != 32)
+            return error.InvalidBenchmarkReceipt;
+    }
+    return .{ .result = result, .ns = ns };
+}
+
+fn benchMetal(a: std.mem.Allocator) !void {
+    var session = zevm.block_builder.MetalSession{ .mode = .execute };
+    defer session.deinit();
+    std.debug.print("backend,workload,transactions,trial,first,cpu_ns,metal_ns,gas,executed,fallbacks\n", .{});
+    for ([_]Workload{ .log, .storage, .compute, .hash }) |kind| {
+        const code = try contractCode(a, kind);
+        defer a.free(code);
+        for ([_]usize{ 8, 256, 512 }) |count| {
+            const txs = try a.alloc(zevm.tx_processor.ExecutionTx, count);
+            defer a.free(txs);
+            const data = try a.alloc([32]u8, count);
+            defer a.free(data);
+            for (txs, data, 0..) |*item, *input, i| {
+                std.mem.writeInt(u256, input, i + 1, .big);
+                item.* = .{
+                    .caller = makeAddress(10_000 + i),
+                    .tx = .{
+                        .nonce = 0,
+                        .gas_price = 2_000_000_000,
+                        .gas_limit = 100_000,
+                        .to = makeAddress(2000),
+                        .value = 0,
+                        .data = input,
+                        .v = 0,
+                        .r = @splat(0),
+                        .s = @splat(0),
+                    },
+                };
+            }
+            // Record cold + warmup, then ten alternating measured pairs.
+            for (0..12) |trial| {
+                const before = session.executed;
+                const first_gpu = trial % 2 != 0;
+                var first = try timeBlock(a, txs, code, if (first_gpu) &session else null);
+                defer first.result.deinit(a);
+                var second = try timeBlock(a, txs, code, if (first_gpu) null else &session);
+                defer second.result.deinit(a);
+                const executed = session.executed - before;
+                if (executed != count or session.fallbacks != 0) {
+                    std.debug.print("Metal consumed {d} of {d} calls, {d} fallbacks\n", .{
+                        executed, count, session.fallbacks,
+                    });
+                    return error.MetalNotUsed;
+                }
+                if (!std.meta.eql(first.result.state_root, second.result.state_root) or
+                    !std.meta.eql(first.result.transactions_root, second.result.transactions_root) or
+                    !std.meta.eql(first.result.receipts_root, second.result.receipts_root) or
+                    !std.meta.eql(first.result.logs_bloom, second.result.logs_bloom) or
+                    first.result.total_gas_used != second.result.total_gas_used) return error.BlockMismatch;
+                std.debug.print("{s},{s},{d},{d},{s},{d},{d},{d},{d},{d}\n", .{
+                    @tagName(zevm.evm_backend.default_backend), @tagName(kind),                         count,                                  trial,
+                    if (first_gpu) "metal" else "cpu",          if (first_gpu) second.ns else first.ns, if (first_gpu) first.ns else second.ns, first.result.total_gas_used,
+                    executed,                                   session.fallbacks,
+                });
+            }
+        }
+    }
 }

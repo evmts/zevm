@@ -266,6 +266,12 @@ pub const NoopTelemetry = struct {
     pub inline fn currentBlockProfile() ?*BlockStageProfile {
         return null;
     }
+
+    pub inline fn suspendBlockProfile() ?*BlockStageProfile {
+        return null;
+    }
+
+    pub inline fn resumeBlockProfile(_: ?*BlockStageProfile) void {}
 };
 
 /// Injects an explicit monotonic clock for telemetry timestamps (e.g. `ManualClock`
@@ -399,6 +405,16 @@ pub inline fn elapsedNs(start: i128) u64 {
 pub inline fn currentBlockProfile() ?*BlockStageProfile {
     if (!isEnabled()) return null;
     return tls_active_block;
+}
+
+pub inline fn suspendBlockProfile() ?*BlockStageProfile {
+    const prev = tls_active_block;
+    tls_active_block = null;
+    return prev;
+}
+
+pub inline fn resumeBlockProfile(prev: ?*BlockStageProfile) void {
+    tls_active_block = prev;
 }
 
 pub const BlockScope = struct {
@@ -1039,6 +1055,52 @@ test "telemetry: child stage spans, RPC spans, lifetime monotonicity, and multi-
     setTraceFilePath(trace_path);
     defer setTraceFilePath("");
     flushTraceFileIfConfigured(allocator);
-    const st = try std.Io.Dir.cwd().statFile(std.testing.io, trace_path, .{});
+    const st = try std.Io.Dir.cwd().statFile(native_io.handle(), trace_path, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+}
+
+test "history: RPC bursts preserve total counts, cardinality and snapshot names through reset" {
+    if (comptime builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
+    reset();
+    setEnabled(true);
+    defer {
+        setEnabled(false);
+        reset();
+    }
+    const calls = 2048;
+    var prng = std.Random.DefaultPrng.init(0xe6fb1a8);
+    for (0..calls) |i| {
+        var label: [80]u8 = undefined;
+        const method = try std.fmt.bufPrint(&label, "eth_method_{d}\n{d}", .{ i, prng.random().int(u64) });
+        recordRpc(method, 3, 1, 1, 1, i % 2 == 0);
+    }
+    const stats = try std.testing.allocator.create(PrometheusSnapshot);
+    defer std.testing.allocator.destroy(stats);
+    copyPrometheusSnapshot(stats);
+    try std.testing.expectEqual(MAX_RPC_METHODS, stats.rpc_method_count);
+    var total: u64 = 0;
+    var errors: u64 = 0;
+    for (stats.rpc_methods[0..stats.rpc_method_count], 0..) |*slot, i| {
+        try std.testing.expect(std.mem.findScalar(u8, slot.methodName(), '\n') == null);
+        if (i == MAX_RPC_METHODS - 1) {
+            try std.testing.expectEqualStrings("_other", slot.methodName());
+            try std.testing.expectEqual(@as(u64, calls - MAX_RPC_METHODS + 1), slot.count);
+        } else {
+            try std.testing.expectEqual(@as(u64, 1), slot.count);
+        }
+        total += slot.count;
+        errors += slot.errors;
+    }
+    try std.testing.expectEqual(@as(u64, calls), total);
+    try std.testing.expectEqual(@as(u64, calls / 2), errors);
+    const snapshot = try std.testing.allocator.create(TraceSnapshot);
+    defer std.testing.allocator.destroy(snapshot);
+    copyTraceSnapshot(snapshot);
+    reset();
+    recordRpc("replacement", 4, 1, 2, 1, false);
+    try std.testing.expectEqual(@as(usize, calls), snapshot.trace_count);
+    for (snapshot.traces[0..snapshot.trace_count], 0..) |event, i| {
+        const slot = &stats.rpc_methods[@min(i, MAX_RPC_METHODS - 1)];
+        try std.testing.expectEqualStrings(slot.methodName(), event.name());
+    }
 }

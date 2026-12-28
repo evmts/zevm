@@ -372,8 +372,8 @@ fn runArchive(io: std.Io, a: Allocator, archive_path: []const u8, opts: Options,
     const window = try a.alloc(u8, std.compress.flate.max_window_len);
     defer a.free(window);
     var decompress = std.compress.flate.Decompress.init(&file_reader.interface, .gzip, window);
-    var file_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var link_name_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var file_name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var link_name_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var it = std.tar.Iterator.init(&decompress.reader, .{
         .file_name_buffer = &file_name_buffer,
         .link_name_buffer = &link_name_buffer,

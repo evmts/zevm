@@ -77,7 +77,7 @@ fn poolEntriesFiltered(
     var pending: std.json.ObjectMap = .empty;
     var queued: std.json.ObjectMap = .empty;
 
-    var ready_ranges = std.AutoHashMapUnmanaged([20]u8, txpool_mod.TransactionPool.ReadyRange){};
+    var ready_ranges = std.AutoHashMapUnmanaged([20]u8, txpool_mod.TransactionPool.ReadyRange).empty;
     defer ready_ranges.deinit(allocator);
 
     for (rt.pool.items()) |tx| {

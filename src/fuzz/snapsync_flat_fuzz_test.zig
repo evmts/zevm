@@ -167,7 +167,7 @@ pub fn runSnapTrieRangeProof(allocator: std.mem.Allocator, input: []const u8) !v
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var proof_nodes = std.ArrayListUnmanaged([]const u8).empty;
+    var proof_nodes = std.ArrayList([]const u8).empty;
     try snap_trie.prove(arena, leaves[0..count], origin, &proof_nodes);
     try snap_trie.prove(arena, leaves[0..count], leaves[end_idx].key, &proof_nodes);
 

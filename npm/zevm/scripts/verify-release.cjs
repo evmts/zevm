@@ -2,8 +2,8 @@
 
 // Fails unless every published version string agrees: the main package, each
 // platform package, the main package's optionalDependencies, build.zig.zon,
-// and the version the native ABI reports. Pass a tag (or set GITHUB_REF_NAME
-// in a tag build) to also require it to equal v<version>.
+// the version the native ABI reports, and src/cli.zig VERSION. Pass a tag (or
+// set GITHUB_REF_NAME in a tag build) to also require it to equal v<version>.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -37,6 +37,11 @@ invariant(zonVersion === version, `build.zig.zon version ${zonVersion} != ${vers
 const cBindings = fs.readFileSync(path.resolve(repoRoot, "src/c_bindings.zig"), "utf8");
 const nativeVersion = cBindings.match(/const ZEVM_VERSION[^=]*=\s*"([^"]+)"/)?.[1];
 invariant(nativeVersion === version, `src/c_bindings.zig ZEVM_VERSION ${nativeVersion} != ${version}`);
+
+// cli.VERSION feeds web3_clientVersion, `zevm --version`, MCP serverInfo, and OTLP.
+const cli = fs.readFileSync(path.resolve(repoRoot, "src/cli.zig"), "utf8");
+const cliVersion = cli.match(/pub const VERSION\s*(?::[^=]*)?=\s*"([^"]+)"/)?.[1];
+invariant(cliVersion === version, `src/cli.zig VERSION ${cliVersion} != ${version}`);
 
 const platformNames = new Set();
 for (const entry of fs.readdirSync(platformsRoot, { withFileTypes: true })) {

@@ -52,8 +52,8 @@ pub const PairId = usize;
 /// mismatch is written to stderr as it is found.
 pub const Gate = struct {
     arena: std.mem.Allocator,
-    pairs: std.ArrayListUnmanaged(PairVerdict) = .empty,
-    mismatches: std.ArrayListUnmanaged(Mismatch) = .empty,
+    pairs: std.ArrayList(PairVerdict) = .empty,
+    mismatches: std.ArrayList(Mismatch) = .empty,
     print: bool = true,
     /// Recorded and printed mismatches are capped; counts stay exact.
     max_recorded: usize = 256,

@@ -19,7 +19,7 @@ pub const Snapshot = struct {
     pub fn take(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !Snapshot {
         rt.runtime_mutex.lock();
         defer rt.runtime_mutex.unlock();
-        var txs = std.ArrayListUnmanaged(PoolTx).empty;
+        var txs = std.ArrayList(PoolTx).empty;
         errdefer txs.deinit(allocator);
         for (rt.pool.items()) |tx| {
             // Unsigned dev transactions (no raw envelope) cannot be relayed.
@@ -50,11 +50,11 @@ pub const Snapshot = struct {
             try peer.sendEth(.new_block_hashes, bytes);
             peer.announced_head = self.head_hash;
         }
-        var types = std.ArrayListUnmanaged(u8).empty;
+        var types = std.ArrayList(u8).empty;
         defer types.deinit(allocator);
-        var sizes = std.ArrayListUnmanaged(u32).empty;
+        var sizes = std.ArrayList(u32).empty;
         defer sizes.deinit(allocator);
-        var hashes = std.ArrayListUnmanaged([32]u8).empty;
+        var hashes = std.ArrayList([32]u8).empty;
         defer hashes.deinit(allocator);
         {
             peer.write_mutex.lock();

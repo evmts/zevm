@@ -5,7 +5,6 @@
 //! `std.http.Server` networking so CLI, N-API, C ABI, Browser WASM, and
 //! Cloudflare Workers all share one transport-independent protocol engine.
 const std = @import("std");
-const native_io = @import("../platform/native/io.zig");
 const jsonrpc = @import("jsonrpc");
 const platform_clock = @import("../platform/clock.zig");
 const dispatcher = @import("dispatcher.zig");
@@ -24,7 +23,7 @@ pub const RequestPolicy = struct {
 };
 
 /// Validates an Engine API `Authorization: Bearer <jwt>` header using an
-/// injected `platform.Clock` instead of wall-clock `native_io.timestamp()`.
+/// injected `platform.Clock` instead of wall-clock `timestamp()`.
 pub fn validateJwtBearerWithClock(
     auth_header: []const u8,
     secret: []const u8,
@@ -110,13 +109,13 @@ pub fn handleJsonRpcBytes(
         return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
     }
 
-    const parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
+    const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, scratch, body, .{ .allocate = .alloc_if_needed }) catch |err| switch (err) {
         // Running out of memory is not the client's fault; do not call valid JSON a parse error.
         error.OutOfMemory => return error.OutOfMemory,
         else => return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.PARSE_ERROR, "Parse error"),
     };
 
-    switch (parsed.value) {
+    switch (parsed_value) {
         .object => |obj| {
             const response = try dispatchObject(scratch, obj, handlers, policy);
             if (response == null) return null;
@@ -129,7 +128,7 @@ pub fn handleJsonRpcBytes(
             if (arr.items.len == 0 or arr.items.len > policy.max_batch_size) {
                 return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
             }
-            var responses: std.ArrayListUnmanaged(DispatchedItem) = .empty;
+            var responses: std.ArrayList(DispatchedItem) = .empty;
             for (arr.items) |item| {
                 const resp: ?DispatchedItem = switch (item) {
                     .object => |obj| try dispatchObject(scratch, obj, handlers, policy),
@@ -149,6 +148,15 @@ const DispatchedItem = union(enum) {
     raw: struct { id: ?jsonrpc.envelope.Id, raw_json: []const u8 },
 };
 
+/// An absent id signals a notification only after the version and method are valid.
+/// The embedded step planner must classify the same requests as the dispatcher.
+pub fn requestMethod(obj: std.json.ObjectMap) ?[]const u8 {
+    const version = obj.get("jsonrpc") orelse return null;
+    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return null;
+    const method = obj.get("method") orelse return null;
+    return if (method == .string) method.string else null;
+}
+
 fn dispatchObject(
     allocator: std.mem.Allocator,
     obj: std.json.ObjectMap,
@@ -156,7 +164,6 @@ fn dispatchObject(
     policy: RequestPolicy,
 ) !?DispatchedItem {
     const id_val = obj.get("id");
-    const is_notification = id_val == null;
     const req_id: ?jsonrpc.envelope.Id = if (id_val) |v| switch (v) {
         .integer => |n| .{ .integer = n },
         .string => |s| .{ .string = s },
@@ -164,20 +171,14 @@ fn dispatchObject(
         else => return .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") },
     } else null;
 
-    const version = obj.get("jsonrpc") orelse {
-        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
+    const method = requestMethod(obj) orelse return .{
+        .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(
+            req_id,
+            jsonrpc.envelope.ErrorCode.INVALID_REQUEST,
+            "Invalid Request",
+        ),
     };
-    if (version != .string or !std.mem.eql(u8, version.string, "2.0")) {
-        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
-    }
-
-    const method_val = obj.get("method") orelse {
-        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
-    };
-    if (method_val != .string) {
-        return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request") };
-    }
-    const method = method_val.string;
+    const is_notification = id_val == null;
 
     if (!policy.allow_engine_methods and std.mem.startsWith(u8, method, "engine_")) {
         return if (is_notification) null else .{ .envelope = jsonrpc.envelope.ResponseEnvelope.makeError(req_id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found") };
@@ -356,4 +357,48 @@ test "handleJsonRpcBytes enforces policy and dispatches cleanly without sockets"
         .{},
     );
     try std.testing.expectEqual(@as(?[]u8, null), notif);
+}
+
+test "handleJsonRpcBytes rejects malformed objects before identifying notifications" {
+    const a = std.testing.allocator;
+    const handlers = dispatcher.HandlerRegistry{};
+    const invalid =
+        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}
+    ;
+    const malformed = [_][]const u8{
+        "{}",
+        "{\"method\":\"eth_chainId\"}",
+        "{\"jsonrpc\":\"1.0\",\"method\":\"eth_chainId\"}",
+        "{\"jsonrpc\":2,\"method\":\"eth_chainId\"}",
+        "{\"jsonrpc\":\"2.0\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":7}",
+    };
+    for (malformed) |request| {
+        const reply = (try handleJsonRpcBytes(a, request, &handlers, .{})) orelse return error.MissingResponse;
+        defer a.free(reply);
+        try std.testing.expectEqualStrings(invalid, reply);
+    }
+
+    const tagged = (try handleJsonRpcBytes(a,
+        \\{"jsonrpc":"2.0","id":"x"}
+    , &handlers, .{})) orelse return error.MissingResponse;
+    defer a.free(tagged);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":"x","error":{"code":-32600,"message":"Invalid Request"}}
+    , tagged);
+}
+
+test "handleJsonRpcBytes batches omit only valid notifications" {
+    const a = std.testing.allocator;
+    const handlers = dispatcher.HandlerRegistry{};
+    const request =
+        \\[{},{"jsonrpc":"2.0","method":"unknown"},{"jsonrpc":"2.0","id":null,"method":"unknown"}]
+    ;
+    const reply = (try handleJsonRpcBytes(a, request, &handlers, .{})) orelse return error.MissingResponse;
+    defer a.free(reply);
+    try std.testing.expectEqualStrings(
+        \\[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}},
+    ++
+        \\{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found"}}]
+    , reply);
 }

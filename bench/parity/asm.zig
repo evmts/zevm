@@ -66,9 +66,9 @@ const max_labels: usize = 8;
 
 pub const Asm = struct {
     allocator: std.mem.Allocator,
-    code: std.ArrayListUnmanaged(u8) = .empty,
+    code: std.ArrayList(u8) = .empty,
     labels: [max_labels]?u16 = @as([max_labels]?u16, @splat(null)),
-    fixups: std.ArrayListUnmanaged(Fixup) = .empty,
+    fixups: std.ArrayList(Fixup) = .empty,
 
     const Fixup = struct { at: usize, label: u8 };
 

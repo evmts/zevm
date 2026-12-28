@@ -12,6 +12,7 @@ test {
     _ = @import("block_cache_test.zig");
     _ = @import("block_test.zig");
     _ = @import("bloom_test.zig");
+    _ = @import("compaction_plan_test.zig");
     _ = @import("compaction_test.zig");
     _ = @import("manifest_test.zig");
     _ = @import("memtable_test.zig");
@@ -472,6 +473,118 @@ test "a failed manifest swap loses nothing and is retried" {
     try expectNumbered(store, written);
 }
 
+test "bulk trie reset cannot resurrect a pending log entry on reopen" {
+    var h: Harness = undefined;
+    try h.init(.{ .background_compaction = true, .full_sync = false });
+    defer h.deinit();
+    try h.store.backend().write(&.{
+        .{ .column = .trie_storage, .key = "stale", .value = "old" },
+        .{ .column = .accounts, .key = "flat", .value = "keep" },
+    }, true);
+    try h.store.resetColumnForBulk(.trie_storage);
+    try expectValue(h.store.backend(), .trie_storage, "stale", null);
+    try h.reopen();
+    try expectValue(h.store.backend(), .trie_storage, "stale", null);
+    try expectValue(h.store.backend(), .accounts, "flat", "keep");
+}
+
+test "bulk trie reset retains the live replacement across a failed manifest and a retry" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    try h.store.backend().write(&.{
+        .{ .column = .trie_accounts, .key = "stale", .value = "old" },
+        .{ .column = .code, .key = "flat", .value = "keep" },
+    }, true);
+    try h.store.flush();
+    {
+        const it = try h.store.backend().iterate(testing.allocator, .trie_accounts, "");
+        defer it.deinit();
+        try h.tmp.dir.createDirPath(std.testing.io, "kv/MANIFEST.tmp");
+        if (h.store.resetColumnForBulk(.trie_accounts)) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.IsDir, error.AccessDenied => {},
+            else => return err,
+        }
+        try testing.expectEqual(@as(usize, 1), h.store.retired.items.len);
+        try expectValue(h.store.backend(), .trie_accounts, "stale", null);
+        try h.tmp.dir.deleteDir(std.testing.io, "kv/MANIFEST.tmp");
+        try h.store.resetColumnForBulk(.trie_accounts);
+        try testing.expectEqual(@as(usize, 0), h.store.retired.items.len);
+        const old = (try it.next()) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("old", old.value);
+    }
+    try h.reopen();
+    try expectValue(h.store.backend(), .trie_accounts, "stale", null);
+    try expectValue(h.store.backend(), .code, "flat", "keep");
+}
+
+fn makeBulkTable(store: *native_flat_kv.NativeFlatKv, column: kv.Column) ![]*@import("sstable.zig").Table {
+    var shard = native_flat_kv.NativeFlatKv.BulkShardWriter.init(store, column, 64 * 1024);
+    defer shard.deinit();
+    try shard.putSorted("node", column.name());
+    return shard.finish();
+}
+
+fn dropBulkTables(tables: []*@import("sstable.zig").Table, installed: bool) void {
+    for (tables) |table| {
+        if (!installed) table.obsolete.store(true, .release);
+        table.release();
+    }
+    testing.allocator.free(tables);
+}
+
+test "bulk trie activation takes both columns before manifest failure and preserves files on retry" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    {
+        var installed = false;
+        const accounts = try makeBulkTable(&h.store, .trie_accounts);
+        defer dropBulkTables(accounts, installed);
+        const storage = try makeBulkTable(&h.store, .trie_storage);
+        defer dropBulkTables(storage, installed);
+        try h.tmp.dir.createDirPath(std.testing.io, "kv/MANIFEST.tmp");
+        if (h.store.installBulkTrie(accounts, storage, &installed)) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.IsDir, error.AccessDenied => {},
+            else => return err,
+        }
+        try testing.expect(installed);
+        try h.tmp.dir.deleteDir(std.testing.io, "kv/MANIFEST.tmp");
+    }
+    try h.store.flush();
+    try h.reopen();
+    for ([_]kv.Column{ .trie_accounts, .trie_storage }) |col| {
+        try expectValue(h.store.backend(), col, "node", col.name());
+    }
+}
+
+test "bulk trie rejects an overlapping second column without publishing the first" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    {
+        const original = try makeBulkTable(&h.store, .trie_storage);
+        defer dropBulkTables(original, true);
+        try h.store.installBulkLevel4(.trie_storage, original);
+        var installed = false;
+        const accounts = try makeBulkTable(&h.store, .trie_accounts);
+        defer dropBulkTables(accounts, installed);
+        const storage = try makeBulkTable(&h.store, .trie_storage);
+        defer dropBulkTables(storage, installed);
+        try testing.expectError(error.Corrupt, h.store.installBulkTrie(accounts, storage, &installed));
+        try testing.expect(!installed);
+        try expectValue(h.store.backend(), .trie_accounts, "node", null);
+    }
+    try h.store.flush();
+    try h.reopen();
+    try expectValue(h.store.backend(), .trie_accounts, "node", null);
+    try expectValue(h.store.backend(), .trie_storage, "node", kv.Column.trie_storage.name());
+}
+
 // ---- compaction ----
 
 /// Applies the same random puts, deletes and range deletes to both stores.
@@ -652,9 +765,19 @@ const Reader = struct {
         const it = try self.store.iterate(alloc, .meta, "");
         defer it.deinit();
         var first: [8]u8 = undefined;
-        @memcpy(&first, (try it.next() orelse return error.KeyLost).value);
-        const second = try it.next() orelse return error.KeyLost;
+        @memcpy(&first, (try it.next(std.testing.io) orelse return error.KeyLost).value);
+        const second = try it.next(std.testing.io) orelse return error.KeyLost;
         if (!std.mem.eql(u8, &first, second.value)) return error.TornBatch;
+
+        // A new read may observe a later commit. It cannot see an older
+        // version of the account from the generation already visible in meta.
+        const generation = std.mem.readInt(u64, &first, .big);
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(generation % 2000), .big);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(alloc);
+        if (!try self.store.get(.accounts, &key, &out, alloc)) return error.KeyLost;
+        if (std.mem.readInt(u64, out.items[4..12], .big) < generation) return error.TornBatch;
     }
 };
 
@@ -685,6 +808,28 @@ test "four readers see complete batches while a writer flushes and compacts" {
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
+                value[4..12].* = generation;
+                // Exercise parallel column linking while readers hold snapshots.
+                if (i % 512 == 0) {
+                    var ops: [2048]kv.Op = undefined;
+                    for (0..1024) |j| {
+                        ops[2 * j] = .{ .column = .accounts, .key = &key, .value = &value };
+                        ops[2 * j + 1] = .{
+                            .column = .meta,
+                            .key = if (j % 2 == 0) "z" else "a",
+                            .value = &generation,
+                        };
+                    }
+                    return target.write(&ops, false);
+                }
+                if (i % 32 == 0) {
+                    var batch: [33]kv.Op = undefined;
+                    for (batch[0..32], 0..) |*op, j| {
+                        op.* = .{ .column = .meta, .key = if (j % 2 == 0) "z" else "a", .value = &generation };
+                    }
+                    batch[32] = .{ .column = .accounts, .key = &key, .value = &value };
+                    return target.write(&batch, false);
+                }
                 try target.write(&.{
                     .{ .column = .meta, .key = "a", .value = &generation },
                     .{ .column = .accounts, .key = &key, .value = &value },
@@ -748,6 +893,7 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
                 value[0..4].* = key;
                 var generation: [8]u8 = undefined;
                 std.mem.writeInt(u64, &generation, i, .big);
+                value[4..12].* = generation;
                 try target.write(&.{
                     .{ .column = .meta, .key = "a", .value = &generation },
                     .{ .column = .accounts, .key = &key, .value = &value },
@@ -793,4 +939,384 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
         try testing.expectEqualSlices(u8, out_a.items, out_z.items);
     }
     try testing.expect(store_gpa.deinit() == .ok);
+}
+
+test "async flush rotated WAL crash recovery preserves every synced batch across segments" {
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(path);
+
+    var opts = small;
+    opts.background_compaction = true;
+    opts.memtable_bytes = 256;
+
+    // 1. Run writes triggering multiple async flushes + rotated WAL segments, then close cleanly
+    //    WITHOUT calling explicit `flush()`, leaving the final rotated WAL segment live on disk.
+    var store: native_flat_kv.NativeFlatKv = undefined;
+    try store.init(allocator, path, opts);
+    for (0..40) |i| try writeNumbered(store.backend(), @intCast(i), true);
+    store.deinit();
+
+    // Reopen must replay any rotated WAL segment, flush cleanly, and preserve all 40 batches.
+    var reopened: native_flat_kv.NativeFlatKv = undefined;
+    try reopened.init(allocator, path, opts);
+    try expectNumbered(reopened.backend(), 40);
+
+    // 2. Simulate crash mid-rotation (trailing empty rotated segment) AND torn tail on a second segment.
+    reopened.deinit();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal-000000000099.log", .data = "" });
+    try reopened.init(allocator, path, opts);
+    try expectNumbered(reopened.backend(), 40);
+    // Uncommitted empty trailing segment must have been cleaned up.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "kv/wal-000000000099.log", .{}));
+
+    // 3. Simulate crash between WAL rotation and MANIFEST swap:
+    //    reopen with large memtable so batches 40..44 stay unflushed in `wal.log`,
+    //    then synthesize rotated segment `wal-000000000001.log` with batches 45..47 + torn tail.
+    reopened.deinit();
+    var big_opts = opts;
+    big_opts.memtable_bytes = 1024 * 1024;
+    try reopened.init(allocator, path, big_opts);
+    for (40..45) |i| try writeNumbered(reopened.backend(), @intCast(i), true);
+    reopened.deinit();
+
+    // Manually synthesize a rotated segment containing batches 45..47 continuing exact sequence numbers.
+    {
+        var kv_dir = try tmp.dir.openDir(std.testing.io, "kv", .{});
+        defer kv_dir.close(std.testing.io);
+        const wal_bytes = try kv_dir.readFileAlloc(std.testing.io, "wal.log", allocator, .limited(1 << 20 + 1));
+        defer allocator.free(wal_bytes);
+        const hdr = try wal.parseFileHeader(wal_bytes);
+        const manifest = @import("manifest.zig");
+        const listed = try manifest.read(allocator, kv_dir);
+        defer allocator.free(listed.rows);
+        var r = wal.Reader{ .bytes = wal_bytes, .salt = hdr.salt, .applied = listed.header.flushed_seq };
+        while (try r.next()) |_| {}
+
+        var seg = try wal.Wal.createSegment(kv_dir, 1, r.applied, false);
+        defer seg.file.close(std.testing.io);
+        var next_seq = r.applied + 1;
+        for (45..48) |i| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(i), .big);
+            const batch = [_]kv.Op{
+                .{ .column = .accounts, .key = &key, .value = &key },
+                .{ .column = .storage, .key = &key, .value = &key },
+                .{ .column = .history, .key = "latest", .value = &key },
+            };
+            try seg.append(allocator, &batch, next_seq);
+            next_seq += batch.len;
+            try seg.sync(next_seq - 1);
+        }
+        // Append torn partial bytes at the tail of the rotated segment.
+        try seg.file.writePositionalAll(std.testing.io, "ZWB2partial", seg.len);
+    }
+
+    // Reopen must replay wal.log (40..44) + wal-000000000001.log (45..47), drop torn tail,
+    // flush cleanly, delete wal-000000000001.log, and expose all 48 batches identically!
+    try reopened.init(allocator, path, opts);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(u64, "ZWB2partial".len), reopened.stats.recovered_torn_bytes);
+    try expectNumbered(reopened.backend(), 48);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "kv/wal-000000000001.log", .{}));
+}
+
+test "writer_pending fairness prevents install starvation under saturated concurrent readers" {
+    var store_gpa = std.heap.DebugAllocator(.{
+        .thread_safe = true,
+        .safety = true,
+        .stack_trace_frames = 0,
+    }){};
+    const alloc = store_gpa.allocator();
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+        defer alloc.free(path);
+
+        var opts = small;
+        opts.background_compaction = true;
+        var store_impl: native_flat_kv.NativeFlatKv = undefined;
+        try store_impl.init(alloc, path, opts);
+        defer store_impl.deinit();
+        const store = store_impl.backend();
+
+        for (0..64) |i| {
+            var k: [4]u8 = undefined;
+            std.mem.writeInt(u32, &k, @intCast(i), .big);
+            try store.write(&.{.{ .column = .accounts, .key = &k, .value = "seed" }}, false);
+        }
+        try store_impl.flush();
+
+        var done = std.atomic.Value(bool).init(false);
+        const HotReader = struct {
+            store: kv.KvBackend,
+            done: *std.atomic.Value(bool),
+            reads: u64 = 0,
+            fn run(r: *@This()) void {
+                var out = std.ArrayList(u8).empty;
+                defer out.deinit(std.heap.page_allocator);
+                var n: u64 = 0;
+                while (!r.done.load(.acquire)) : (n += 1) {
+                    var k: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &k, @intCast(n & 63), .big);
+                    _ = r.store.get(.accounts, &k, &out, std.heap.page_allocator) catch break;
+                }
+                r.reads = n;
+            }
+        };
+        var readers: [4]HotReader = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (&readers, &threads) |*r, *t| {
+            r.* = .{ .store = store, .done = &done };
+            t.* = try std.Thread.spawn(.{}, HotReader.run, .{r});
+        }
+        var joined = false;
+        defer if (!joined) {
+            done.store(true, .release);
+            for (threads) |t| t.join();
+        };
+
+        // 40 flushes under saturated concurrent readers must make steady bounded progress.
+        for (0..40) |i| {
+            var k: [4]u8 = undefined;
+            std.mem.writeInt(u32, &k, @intCast(i & 63), .big);
+            try store.write(&.{.{ .column = .accounts, .key = &k, .value = "updated" }}, false);
+            try store_impl.flush();
+        }
+        done.store(true, .release);
+        for (threads) |t| t.join();
+        joined = true;
+        var total_reads: u64 = 0;
+        for (readers) |r| total_reads += r.reads;
+        try testing.expect(total_reads > 0);
+        try testing.expectEqual(@as(u32, 0), store_impl.writer_pending.load(.acquire));
+    }
+    try testing.expect(store_gpa.deinit() == .ok);
+}
+
+test "crash: a torn primary WAL before an empty successor is corruption" {
+    var h: Harness = undefined;
+    try h.init(small);
+    defer h.release();
+    try writeNumbered(h.store.backend(), 0, true);
+    h.store.deinit();
+    const image = try h.logBytes();
+    defer testing.allocator.free(image);
+    const truncated = image[0 .. image.len - 1];
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal.log", .data = truncated });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal-000000000001.log", .data = "" });
+    try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
+    const after = try h.logBytes();
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(u8, truncated, after);
+}
+
+test "batched publication keeps caller order for repeated keys across columns and WAL replay" {
+    var h: Harness = undefined;
+    try h.init(.{ .background_compaction = false });
+    defer h.deinit();
+    var ops: [192]kv.Op = undefined;
+    for (&ops, 0..) |*op, i| {
+        op.* = .{
+            .column = if (i % 2 == 0) .accounts else .storage,
+            .key = if (i % 4 < 2) "z" else "a",
+            .value = "old",
+        };
+    }
+    ops[188].value = null;
+    ops[189].value = "slot";
+    ops[190].value = "account";
+    ops[191].value = null;
+    try h.store.backend().write(&ops, true);
+    for (0..3) |i| {
+        if (i == 1) try h.reopen();
+        if (i == 2) try h.store.flush();
+        try expectScan(h.store.backend(), .accounts, "", &.{"a=account"});
+        try expectScan(h.store.backend(), .storage, "", &.{"z=slot"});
+    }
+}
+
+test "parallel column failure preserves the log for retry and recovery" {
+    for ([_]bool{ false, true }) |reopen_first| {
+        var h: Harness = undefined;
+        var options = small;
+        options.background_compaction = true;
+        try h.init(options);
+        defer h.deinit();
+        var ops: [kv.Column.count]kv.Op = undefined;
+        for (std.enums.values(kv.Column), &ops) |column, *op| {
+            op.* = .{ .column = column, .key = "k", .value = column.name() };
+        }
+        try h.store.backend().write(&ops, false);
+        const last = h.store.visible_seq.load(.acquire);
+        try testing.expect(h.store.log_file.synced_seq < last);
+        const original = try h.logBytes();
+        defer testing.allocator.free(original);
+        const seq = h.store.flushed_seq.load(.acquire);
+
+        // Block just the third table creation, irrespective of which column
+        // claims that ID. No completed column may become visible on failure.
+        const memory = h.store.memtableBytes();
+        const generation = h.store.prefix_generation.load(.acquire);
+        var buf: @import("sstable.zig").NameBuffer = undefined;
+        const id = h.store.next_table_id.load(.acquire) + 2;
+        const name = @import("sstable.zig").fileName(&buf, id);
+        for (&h.store.columns) |*column| try column.dir.createDir(std.testing.io, name, .default_dir);
+        try testing.expectError(error.Io, h.store.flush());
+        for (&h.store.columns) |*column| try column.dir.deleteDir(std.testing.io, name);
+        try testing.expectEqual(seq, h.store.flushed_seq.load(.acquire));
+        try testing.expectEqual(last, h.store.log_file.synced_seq);
+        try testing.expectEqual(memory, h.store.memtableBytes());
+        try testing.expectEqual(generation, h.store.prefix_generation.load(.acquire));
+        for (h.store.columns) |column| try testing.expectEqual(@as(usize, 0), column.version.levels[0].len);
+        const after = try h.logBytes();
+        defer testing.allocator.free(after);
+        try testing.expectEqualSlices(u8, original, after);
+
+        if (reopen_first) try h.reopen();
+        for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
+        try h.store.flush();
+        try testing.expectEqual(@as(usize, 0), h.store.memtableBytes());
+        try h.reopen();
+        for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
+    }
+}
+
+test "blocking memtable turnover keeps overwrites and deletes across all columns" {
+    var h: Harness = undefined;
+    var options = small;
+    options.memtable_bytes = 1;
+    try h.init(options);
+    defer h.deinit();
+    var ops: [kv.Column.count]kv.Op = undefined;
+    for (std.enums.values(kv.Column), &ops) |column, *op| {
+        op.* = .{ .column = column, .key = "k", .value = "first" };
+    }
+    const store = h.store.backend();
+    try store.write(&ops, true);
+    for (&ops, 0..) |*op, i| op.value = if (i % 2 == 0) null else op.column.name();
+    try store.write(&ops, true);
+    try store.write(&.{.{ .column = .meta, .key = "separator", .value = "last" }}, true);
+    try testing.expectEqual(@as(u64, 2), h.store.stats.flushes);
+    try h.reopen();
+    for (ops) |op| try expectValue(h.store.backend(), op.column, op.key, op.value);
+    try expectValue(h.store.backend(), .meta, "separator", "last");
+}
+
+test "overlapped column sorts preserve WAL order, reader snapshots and replay after append failure" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    const backend = h.store.backend();
+    try backend.write(&.{.{ .column = .accounts, .key = "old", .value = "before" }}, true);
+
+    // Four large columns exceed the worker limit. Leave gaps between them
+    // and mix in a tiny column to exercise both linking paths in one batch.
+    const columns = [_]kv.Column{ .accounts, .storage, .trie_storage, .history };
+    const ops = try testing.allocator.alloc(kv.Op, 2048 * columns.len + 2);
+    defer testing.allocator.free(ops);
+    var keys: [1024][2]u8 = undefined;
+    for (&keys, 0..) |*key, i| std.mem.writeInt(u16, key, @intCast(i), .big);
+    for (0..2048) |i| {
+        const k = (i * 719) % keys.len;
+        for (columns, 0..) |column, j| {
+            ops[i * columns.len + j] = .{
+                .column = column,
+                .key = &keys[k],
+                .value = if (i < keys.len) "first" else if (k % 3 == 0) null else column.name(),
+            };
+        }
+    }
+    ops[ops.len - 2] = .{ .column = .meta, .key = "marker", .value = "ready" };
+    ops[ops.len - 1] = .{ .column = .accounts, .key = "old", .value = null };
+
+    const before = try h.logBytes();
+    defer testing.allocator.free(before);
+    const generation = h.store.prefix_generation.load(.acquire);
+    const bytes = h.store.memtableBytes();
+    h.store.log_file.broken = true;
+    try testing.expectError(error.Io, backend.write(ops, true));
+    const rejected = try h.logBytes();
+    defer testing.allocator.free(rejected);
+    try testing.expectEqualSlices(u8, before, rejected);
+    try testing.expectEqual(1, h.store.visible_seq.load(.acquire));
+    try testing.expectEqual(generation, h.store.prefix_generation.load(.acquire));
+    try testing.expectEqual(bytes, h.store.memtableBytes());
+    try expectValue(backend, .meta, "marker", null);
+    h.store.log_file.broken = false;
+    {
+        const snapshot = try backend.iterate(testing.allocator, .accounts, "");
+        defer snapshot.deinit();
+        try backend.write(ops, true);
+        const old = (try snapshot.next()).?;
+        try testing.expectEqualStrings("old", old.key);
+        try testing.expectEqualStrings("before", old.value);
+        try testing.expect(try snapshot.next() == null);
+    }
+    const log = try h.logBytes();
+    defer testing.allocator.free(log);
+    var reader = wal.Reader{ .bytes = log, .salt = h.store.log_file.salt, .applied = 1 };
+    for (ops, 2..) |op, seq| {
+        const item = (try reader.next()).?;
+        try testing.expectEqual(seq, item.seq);
+        try testing.expectEqualDeep(op, item.op);
+    }
+    try testing.expect(try reader.next() == null);
+    try checkSortedColumns(backend, &columns, &keys);
+    try h.reopen();
+    try checkSortedColumns(h.store.backend(), &columns, &keys);
+}
+
+fn checkSortedColumns(backend: kv.KvBackend, columns: []const kv.Column, keys: []const [2]u8) !void {
+    try expectValue(backend, .meta, "marker", "ready");
+    for (columns) |column| {
+        const it = try backend.iterate(testing.allocator, column, "");
+        defer it.deinit();
+        for (keys, 0..) |*key, k| {
+            if (k % 3 == 0) continue;
+            const item = (try it.next(std.testing.io)).?;
+            try testing.expectEqualSlices(u8, key, item.key);
+            try testing.expectEqualStrings(column.name(), item.value);
+        }
+        try testing.expect(try it.next(std.testing.io) == null);
+    }
+}
+
+test "cancelled column workers cannot publish when a later batch reuses their sequences" {
+    var h: Harness = undefined;
+    try h.init(.{ .full_sync = false });
+    defer h.deinit();
+    const backend = h.store.backend();
+
+    const ops = try testing.allocator.alloc(kv.Op, 2048);
+    defer testing.allocator.free(ops);
+    for (ops, 0..) |*op, i| {
+        op.* = .{
+            .column = if (i % 2 == 0) .accounts else .storage,
+            .key = "rejected",
+            .value = "must stay absent",
+        };
+    }
+    h.store.log_file.broken = true;
+    try testing.expectError(error.Io, backend.write(ops, false));
+    h.store.log_file.broken = false;
+    // Reuse the same sequence range with different keys. A stale link would
+    // now be visible to readers even though it never reached the WAL.
+    for (ops) |*op| {
+        op.key = "committed";
+        op.value = "ok";
+    }
+    try backend.write(ops, true);
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        try expectValue(backend, column, "committed", "ok");
+        try expectValue(backend, column, "rejected", null);
+    }
+    try h.reopen();
+    for ([_]kv.Column{ .accounts, .storage }) |column| {
+        try expectValue(h.store.backend(), column, "committed", "ok");
+        try expectValue(h.store.backend(), column, "rejected", null);
+    }
 }

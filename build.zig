@@ -7,7 +7,9 @@ const ModuleSet = struct {
     state_manager_mod: *std.Build.Module,
     blockchain_mod: *std.Build.Module,
     crypto_mod: *std.Build.Module,
+    kzg_mod: *std.Build.Module,
     precompiles_mod: *std.Build.Module,
+    voltaire_precompiles_mod: *std.Build.Module,
     jsonrpc_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
     guillotine_mod: ?*std.Build.Module,
@@ -40,6 +42,9 @@ pub fn build(b: *std.Build) void {
         "release-optimize",
         "Optimize mode for release-binaries and npm-platform-artifacts (defaults to -Doptimize when non-Debug, else ReleaseFast)",
     ) orelse (if (optimize != .debug) optimize else .fast);
+    const link_metal = b.option(bool, "gpu-metal", "Link the optional Apple silicon shadow executor from tools/metal/build.sh") orelse false;
+    if (link_metal and (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64))
+        std.debug.panic("-Dgpu-metal requires macOS on Apple silicon", .{});
     const test_filter = b.option([]const u8, "test-filter", "Run matching ZEVM module tests (e.g. safety_rpc_fuzz_test)");
     const test_filters: []const []const u8 = if (test_filter) |filter| &.{filter} else &.{};
     const target_supports_guillotine = !target.result.cpu.arch.isWasm() and target.result.ptrBitWidth() >= 64;
@@ -273,7 +278,7 @@ pub fn build(b: *std.Build) void {
 
     const voltaire = voltaireDependency(b, target, optimize);
     const rust_crypto = configureRustCrypto(b, target, rust_target, optimize, voltaire, skip_rust_build);
-    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root, false);
+    const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root, false, link_metal);
     const mod = modules.zevm_mod;
 
     const exe = addZevmCli(b, target, optimize, modules, want_lto);
@@ -295,6 +300,21 @@ pub fn build(b: *std.Build) void {
     const run_mod_tests = b.addRunArtifact(mod_tests);
     run_mod_tests.step.dependOn(launch_policy_preflight_step);
 
+    // Linking test support must not add the Rust archive to the production module.
+    const kzg_tests = b.addTest(.{
+        .root_module = createKzgModule(
+            b,
+            target,
+            optimize,
+            modules.crypto_mod,
+            modules.ckzg_bindings,
+        ),
+        .filters = test_filters,
+    });
+    linkRustSupport(kzg_tests, target, rust_crypto);
+    const run_kzg_tests = b.addRunArtifact(kzg_tests);
+    run_kzg_tests.step.dependOn(launch_policy_preflight_step);
+
     const precompiles_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/native_precompiles.zig"),
@@ -303,7 +323,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "primitives", .module = modules.primitives_mod },
                 .{ .name = "crypto", .module = modules.crypto_mod },
-                .{ .name = "voltaire_precompiles", .module = voltaire.module("precompiles") },
+                .{ .name = "voltaire_precompiles", .module = modules.voltaire_precompiles_mod },
             },
         }),
         .filters = test_filters,
@@ -349,6 +369,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = modules.kzg_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
@@ -412,6 +433,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = modules.kzg_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
@@ -464,7 +486,7 @@ pub fn build(b: *std.Build) void {
     const verify_modules = if (optimize == .fast)
         modules
     else
-        createModuleSet(b, target, .fast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false);
+        createModuleSet(b, target, .fast, "zevm-verify", verify_voltaire, rust_crypto, false, null, false, false);
     const verify_exports_mod = b.createModule(.{
         .root_source_file = b.path("verify/zig/verify_exports.zig"),
         .target = target,
@@ -565,6 +587,24 @@ pub fn build(b: *std.Build) void {
     schema_config_smoke.addCheck(.{ .expect_stderr_match = "failureClass=schema" });
     startup_smoke_step.dependOn(&schema_config_smoke.step);
 
+    const datadir_lock_smoke_exe = b.addExecutable(.{
+        .name = "datadir-lock-smoke",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/datadir_lock_smoke.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_datadir_lock_smoke = b.addRunArtifact(datadir_lock_smoke_exe);
+    run_datadir_lock_smoke.step.dependOn(launch_policy_preflight_step);
+    run_datadir_lock_smoke.addArtifactArg(exe);
+    const datadir_lock_smoke_step = b.step(
+        "datadir-lock-smoke",
+        "Check that a second zevm process cannot open an owned --datadir",
+    );
+    datadir_lock_smoke_step.dependOn(&run_datadir_lock_smoke.step);
+    startup_smoke_step.dependOn(datadir_lock_smoke_step);
+
     const rlp_tests_mod = b.createModule(.{
         .root_source_file = b.path("tools/rlp_tests.zig"),
         .target = target,
@@ -587,6 +627,13 @@ pub fn build(b: *std.Build) void {
     verify_rlp_step.dependOn(&run_rlp_tests_unit.step);
     verify_rlp_step.dependOn(&run_rlp_tests.step);
 
+    const test_precompiles_step = b.step("test-precompiles", "Run native precompile unit tests");
+    test_precompiles_step.dependOn(&run_precompiles_tests.step);
+
+    const test_lib_step = b.step("test-lib", "Run core zevm library and precompile unit tests");
+    test_lib_step.dependOn(&run_mod_tests.step);
+    test_lib_step.dependOn(&run_precompiles_tests.step);
+
     const test_step = b.step("test", "Run tests");
     if (test_filter == null) {
         test_step.dependOn(&run_test_graph_check.step);
@@ -596,6 +643,7 @@ pub fn build(b: *std.Build) void {
     }
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_precompiles_tests.step);
+    test_step.dependOn(&run_kzg_tests.step);
     test_step.dependOn(&run_c_bindings_tests.step);
     test_step.dependOn(&run_qualification_check_tests.step);
     test_step.dependOn(&run_dependency_preflight_tests.step);
@@ -618,6 +666,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    if (!target.result.cpu.arch.isWasm()) external_verify_exe.stack_size = 32 * 1024 * 1024;
     linkRustSupport(external_verify_exe, target, rust_crypto);
     const run_external_verify = b.addRunArtifact(external_verify_exe);
     run_external_verify.step.dependOn(launch_policy_preflight_step);
@@ -719,6 +768,7 @@ pub fn build(b: *std.Build) void {
         .name = "blockchain-tests",
         .root_module = blockchain_tests_module,
     });
+    if (!target.result.cpu.arch.isWasm()) blockchain_tests.stack_size = 32 * 1024 * 1024;
     linkRustSupport(blockchain_tests, target, rust_crypto);
     const run_blockchain_tests = b.addRunArtifact(blockchain_tests);
     run_blockchain_tests.step.dependOn(launch_policy_preflight_step);
@@ -914,7 +964,7 @@ pub fn build(b: *std.Build) void {
             rust_crypto
         else
             configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
-        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root, false);
+        const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root, false, link_metal);
         if (release_name) |name| {
             const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
             release_exe.root_module.strip = true;
@@ -1059,7 +1109,7 @@ pub fn build(b: *std.Build) void {
     if (guillotine_root != null) requireLlvmForGuillotine(b);
 }
 
-/// Guillotine dispatches opcodes with `.always_tail` calls. Zig 0.15's
+/// Guillotine dispatches opcodes with `.always_tail` calls. Zig's
 /// self-hosted x86_64 backend (the Debug default on x86_64 Linux) rejects them
 /// with "unable to perform tail call", so every compile step reachable from a
 /// top-level step uses LLVM when the Guillotine backend is compiled in.
@@ -1114,6 +1164,8 @@ fn createGuillotineModule(
     zevm_module_name: []const u8,
     primitives_mod: *std.Build.Module,
     crypto_mod: *std.Build.Module,
+    kzg_mod: *std.Build.Module,
+    point_precompiles: *std.Build.Module,
     precompiles_mod: *std.Build.Module,
     guillotine_mini_mod: *std.Build.Module,
 ) GuillotineModules {
@@ -1152,8 +1204,12 @@ fn createGuillotineModule(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "real_crypto", .module = crypto_mod },
+            .{ .name = "kzg_verification", .module = kzg_mod },
         },
     });
+    // Guillotine initializes the setup and Voltaire verifies the proof.
+    // Both sides of that call must use the same context.
+    point_precompiles.addImport("crypto", g_crypto_mod);
 
     const g_precompiles_mod = b.createModule(.{
         .root_source_file = b.path("src/guillotine_precompiles_shim.zig"),
@@ -1241,6 +1297,24 @@ fn createGuillotineModule(
     };
 }
 
+fn createKzgModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    crypto_mod: *std.Build.Module,
+    ckzg_bindings: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/kzg_verification.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "crypto", .module = crypto_mod },
+            .{ .name = "ckzg", .module = ckzg_bindings },
+        },
+    });
+}
+
 fn createModuleSet(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1251,6 +1325,7 @@ fn createModuleSet(
     default_use_guillotine: bool,
     guillotine_root: ?std.Build.LazyPath,
     light_only_wasm: bool,
+    metal: bool,
 ) ModuleSet {
     const enable_guillotine = guillotine_root != null;
     const primitives_mod = voltaire.module("primitives");
@@ -1258,6 +1333,21 @@ fn createModuleSet(
     const blockchain_mod = voltaire.module("blockchain");
     const crypto_mod = voltaire.module("crypto");
     const jsonrpc_mod = voltaire.module("jsonrpc");
+    const c_kzg = voltaire.module("c_kzg");
+    const ckzg_bindings = c_kzg.import_table.get("ckzg_c") orelse @panic("Voltaire is missing the translated c-kzg headers");
+    const blst_bindings = c_kzg.import_table.get("blst_c") orelse @panic("Voltaire is missing the translated blst headers");
+    const kzg_mod = createKzgModule(b, target, optimize, crypto_mod, ckzg_bindings);
+
+    // Voltaire modules can be shared between release, verification and CLI
+    // graphs. Keep the native adapter local to this module set.
+    const upstream = voltaire.module("precompiles");
+    const point_precompiles = if (enable_guillotine) b.createModule(.{
+        .root_source_file = upstream.root_source_file,
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "primitives", .module = primitives_mod }},
+    }) else upstream;
+
     // Every ZEVM module, guillotine-mini and Guillotine import this one
     // `precompiles` module: Voltaire's table with ECRECOVER on libsecp256k1.
     const precompiles_mod = b.createModule(.{
@@ -1267,7 +1357,7 @@ fn createModuleSet(
         .imports = &.{
             .{ .name = "primitives", .module = primitives_mod },
             .{ .name = "crypto", .module = crypto_mod },
-            .{ .name = "voltaire_precompiles", .module = voltaire.module("precompiles") },
+            .{ .name = "voltaire_precompiles", .module = point_precompiles },
         },
     });
 
@@ -1275,6 +1365,7 @@ fn createModuleSet(
     zevm_build_options.addOption(bool, "default_use_guillotine", default_use_guillotine);
     zevm_build_options.addOption(bool, "enable_guillotine", enable_guillotine);
     zevm_build_options.addOption(bool, "light_only_wasm", light_only_wasm);
+    zevm_build_options.addOption(bool, "gpu_metal", metal);
     const zevm_build_options_mod = zevm_build_options.createModule();
 
     // Import the maintained interpreter sources using the same Voltaire modules
@@ -1312,6 +1403,8 @@ fn createModuleSet(
             zevm_module_name,
             primitives_mod,
             crypto_mod,
+            kzg_mod,
+            point_precompiles,
             precompiles_mod,
             guillotine_mini_mod,
         )
@@ -1330,6 +1423,7 @@ fn createModuleSet(
             .{ .name = "precompiles", .module = precompiles_mod },
             .{ .name = "guillotine_mini", .module = guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = kzg_mod },
             .{ .name = "jsonrpc", .module = jsonrpc_mod },
         },
     });
@@ -1340,9 +1434,12 @@ fn createModuleSet(
         zevm_mod.addImport("guillotine_layer2", gm.guillotine_layer2_mod);
     }
 
-    const c_kzg = voltaire.module("c_kzg");
-    const ckzg_bindings = c_kzg.import_table.get("ckzg_c") orelse @panic("Voltaire is missing the translated c-kzg headers");
-    const blst_bindings = c_kzg.import_table.get("blst_c") orelse @panic("Voltaire is missing the translated blst headers");
+    if (metal) {
+        zevm_mod.addObjectFile(b.path(".deps/metal/libzevm_metal.a"));
+        zevm_mod.linkFramework("Metal", .{});
+        zevm_mod.linkFramework("Foundation", .{});
+        zevm_mod.linkSystemLibrary("objc", .{});
+    }
     zevm_mod.addImport("ckzg", ckzg_bindings);
     zevm_mod.addImport("blst", blst_bindings);
 
@@ -1352,7 +1449,9 @@ fn createModuleSet(
         .state_manager_mod = state_manager_mod,
         .blockchain_mod = blockchain_mod,
         .crypto_mod = crypto_mod,
+        .kzg_mod = kzg_mod,
         .precompiles_mod = precompiles_mod,
+        .voltaire_precompiles_mod = point_precompiles,
         .jsonrpc_mod = jsonrpc_mod,
         .guillotine_mini_mod = guillotine_mini_mod,
         .guillotine_mod = if (g_mods) |gm| gm.guillotine_mod else null,
@@ -1707,6 +1806,7 @@ fn addZevmCli(
             },
         }),
     });
+    if (!target.result.cpu.arch.isWasm()) exe.stack_size = 32 * 1024 * 1024;
     if (want_lto) exe.lto = .full;
     linkRustSupport(exe, target, modules.rust_crypto);
     return exe;
@@ -1730,7 +1830,7 @@ fn addBrowserReactor(
     options: BrowserReactorOptions,
 ) *std.Build.Step.Compile {
     const module_name = b.fmt("zevm_browser_{s}", .{if (options.light_only) "light" else "full"});
-    const modules = createModuleSet(b, wasm_target, .small, module_name, wasm_deps, rust_crypto, false, null, options.light_only);
+    const modules = createModuleSet(b, wasm_target, .small, module_name, wasm_deps, rust_crypto, false, null, options.light_only, false);
     const root = createCBindingsModule(b, wasm_target, .small, modules);
     root.root_source_file = b.path(options.root_source);
     root.strip = options.strip;
@@ -1806,6 +1906,7 @@ fn createCBindingsModule(
             .{ .name = "precompiles", .module = modules.precompiles_mod },
             .{ .name = "guillotine_mini", .module = modules.guillotine_mini_mod },
             .{ .name = "zevm_build_options", .module = modules.zevm_build_options_mod },
+            .{ .name = "kzg_verification", .module = modules.kzg_mod },
             .{ .name = "jsonrpc", .module = modules.jsonrpc_mod },
         },
     });
@@ -1833,7 +1934,7 @@ fn addCAbiLibrary(
         .name = name,
         .linkage = linkage,
         .root_module = c_mod,
-        // Zig 0.15.2's self-hosted x86_64 backend (the Debug default on
+        // Zig 0.17.1's self-hosted x86_64 backend (the Debug default on
         // x86_64-linux) miscompiles this shared library: the first RPC
         // dereferences a null allocator vtable. The static archive keeps the
         // default backend, which bundles the Rust crypto objects c-smoke needs.

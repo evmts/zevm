@@ -59,7 +59,7 @@ pub const DiskStore = struct {
     /// Lowest head the staged batch cuts the chain back to, if any.
     truncate_to: ?u64 = null,
     /// Staged blocks; `staged.items[i]` is block `stagedBase() + 1 + i`.
-    staged: std.ArrayListUnmanaged(StoredBlock) = .empty,
+    staged: std.ArrayList(StoredBlock) = .empty,
     /// Reads at blocks below the floor are not served from history.
     history_floor: u64 = 0,
     tracker: dirty_tracker.DirtyTracker,

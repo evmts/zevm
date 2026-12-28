@@ -78,8 +78,8 @@ pub const StorageChange = struct {
 
 /// Previous values of everything one commit really changed.
 pub const ChangeSet = struct {
-    accounts: std.ArrayListUnmanaged(AccountChange) = .empty,
-    storage: std.ArrayListUnmanaged(StorageChange) = .empty,
+    accounts: std.ArrayList(AccountChange) = .empty,
+    storage: std.ArrayList(StorageChange) = .empty,
 
     pub fn deinit(self: *ChangeSet, allocator: std.mem.Allocator) void {
         self.accounts.deinit(allocator);
@@ -102,8 +102,8 @@ pub const DiskStateStore = struct {
     storage: std.AutoHashMapUnmanaged(StorageKey, u256) = .empty,
     /// Staged bytecode not yet known to be on disk.
     codes: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
-    undo_log: std.ArrayListUnmanaged(Undo) = .empty,
-    checkpoints: std.ArrayListUnmanaged(usize) = .empty,
+    undo_log: std.ArrayList(Undo) = .empty,
+    checkpoints: std.ArrayList(usize) = .empty,
     snapshots: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     next_snapshot_id: u64 = 1,
     scratch: std.ArrayList(u8) = .empty,
@@ -199,7 +199,7 @@ pub const DiskStateStore = struct {
 
     /// Stages zero for every committed or staged slot of `address`.
     pub fn clearStorage(self: *DiskStateStore, address: primitives.Address) !void {
-        var doomed = std.ArrayListUnmanaged(u256).empty;
+        var doomed = std.ArrayList(u256).empty;
         defer doomed.deinit(self.allocator);
         const prefix = keys.storageOf(address);
         {

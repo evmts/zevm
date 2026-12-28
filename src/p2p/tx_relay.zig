@@ -15,7 +15,7 @@ pub const max_queued: usize = 4096;
 
 pub const TxRelay = struct {
     mutex: native_io.Mutex = .{},
-    queue: std.ArrayListUnmanaged([]u8) = .empty,
+    queue: std.ArrayList([]u8) = .empty,
     dropped: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     pub fn deinit(self: *TxRelay, allocator: std.mem.Allocator) void {
@@ -42,7 +42,7 @@ pub const TxRelay = struct {
         };
     }
 
-    fn take(self: *TxRelay) std.ArrayListUnmanaged([]u8) {
+    fn take(self: *TxRelay) std.ArrayList([]u8) {
         self.mutex.lock();
         defer self.mutex.unlock();
         const taken = self.queue;

@@ -43,7 +43,7 @@ pub const StorageEngine = enum {
 };
 
 /// Matches `web3_clientVersion` (`zevm/<VERSION>`).
-pub const VERSION = "0.2.0";
+pub const VERSION = "0.3.0";
 
 pub const usage =
     \\Usage: zevm [options]

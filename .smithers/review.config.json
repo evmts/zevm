@@ -16,7 +16,7 @@
     "maintainers": ["roninjin10"]
   },
   "onboarding": {
-    "elevatorPitch": "ZEVM is an embeddable Ethereum execution client and proof-backed beacon light client written in Zig 0.15.2. It executes EVM bytecode through Guillotine (native 64-bit) and Guillotine Mini (32-bit/WASM), uses Voltaire for cryptography/primitives, persists state in a pure-Zig Nethermind-inspired FlatDB + PathTrie + LSM stack, and ships as a single CLI binary, C ABI library, 11-platform Node-API addon, and 1.08 MB browser WASM bundle.",
+    "elevatorPitch": "ZEVM is an embeddable Ethereum execution client and proof-backed beacon light client written in Zig 0.17.1. It executes EVM bytecode through Guillotine (native 64-bit) and Guillotine Mini (32-bit/WASM), uses Voltaire for cryptography/primitives, persists state in a pure-Zig Nethermind-inspired FlatDB + PathTrie + LSM stack, and ships as a single CLI binary, C ABI library, 11-platform Node-API addon, and 1.08 MB browser WASM bundle.",
     "howItWorksSummary": "Follow data from top to bottom: external callers enter via CLI, C ABI, Node-API, WASM, JSON-RPC (8545), Engine API (8551), or P2P devp2p/eth69 -> NodeRuntime coordinates trusted/fullnode or light mode -> BlockBuilder & TxProcessor validate fees/blobs/hardforks and invoke Guillotine via the pluggable evm_backend seam -> state commits atomically to FlatDB + HalfPath PathTrie + pure-Zig NativeFlatKv LSM (or in-memory journaled DB in dev mode) -> everything is continuously guarded by 4-layer formal proofs, 116 fuzz targets, 20 incremental benchmark suites, and 7-category Uphill backpressure.",
     "quickStartCommands": [
       { "label": "Fast repo hygiene & tooling checks", "command": "sh .smithers/checks/fast-check.sh" },
@@ -221,8 +221,8 @@
         "term": "Smithers Cloud & Trust Tiers",
         "aliases": ["smithers", "protectedPaths", "controlled-sandbox", "untrusted", "factory.ts"],
         "category": "Governance",
-        "short": "Incremental cached CI (`PACKAGE.ts`), durable flows (`.smithers/flows/`), split read/write cache tokens, and person-only merge gates.",
-        "detail": "Untrusted PR runs read warm caches from `build.smithers.sh` with zero write credentials. Only attested trunk runs write cache, and humans exclusively approve/merge protected paths."
+        "short": "Incremental cached CI (`PACKAGE.ts`), durable flows (`.smithers/flows/`), split read/write cache tokens, and independent review on GitHub.",
+        "detail": "Untrusted PR runs read warm caches from `build.smithers.sh` with zero write credentials. Only attested trunk runs write cache, and protected paths require independent review."
       },
       {
         "term": "Release Qualification Map",
@@ -465,7 +465,7 @@
       "benchmarks": [],
       "formalLayers": ["Uphill Factory & Trust"],
       "invariants": [
-        "Enforce person-only approve/merge and split read/write cache tokens.",
+        "Enforce independent PR review and split read/write cache tokens.",
         "Regenerate .smithers/factory.json after FACTORY.ts or flow changes."
       ]
     },
@@ -590,7 +590,7 @@
       "title": "Smithers Factory, Build Graph & Trust",
       "color": "#c084fc",
       "priority": 9,
-      "focus": "PACKAGE.ts zigSources soundness, .smithers/FACTORY.ts projection, person-only approve/merge, split read/write cache credentials, docs mirror, llms.txt, and Obsidian wiki links.",
+      "focus": "PACKAGE.ts zigSources soundness, .smithers/FACTORY.ts projection, independent PR review, split read/write cache credentials, docs mirror, llms.txt, and Obsidian wiki links.",
       "triggerPatterns": [".smithers/**", ".agents/**", ".github/**", "PACKAGE.ts", "build.zig*", "docs/**", "tools/**", "scripts/**"],
       "mustCheck": [
         "Run sh .smithers/checks/fast-check.sh and scripts/smthrs ci //.smithers:factory-check."
@@ -752,7 +752,7 @@
       { "label": "//:changeset-review-test", "summary": "Changeset Review engine unit & end-to-end tests", "tier": "fast", "globs": ["tools/changeset_review/**", "tools/changeset_review.mjs", ".smithers/review.config.json"] },
       { "label": "//:factory-tools-test", "summary": "Node unit tests for factory & audit tooling", "tier": "fast", "globs": ["tools/*.mjs", ".smithers/HOME.mjs", ".smithers/wiki/**"] },
       { "label": "//bench:deps-check", "summary": "Exact transitive Zig source soundness for bench PACKAGE.ts", "tier": "fast", "globs": ["src/**/*.zig", "bench/**/*.zig", "bench/**/PACKAGE.ts", "tools/bench_deps_check.mjs"] },
-      { "label": "//:dependency-preflight", "summary": "Zig 0.15.2 & build.zig.zon pin validation", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**"] },
+      { "label": "//:dependency-preflight", "summary": "Zig 0.17.1 & build.zig.zon pin validation", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**"] },
       { "label": "//:build", "summary": "Build ZEVM CLI binary", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] },
       { "label": "//:test", "summary": "Fast Zig unit, startup-smoke & test-graph suite", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] },
       { "label": "//:c-smoke", "summary": "C ABI static-library smoke test", "tier": "core", "globs": ["build.zig", "src/**", "include/**"] },

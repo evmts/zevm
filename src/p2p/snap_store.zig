@@ -12,7 +12,7 @@ pub const Span = struct { start: usize, end: usize };
 
 /// Trie leaves sorted strictly ascending by key. Values are owned.
 pub const Leaves = struct {
-    items: std.ArrayListUnmanaged(snap_trie.Leaf) = .empty,
+    items: std.ArrayList(snap_trie.Leaf) = .empty,
 
     pub fn deinit(self: *Leaves, allocator: std.mem.Allocator) void {
         for (self.items.items) |leaf| allocator.free(leaf.value);

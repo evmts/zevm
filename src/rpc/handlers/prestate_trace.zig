@@ -50,13 +50,13 @@ pub fn parseConfig(value: std.json.Value) !Options {
 }
 
 const Touched = struct {
-    slots: std.AutoArrayHashMapUnmanaged(u256, void) = .{},
+    slots: std.array_hash_map.Auto(u256, void) = .empty,
     selfdestructed: bool = false,
 };
 
 pub const Collector = struct {
     allocator: std.mem.Allocator,
-    accounts: std.AutoArrayHashMapUnmanaged(primitives.Address, Touched) = .{},
+    accounts: std.array_hash_map.Auto(primitives.Address, Touched) = .empty,
     err: ?anyerror = null,
 
     const opcodes = [_]u8{ 0x31, 0x3b, 0x3c, 0x3f, 0x54, 0x55, 0xf1, 0xf2, 0xf4, 0xfa, 0xff };
@@ -155,10 +155,10 @@ const AccountValues = struct {
 };
 
 /// Collected account values read from one state, aligned with the collector.
-const Snapshot = struct {
+pub const Snapshot = struct {
     accounts: []AccountValues,
 
-    fn read(allocator: std.mem.Allocator, collector: *const Collector, sm: *state_manager.StateManager) !Snapshot {
+    pub fn read(allocator: std.mem.Allocator, collector: *const Collector, sm: *state_manager.StateManager) !Snapshot {
         const accounts = try allocator.alloc(AccountValues, collector.accounts.count());
         var filled: usize = 0;
         errdefer {
@@ -172,7 +172,7 @@ const Snapshot = struct {
         return .{ .accounts = accounts };
     }
 
-    fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         for (self.accounts) |values| freeValues(allocator, values);
         allocator.free(self.accounts);
     }
@@ -214,6 +214,19 @@ pub fn writeAfterExecution(
     defer post.deinit(allocator);
     sm.revert();
     reverted = true;
+    try writeAfterRevert(allocator, collector, sm, post, options, writer);
+}
+
+/// The caller already captured the transaction's post-state and reverted its
+/// checkpoint. This lets block simulation finish its commitments before rewind.
+pub fn writeAfterRevert(
+    allocator: std.mem.Allocator,
+    collector: *const Collector,
+    sm: *state_manager.StateManager,
+    post: Snapshot,
+    options: Options,
+    writer: *std.Io.Writer,
+) !void {
     var pre = try Snapshot.read(allocator, collector, sm);
     defer pre.deinit(allocator);
     const view = View{ .allocator = allocator, .collector = collector, .pre = pre.accounts, .post = post.accounts };

@@ -23,21 +23,8 @@ const code_cache_slots: usize = 4096;
 const bulk_table_bytes: u64 = 64 * 1024 * 1024;
 const monster_contract_node_threshold: usize = 200_000;
 
-pub const MissingStorage = struct {
-    account_hash: [32]u8,
-    storage_root: [32]u8,
-};
-
-pub const BuildResult = struct {
-    root: [32]u8,
-    missing_storage: []MissingStorage = &.{},
-    missing_codes: [][32]u8 = &.{},
-
-    pub fn deinit(self: *BuildResult, allocator: std.mem.Allocator) void {
-        if (self.missing_storage.len > 0) allocator.free(self.missing_storage);
-        if (self.missing_codes.len > 0) allocator.free(self.missing_codes);
-    }
-};
+pub const MissingStorage = flat_sink.MissingStorage;
+pub const BuildResult = flat_sink.BuildResult;
 
 const OwnedKvPair = struct {
     column: kv_mod.Column,
@@ -63,9 +50,9 @@ const ArenaKvPair = struct {
 const ShardResult = struct {
     child_ref: node_codec.ChildRef = .empty,
     account_count: u64 = 0,
-    missing_storage: std.ArrayListUnmanaged(MissingStorage) = .empty,
-    missing_codes: std.ArrayListUnmanaged([32]u8) = .empty,
-    top_ops: std.ArrayListUnmanaged(OwnedKvPair) = .empty,
+    missing_storage: std.ArrayList(MissingStorage) = .empty,
+    missing_codes: std.ArrayList([32]u8) = .empty,
+    top_ops: std.ArrayList(OwnedKvPair) = .empty,
     acct_tables: []*lsm_sstable.Table = &.{},
     stor_tables: []*lsm_sstable.Table = &.{},
     err: ?anyerror = null,
@@ -259,9 +246,9 @@ const BulkBucketStore = struct {
     /// When true, `nibbles.len <= 1` nodes route to `top_ops` so bucket flushes on
     /// `byte0` remain strictly disjoint from shorter-prefix parent nodes.
     route_short_to_top: bool,
-    top_ops: *std.ArrayListUnmanaged(OwnedKvPair),
+    top_ops: *std.ArrayList(OwnedKvPair),
     arena: std.heap.ArenaAllocator,
-    entries: std.ArrayListUnmanaged(ArenaKvPair) = .empty,
+    entries: std.ArrayList(ArenaKvPair) = .empty,
 
     const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
 
@@ -269,7 +256,7 @@ const BulkBucketStore = struct {
         allocator: std.mem.Allocator,
         column: kv_mod.Column,
         route_short_to_top: bool,
-        top_ops: *std.ArrayListUnmanaged(OwnedKvPair),
+        top_ops: *std.ArrayList(OwnedKvPair),
     ) BulkBucketStore {
         return .{
             .allocator = allocator,
@@ -658,15 +645,15 @@ pub fn buildParallelNative(
     }
     var non_empty: usize = 0;
     var children = @as([16]node_codec.ChildRef, @splat(.empty));
-    var missing_storage = std.ArrayListUnmanaged(MissingStorage).empty;
+    var missing_storage = std.ArrayList(MissingStorage).empty;
     errdefer missing_storage.deinit(allocator);
-    var missing_codes = std.ArrayListUnmanaged([32]u8).empty;
+    var missing_codes = std.ArrayList([32]u8).empty;
     errdefer missing_codes.deinit(allocator);
-    var all_acct_tables = std.ArrayListUnmanaged(*lsm_sstable.Table).empty;
+    var all_acct_tables = std.ArrayList(*lsm_sstable.Table).empty;
     defer all_acct_tables.deinit(allocator);
-    var all_stor_tables = std.ArrayListUnmanaged(*lsm_sstable.Table).empty;
+    var all_stor_tables = std.ArrayList(*lsm_sstable.Table).empty;
     defer all_stor_tables.deinit(allocator);
-    var top_kv_ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var top_kv_ops = std.ArrayList(kv_mod.Op).empty;
     defer top_kv_ops.deinit(allocator);
 
     var seen_codes = std.AutoHashMapUnmanaged([32]u8, void).empty;
@@ -691,9 +678,7 @@ pub fn buildParallelNative(
 
     if (native_kv) |nkv| {
         if (non_empty >= 2) {
-            try nkv.installBulkLevel4(.trie_accounts, all_acct_tables.items);
-            try nkv.installBulkLevel4(.trie_storage, all_stor_tables.items);
-            tables_installed = true;
+            try nkv.installBulkTrie(all_acct_tables.items, all_stor_tables.items, &tables_installed);
             if (top_kv_ops.items.len > 0) try kv.write(top_kv_ops.items, false);
         }
     }
@@ -717,8 +702,8 @@ pub fn buildParallelNative(
 }
 
 const VerifyShardResult = struct {
-    missing_storage: std.ArrayListUnmanaged(MissingStorage) = .empty,
-    missing_codes: std.ArrayListUnmanaged([32]u8) = .empty,
+    missing_storage: std.ArrayList(MissingStorage) = .empty,
+    missing_codes: std.ArrayList([32]u8) = .empty,
     err: ?anyerror = null,
 
     fn deinit(self: *VerifyShardResult, allocator: std.mem.Allocator) void {
@@ -843,9 +828,9 @@ pub fn verifyBuiltTries(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?Bu
         if (maybe_t) |t| t.join();
     }
 
-    var missing_storage = std.ArrayListUnmanaged(MissingStorage).empty;
+    var missing_storage = std.ArrayList(MissingStorage).empty;
     errdefer missing_storage.deinit(allocator);
-    var missing_codes = std.ArrayListUnmanaged([32]u8).empty;
+    var missing_codes = std.ArrayList([32]u8).empty;
     errdefer missing_codes.deinit(allocator);
     var seen_codes = std.AutoHashMapUnmanaged([32]u8, void).empty;
     defer seen_codes.deinit(allocator);

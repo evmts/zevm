@@ -179,7 +179,7 @@ pub const Session = struct {
     pub fn verify(
         self: *Session,
         allocator: std.mem.Allocator,
-        verified_by: *std.ArrayListUnmanaged(sync_peers.PeerId),
+        verified_by: *std.ArrayList(sync_peers.PeerId),
     ) !VerifyResult {
         while (self.unverified > 0 and self.chunks[self.unverified - 1].state == .delivered) {
             const chunk = &self.chunks[self.unverified - 1];

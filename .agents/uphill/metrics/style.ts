@@ -24,8 +24,8 @@ function stripLine(line: string): string {
   return line.replace(/\/\/.*$/, "").replace(/"(?:\\.|[^"\\])*"/g, '""');
 }
 
-// 1. Canonical Zig formatting via `zig fmt --check src` (prefer CI-pinned Zig 0.15.2)
-const pinnedZig = join(homedir(), ".zvm", "0.15.2", "zig");
+// 1. Canonical Zig formatting via `zig fmt --check src` (prefer CI-pinned Zig 0.17.1)
+const pinnedZig = join(homedir(), ".zvm", "0.17.1", "zig");
 const zigBin = process.env.ZIG_BIN || (existsSync(pinnedZig) ? pinnedZig : "zig");
 const allSrcZig = [...new Glob("src/**/*.zig").scanSync(".")].sort();
 const fmtProc = Bun.spawnSync([zigBin, "fmt", "--check", "src"], {

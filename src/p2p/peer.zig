@@ -395,7 +395,7 @@ pub const Peer = struct {
     fn onPooledHashes(self: *Peer, data: []const u8) !void {
         var msg = try eth68.NewPooledTransactionHashes.decode(self.allocator, data);
         defer msg.deinit(self.allocator);
-        var wanted = std.ArrayListUnmanaged([32]u8).empty;
+        var wanted = std.ArrayList([32]u8).empty;
         defer wanted.deinit(self.allocator);
         {
             if (!self.lockRuntime()) return;

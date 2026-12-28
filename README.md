@@ -14,14 +14,14 @@ ZEVM serves **three operating profiles** (selected via CLI `--mode trusted | lig
 
 ## Status
 
-ZEVM is package version `0.2.0` (`build.zig.zon`, `@evmts/zevm`, C ABI) and under active development. Read this table before you depend on it.
+ZEVM is package version `0.3.0` (`build.zig.zon`, `@evmts/zevm`, C ABI) and under active development. Read this table before you depend on it.
 
 | Area | What is validated today | What is not |
 | --- | --- | --- |
-| EVM and state transition | Full **Guillotine** is the default 64-bit native EVM backend (`guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing). **37,724 / 37,724 (100.00%)** Ethereum `GeneralStateTests` pass across Cancun (19,732/19,732) and Prague (17,992/17,992), and **18,444 / 18,444 (100.00%)** `zig build verify` external fixtures pass (Frontier–Cancun legacy state, execution-spec-tests, RLP, and Hive `rpc-compat`); see [`tools/latest_fork_state_baseline.json`](./tools/latest_fork_state_baseline.json) and [Latest Fork State Tests](./docs/reference/latest-fork-state-tests.md). `BlockchainTests` (1,142/1,142), `DifficultyTests` (18,598/18,598), `TransactionTests` (2,966/2,966), `EOFTests` (343/343), `RLPTests` (55/55), `TrieTests` (25/25), and `ABITests` (2/2) all pass. Opt-in post-quantum precompiles (`0x0203` negacyclic NTT, `0x0204` LeanSphincs V2 128-bit) and `AMSTERDAM`/`BOGOTA` (`EIP-8141`) mapping are available; see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) | Osaka state fixtures are not in the CI gate yet |
+| EVM and state transition | Full **Guillotine** is the default 64-bit native EVM backend (`guillotine-mini` stays default for 32-bit/WASM and opcode-level inspector tracing). **37,724 / 37,724 (100.00%)** Ethereum `GeneralStateTests` pass across Cancun (19,732/19,732) and Prague (17,992/17,992), and **18,444 / 18,444 (100.00%)** `zig build verify` external fixtures pass (Frontier–Cancun legacy state, execution-spec-tests, RLP, and Hive `rpc-compat`); see [`tools/latest_fork_state_baseline.json`](./tools/latest_fork_state_baseline.json) and [Latest Fork State Tests](./docs/reference/latest-fork-state-tests.md). `BlockchainTests` (1,142/1,142), `DifficultyTests` (18,598/18,598), `TransactionTests` (2,966/2,966), `EOFTests` (343/343), `RLPTests` (55/55), `TrieTests` (25/25), and `ABITests` (2/2) all pass. Opt-in post-quantum precompiles (`0x0203` negacyclic NTT, `0x0204` LeanSphincs V2 128-bit) are available, and `AMSTERDAM`/`BOGOTA` execute partial Amsterdam rules on `guillotine-mini`; see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) | Osaka state fixtures are not in the CI gate yet |
 | Full-node `flat_lsm` storage | Nethermind-inspired 12-column pure-Zig LSM (`NativeFlatKv`), hashed `FlatDB` + `LayerTree` `O(diff)` reorgs (64-block unfinalized RAM tail + cryptographically verified persisted rewind), HalfPath on-disk `PathTrie`, lock-free background compaction, 16-way zero-compaction L4 `BulkShardWriter`, reverse-diff history (`--history-retention`, default `10064`), automatic POSIX `RLIMIT_NOFILE` raise (to `262,144`), zero startup RAM hydration (**212.2 ms** Warm-OS restart, **0 blocks lost**), **566.6 MGas/s** 12-workload Engine API geomean (**1.27×** Nethermind, **1.10×** Geth on `--network host`), and **29.25 s** 1,000-block mixed-workload execution (`509.2 MGas/s`, `810.1 MiB` kernel `VmHWM`, `447.6 MiB` disk, `5/5` 0-diff) | |
 | devp2p & `snap/1` streaming sync | **Verified end-to-end on Ethereum Mainnet (Chain ID 1):** full `snap/1` sync (`436.5M` accounts, `~1.55B` slots, `~2.7M` bytecodes, `501 GiB` disk) + **5,632 consecutive canonical Mainnet blocks** (`#26575620..#26581251`) stored with 0 parent-chain breaks and **12/12** header checkpoints matching public Mainnet RPC (`138–466 ms` warm tip blocks, up to `177.4 MGas/s`), recorded on binary `22c2c6e2…` built from commit `77f3998c`. Memory: `7.18 GiB` RSS sampled 174 s after a restart, not a steady-state figure; an earlier long-running build peaked at `20.34 GiB` `VmHWM`. The `#26577241 → #26577240` persisted-state rewind in the log is recovery of an 11-hour-old block by an earlier build, not a Mainnet reorg. Paired with `Lighthouse/v8.3.3` (`is_syncing: false`, `is_optimistic: false`, `el_offline: false`, `sync_distance: 0`); verify with `node bench/cross-client/verify_mainnet_proof.mjs --online` | Public-network end-to-end sync soak tests are not wired into CI yet |
-| Multi-chain execution profiles (20 chains / 35 networks) | Zero-cost comptime EVM execution profiles via Guillotine's `ChainSpec` registry (`src/chains.zig`): CLI `--chain <name>` / `--list-chains` (8 deduplicated `ExecutionClass` instantiations, `14.8 MB` total binary) + Zig `ChainNode(comptime chain)` / `ChainReusableEvm(comptime chain)` across Ethereum, Base, OP Stack, Arbitrum, Polygon, Monad, BSC, HyperEVM, Avalanche, Flare, Gnosis, Mantle, Cronos, Plasma, Arc, Tempo, Ink, World Chain, and X Layer (**0 bytes** added to `zevm-light.wasm`); see [Multi-Chain Execution Profiles](./docs/concepts/multi-chain.mdx) | Chain-specific L2 rollup derivation pipelines, deposit tx types (`0x7E`), and non-Ethereum opcode inspector tracing (`error.UnsupportedChainInspector`) are out of scope for v0.2.0 |
+| Multi-chain execution profiles (20 chains / 35 networks) | Zero-cost comptime EVM execution profiles via Guillotine's `ChainSpec` registry (`src/chains.zig`): CLI `--chain <name>` / `--list-chains` (8 deduplicated `ExecutionClass` instantiations, `14.8 MB` total binary) + Zig `ChainNode(comptime chain)` / `ChainReusableEvm(comptime chain)` across Ethereum, Base, OP Stack, Arbitrum, Polygon, Monad, BSC, HyperEVM, Avalanche, Flare, Gnosis, Mantle, Cronos, Plasma, Arc, Tempo, Ink, World Chain, and X Layer (**0 bytes** added to `zevm-light.wasm`); see [Multi-Chain Execution Profiles](./docs/concepts/multi-chain.mdx) | Chain-specific L2 rollup derivation pipelines, deposit tx types (`0x7E`), and non-Ethereum opcode inspector tracing (`error.UnsupportedChainInspector`) are out of scope for v0.3.0 |
 | Engine API | `engine_newPayloadV1`–`V5`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_getPayloadV1`–`V6`, payload bodies V1–V2, blobs V1–V3 (PeerDAS 128-cell proofs), HS256 JWT auth, and 0-diff cross-client sealed-payload consensus tests against Reth, Geth, and Nethermind | Hive `engine`/`consensus` simulators are not wired into CI yet |
 | Observability, Shadow-Diff & MCP | Dedicated loopback `--metrics-port` (`/metrics` Prometheus 0.0.4, `/healthz`, `/readyz`, `/debug/telemetry`, `/debug/trace`, `/debug/otel`, `/debug/storage`, `/debug/shadow`), 15 s background OTLP push, live Geth fail-fast shadow-diff mode (`--debug-shadow-rpc` / `--debug-shadow-engine`, `exit(134)`/`135`), and built-in `zevm mcp` stdio server (10 tools / 6 resources) + `skills/zevm/SKILL.md` | |
 | Dev node & JSON-RPC | Unit, integration, and fuzz suites; Hive `ethereum/rpc-compat` smoke; WebSocket `eth_subscribe` in both trusted and light modes; past-block `eth_call`/`eth_estimateGas`/`eth_createAccessList` | |
@@ -54,7 +54,11 @@ bash tools/build.sh -Doptimize=ReleaseFast
 ./zig-out/bin/zevm --version
 ```
 
+On Apple silicon, [execute eligible contract batches with Guillotine Metal](./tools/metal/README.md) during local mining and payload previews. Build with `-Dgpu-metal=true` after preparing the GPU archive. Set `mode.trusted.gpuExecute` to `true` for experimental execution or choose `gpuShadow` for CPU comparisons. Both default to off.
+
 `tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) with `jj` into the untracked `.deps/` directory at the commits pinned in `native-dependencies.json`, then runs `zig build` (64-bit native builds default to full Guillotine; pass `-Devm-backend=guillotine-mini` to select the mini interpreter). See [Installation](./docs/quickstart/installation.mdx) and [CONTRIBUTING.md](./CONTRIBUTING.md).
+
+The native Guillotine backend uses both interpreter tiers, the dispatch cache, thread-local Keccak caching and, on AArch64 and x86-64 macOS and Linux, the tier 2 JIT.
 
 ### Node.js and browsers: npm
 
@@ -97,6 +101,12 @@ backend.close()
 Measured with `tools/measure_artifacts.mjs` and `npm/zevm/scripts/browser-bench.mjs` (Binaryen v123 `-Oz`, verify-only KZG setup, 32 KiB secp256k1 table).
 
 ## Run
+
+**Before upgrading a flat_lsm store**, stop the node and back up its data directory.
+ZEVM reads V2 manifests and publishes V3 on the next manifest write or before
+rotating the write-ahead log. V2 clients cannot read V3 stores because they
+do not understand the new Bloom filters and rotated logs. To downgrade, restore
+the pre-upgrade backup or sync into a fresh directory.
 
 ### 1. Ethereum Full Node (Mainnet / Sepolia / Hoodi + Engine API + `snap/1`)
 
@@ -191,7 +201,7 @@ Light mode follows the beacon chain's sync committee from a checkpoint, then ans
 | Dev controls | `anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, and `zevm_*`: impersonation, snapshots, state overrides, time travel, mining control, runtime fork reset (disabled on full nodes / non-loopback) |
 | `txpool_*`, `net_*`, `web3_*`, `admin_nodeInfo` | Pool inspection, peer count, client version, node identity |
 | Engine API | `engine_newPayloadV1`–`V5`, `engine_forkchoiceUpdatedV1`–`V4`, `engine_getPayloadV1`–`V6`, payload bodies V1–V2, blobs V1–V3 (PeerDAS), and capability exchange on a separate HS256 JWT-authenticated port |
-| Hardforks | Frontier through Osaka (including EIP-7892 BPO blob schedules), plus Amsterdam/Bogotá (`EIP-8141`) fork mapping and opt-in PQ precompiles (`0x0203`–`0x0204`); see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) |
+| Hardforks | Frontier through Osaka (including EIP-7892 BPO blob schedules), plus partial [Amsterdam](./docs/concepts/post-quantum.mdx#amsterdam-execution) execution for embedded nodes and opt-in PQ precompiles (`0x0203`–`0x0204`); see [Post-Quantum & Hegotá Readiness](./docs/concepts/post-quantum.mdx) |
 
 The exact method list, parameters, and error codes are in [docs/specs/json-rpc-contract.md](./docs/specs/json-rpc-contract.md). [Method Support By Mode](./docs/concepts/method-support-by-mode.mdx) shows which profile serves what. There is no IPC transport.
 
@@ -301,9 +311,9 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for the local workflow, native dependen
 
 ## npm release
 
-Run `gh workflow run release.yml --ref main` to build all 11 platform addons and the browser WASM, validate their tarballs, and test installation. The workflow retains the 12 tarballs as the `npm-tarballs` artifact. To publish, dispatch with `-f publish=true` or push the matching version tag (for this release, `v0.2.0`) at the tip of main. Publication requires successful CI on that commit and uploads the platform packages first.
+Run `gh workflow run release.yml --ref main` to build all 11 platform addons and the browser WASM, validate their tarballs, and test installation. The workflow retains the 12 tarballs as the `npm-tarballs` artifact. To publish, dispatch with `-f publish=true` or push the matching version tag (for this release, `v0.3.0`) at the tip of main. Publication requires successful CI on that commit and uploads the platform packages first.
 
-Configure the npm trusted publisher on each package for `evmts/zevm`, workflow `release.yml`, environment `npm`. For bootstrap, the environment can supply an npm granular publish token as `NPM_TOKEN`. The publisher checks registry integrity before resuming a partial publication.
+Configure the npm trusted publisher on each package for `evmts/zevm`, workflow `release.yml`, environment `npm`. Publishing requires GitHub Actions OIDC for all 12 packages. The publisher checks registry integrity before resuming a partial publication.
 
 ## License
 

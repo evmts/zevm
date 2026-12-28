@@ -42,3 +42,58 @@ test "KnownTxs never exceeds its bound and reports duplicates" {
     }
     try std.testing.expect(known.count() > 0);
 }
+
+test "history: eth68 announcements and local inserts share a bounded allocation-free rollover" {
+    const Message = @import("eth68_messages.zig").NewPooledTransactionHashes;
+    const allocator = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    var known = KnownTxs{};
+    defer known.deinit(counting.allocator());
+    var prng = std.Random.DefaultPrng.init(0xbccf2ce);
+    const random = prng.random();
+
+    // Each serial maps to a unique test hash. The retained set is the
+    // contiguous suffix since the last rollover, with repeats interspersed.
+    var serial: u64 = 0;
+    var previous: u64 = 0;
+    var last = @as([32]u8, @splat(0));
+    var frozen: ?usize = null;
+    while (serial < 2 * max_entries + 1) {
+        var hashes: [64][32]u8 = undefined;
+        var sizes: [64]u32 = undefined;
+        var types: [64]u8 = undefined;
+        const length = 1 + random.uintLessThan(usize, hashes.len);
+        for (0..length) |i| {
+            if (serial == 0 or random.boolean()) {
+                serial += 1;
+                std.mem.writeInt(u64, last[24..], serial, .big);
+            }
+            hashes[i] = last;
+            sizes[i] = random.intRangeAtMost(u32, 1, 131_072);
+            types[i] = random.uintLessThan(u8, 4);
+        }
+        const message = Message{ .hashes = hashes[0..length], .types = types[0..length], .sizes = sizes[0..length] };
+        const wire = try message.encode(allocator);
+        defer allocator.free(wire);
+        var decoded = try Message.decode(allocator, wire);
+        defer decoded.deinit(allocator);
+        try std.testing.expectEqualSlices([32]u8, message.hashes, decoded.hashes);
+        for (decoded.hashes) |hash| {
+            const id = std.mem.readInt(u64, hash[24..], .big);
+            const count = (id - 1) % max_entries + 1;
+            const is_new = id != previous;
+            previous = id;
+            try std.testing.expectEqual(is_new, try known.insertIfNew(counting.allocator(), hash));
+            // The other path observes the just-announced transaction as known,
+            // including when the set is full. Only a new hash may reset it.
+            try std.testing.expect(!try known.insertIfNew(counting.allocator(), hash));
+            try std.testing.expectEqual(count, known.count());
+            if (count == max_entries and frozen == null) {
+                frozen = counting.alloc_index;
+                counting.fail_index = counting.alloc_index;
+            }
+        }
+    }
+    try std.testing.expectEqual(frozen.?, counting.alloc_index);
+    try std.testing.expect(!counting.has_induced_failure);
+}

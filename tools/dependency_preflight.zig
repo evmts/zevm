@@ -446,7 +446,7 @@ test "parseArgs captures expected revisions, paths, and zig version" {
         "--guillotine-mini-revision",
         "2222222222222222222222222222222222222222",
         "--zig-version",
-        "0.15.2",
+        "0.17.1",
         "--allow-dirty",
     });
 
@@ -455,7 +455,7 @@ test "parseArgs captures expected revisions, paths, and zig version" {
     try std.testing.expectEqualStrings("/tmp/guillotine-mini", options.guillotine_mini_path);
     try std.testing.expectEqualStrings("1111111111111111111111111111111111111111", options.voltaire_revision.?);
     try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", options.guillotine_mini_revision.?);
-    try std.testing.expectEqualStrings("0.15.2", options.zig_version.?);
+    try std.testing.expectEqualStrings("0.17.1", options.zig_version.?);
     try std.testing.expect(options.allow_dirty);
 }
 

@@ -80,7 +80,7 @@ pub const Database = struct {
 
         // `setCode` and `setStorage` write their own caches without creating
         // an account-cache entry, so collect the union of all three caches.
-        var addresses = std.AutoHashMapUnmanaged(primitives.Address, void){};
+        var addresses = std.AutoHashMapUnmanaged(primitives.Address, void).empty;
         defer addresses.deinit(allocator);
 
         var account_it = self.state.accountIterator();

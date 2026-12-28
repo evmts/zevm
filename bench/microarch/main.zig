@@ -1,5 +1,5 @@
 //! Architecture-aware CPU cache pressure, branch prediction, and hot-struct
-//! cache-line layout regression suite for ZEVM (Zig 0.15.2).
+//! cache-line layout regression suite for ZEVM (Zig 0.17.1).
 //!
 //! Measures what macro-benchmarks hide across ZEVM's execution-client hot paths:
 //!   1. `comptime` hot-struct cache-line layout regression gates (64B x86 / 128B Apple Silicon).

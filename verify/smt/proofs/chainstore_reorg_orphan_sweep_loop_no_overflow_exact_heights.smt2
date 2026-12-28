@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/chainstore/disk_chain_store.zig:160 (promoteCanonicalChain)
+;; --- src/chainstore/disk_chain_store.zig:174 (promoteCanonicalChain)
 ;;   |     pub fn promoteCanonicalChain(
 ;;   |         self: *DiskChainStore,
 ;;   |         new_canonical: []const CanonicalBlockMeta,
@@ -28,63 +28,67 @@
 ;;   |         defer arena_state.deinit();
 ;;   |         const arena = arena_state.allocator();
 ;;   | 
-;;   |         var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+;;   |         var total_tx_puts: usize = 0;
+;;   |         for (new_canonical) |blk| total_tx_puts += blk.tx_hashes.len;
+;;   |         const orphan_count: usize = if (old_head_number) |old_max|
+;;   |             if (old_max > new_head.number) @intCast(old_max - new_head.number) else 0
+;;   |         else
+;;   |             0;
+;;   |         const estimated_ops = disconnected_tx_hashes.len + orphan_count * 2 + new_canonical.len * 2 + total_tx_puts + 3;
+;;   |         var ops = try std.ArrayListUnmanaged(kv_mod.Op).initCapacity(arena, estimated_ops);
+;;   |         const loc_buf = try arena.alloc([12]u8, total_tx_puts);
+;;   |         var loc_cursor: usize = 0;
 ;;   | 
-;;   |         for (disconnected_tx_hashes) |tx_hash| {
-;;   |             const tx_k = try arena.dupe(u8, &tx_hash);
-;;   |             try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = null });
+;;   |         for (disconnected_tx_hashes) |*tx_hash| {
+;;   |             ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = null });
 ;;   |         }
 ;;   | 
 ;;   |         if (old_head_number) |old_max| {
 ;;   |             var n: u64 = new_head.number + 1;
 ;;   |             while (n <= old_max) : (n += 1) {
 ;;   |                 const ck = try arena.dupe(u8, &canonicalHashKey(n));
-;;   |                 try ops.append(arena, .{ .column = .headers, .key = ck, .value = null });
+;;   |                 ops.appendAssumeCapacity(.{ .column = .headers, .key = ck, .value = null });
 ;;   |                 const bk = try arena.dupe(u8, &encodeU64(n));
-;;   |                 try ops.append(arena, .{ .column = .log_blooms, .key = bk, .value = null });
+;;   |                 ops.appendAssumeCapacity(.{ .column = .log_blooms, .key = bk, .value = null });
 ;;   |             }
 ;;   |         }
 ;;   | 
-;;   |         for (new_canonical) |blk| {
+;;   |         for (new_canonical) |*blk| {
 ;;   |             const ck = try arena.dupe(u8, &canonicalHashKey(blk.number));
-;;   |             const h_val = try arena.dupe(u8, &blk.hash);
-;;   |             try ops.append(arena, .{ .column = .headers, .key = ck, .value = h_val });
+;;   |             ops.appendAssumeCapacity(.{ .column = .headers, .key = ck, .value = &blk.hash });
 ;;   | 
 ;;   |             const bloom_k = try arena.dupe(u8, &encodeU64(blk.number));
-;;   |             const bloom_v = try arena.dupe(u8, &blk.logs_bloom);
-;;   |             try ops.append(arena, .{ .column = .log_blooms, .key = bloom_k, .value = bloom_v });
+;;   |             ops.appendAssumeCapacity(.{ .column = .log_blooms, .key = bloom_k, .value = &blk.logs_bloom });
 ;;   | 
-;;   |             for (blk.tx_hashes, 0..) |tx_hash, i| {
-;;   |                 const tx_k = try arena.dupe(u8, &tx_hash);
-;;   |                 const loc_v = try arena.dupe(u8, &encodeTxLoc(.{
+;;   |             for (blk.tx_hashes, 0..) |*tx_hash, i| {
+;;   |                 loc_buf[loc_cursor] = encodeTxLoc(.{
 ;;   |                     .block_number = blk.number,
 ;;   |                     .tx_index = @intCast(i),
-;;   |                 }));
-;;   |                 try ops.append(arena, .{ .column = .tx_index, .key = tx_k, .value = loc_v });
+;;   |                 });
+;;   |                 ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = &loc_buf[loc_cursor] });
+;;   |                 loc_cursor += 1;
 ;;   |             }
 ;;   |         }
 ;;   | 
-;;   |         const head_v = try arena.dupe(u8, &encodePointer(new_head));
-;;   |         try ops.append(arena, .{ .column = .meta, .key = meta_head, .value = head_v });
-;;   |         const clear_stale_safe = safe == null and self.safe != null and self.safe.?.number > new_head.number;
+;;   |         const head_encoded = encodePointer(new_head);
+;;   |         ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_head, .value = &head_encoded });
+;;   |         // The caller has resolved the surviving safe pointer against the new branch.
+;;   |         var safe_encoded: [40]u8 = undefined;
 ;;   |         if (safe) |s| {
-;;   |             const safe_v = try arena.dupe(u8, &encodePointer(s));
-;;   |             try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = safe_v });
-;;   |         } else if (clear_stale_safe) {
-;;   |             try ops.append(arena, .{ .column = .meta, .key = meta_safe, .value = null });
+;;   |             safe_encoded = encodePointer(s);
+;;   |             ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_safe, .value = &safe_encoded });
+;;   |         } else if (self.safe != null) {
+;;   |             ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_safe, .value = null });
 ;;   |         }
+;;   |         var fin_encoded: [40]u8 = undefined;
 ;;   |         if (finalized) |f| {
-;;   |             const fin_v = try arena.dupe(u8, &encodePointer(f));
-;;   |             try ops.append(arena, .{ .column = .meta, .key = meta_finalized, .value = fin_v });
+;;   |             fin_encoded = encodePointer(f);
+;;   |             ops.appendAssumeCapacity(.{ .column = .meta, .key = meta_finalized, .value = &fin_encoded });
 ;;   |         }
 ;;   | 
 ;;   |         try self.kv.write(ops.items, durable);
 ;;   |         self.head = new_head;
-;;   |         if (safe) |s| {
-;;   |             self.safe = s;
-;;   |         } else if (clear_stale_safe) {
-;;   |             self.safe = null;
-;;   |         }
+;;   |         self.safe = safe;
 ;;   |         if (finalized) |f| self.finalized = f;
 ;;   |     }
 ;; ==========================================================================

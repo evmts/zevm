@@ -9,6 +9,7 @@ const hardfork_schedule = @import("hardfork_schedule.zig");
 const evm_backend = @import("evm_backend.zig");
 const console_log = @import("console_log.zig");
 const precompile_compat = @import("precompile_compat.zig");
+const zevm_build_options = @import("zevm_build_options");
 const INTRINSIC_GAS: u64 = 21_000;
 const CALLDATA_ZERO_BYTE_GAS: u64 = 4;
 const CALLDATA_NONZERO_BYTE_GAS: u64 = 16;
@@ -52,6 +53,14 @@ pub const ExecutionTx = struct {
     tx_hash: ?[32]u8 = null,
 };
 
+/// Non-consensus execution details, captured only for interested callers.
+/// The receipt retains the charged gas used for fee settlement and block roots.
+pub const ExecutionInfo = struct {
+    max_used_gas: u64,
+    failure: ?evm_backend.ExecutionFailure,
+    evaluator: evm_backend.Evaluator,
+};
+
 pub const ProcessTransactionOptions = struct {
     access_list: ?primitives.AccessList.AccessList = null,
     receipt_type: primitives.Receipt.TransactionType = .legacy,
@@ -73,6 +82,8 @@ pub const ProcessTransactionOptions = struct {
     skip_fee_balance_check: bool = false,
     skip_nonce_state_increment: bool = false,
     capture_output: ?*[]u8 = null,
+    /// Written only after a receipt has been committed. Contains no borrowed data.
+    capture_execution: ?*ExecutionInfo = null,
     /// Gas still available in the block. A transaction whose gas limit exceeds
     /// it is rejected with `BlockGasLimitExceeded` before any state change.
     remaining_block_gas: ?u64 = null,
@@ -85,10 +96,12 @@ pub const ProcessTransactionOptions = struct {
     /// pass it: without it the receipt hash falls back to the legacy envelope
     /// hash of the execution fields, which is only right for legacy transactions.
     canonical_tx_hash: ?[32]u8 = null,
-    /// EVM that executes the top-level message. Defaults to guillotine-mini.
+    /// EVM that executes the top-level message. Defaults to the build selection.
     backend: evm_backend.Backend = evm_backend.default_backend,
     /// Optional execution inspector forwarded to the EVM backend.
     inspector: ?guillotine_mini.Inspector = null,
+    /// Does not affect transfer shortcuts or evaluator selection.
+    passive_inspector: ?guillotine_mini.Inspector = null,
     /// Explicit Hardhat console.log sink. When null, falls back to any sink
     /// attached to `HostAdapter` for backwards compatibility.
     console_logs: ?*console_log.ConsoleLogBuffer = null,
@@ -162,11 +175,17 @@ fn executePrecompileOverrideOwned(
     const precompile_result = override.execute(override.context, arena.allocator(), input, gas_limit) catch |err| {
         // Allocation failure is a node fault, not a failed precompile call.
         if (stateError(err) == TxError.OutOfMemory) return TxError.OutOfMemory;
-        return evm_backend.ExecutionResult.initOwned(allocator, .{ .success = false, .gas_left = 0 });
+        return evm_backend.ExecutionResult.initOwned(allocator, .{
+            .success = false,
+            .evaluator = .precompile_override,
+            .failure = if (err == error.OutOfGas) .out_of_gas else .other_halt,
+            .gas_left = 0,
+        });
     };
     const gas_left = if (precompile_result.gas_used > gas_limit) 0 else gas_limit - precompile_result.gas_used;
     return evm_backend.ExecutionResult.initOwned(allocator, .{
         .success = precompile_result.success,
+        .evaluator = .precompile_override,
         .gas_left = gas_left,
         .output = precompile_result.output,
     });
@@ -717,7 +736,9 @@ pub fn processTransactionWithOptions(
     // code, is not a precompile, and no external backend/precompile override targets `to`.
     // Both built-in backends (guillotine-mini and Guillotine) produce exactly this
     // result for such a transfer; only `.external` runners may observe or mock it.
+    // A transfer that emits a log needs the EVM to produce it.
     const is_fast_eoa_transfer = tx.to != null and
+        !valueTransferEmitsLog(hardfork, tx.value) and
         target_code.len == 0 and
         adapter != null and
         adapter.?.balance_changes == null and
@@ -750,6 +771,7 @@ pub fn processTransactionWithOptions(
             }
             break :blk evm_backend.ExecutionResult{
                 .success = true,
+                .evaluator = .transfer,
                 .gas_left = execution_gas,
                 .output = &.{},
                 .refund_counter = 0,
@@ -759,7 +781,7 @@ pub fn processTransactionWithOptions(
         }
 
         if (tx.to) |to| {
-            if (target_code.len == 0) {
+            if (target_code.len == 0 and !valueTransferEmitsLog(hardfork, tx.value)) {
                 if (findPrecompileOverride(effective_precompile_overrides, to)) |override| {
                     if (tx.value > 0) {
                         const caller_balance = sm.getBalance(caller) catch |err| return stateError(err);
@@ -783,7 +805,15 @@ pub fn processTransactionWithOptions(
             }
         }
 
-        break :blk options.backend.execute(allocator, .{
+        // A registered top-level override takes precedence over an external
+        // runner. Mini invokes it and journals the Amsterdam transfer log.
+        const backend: evm_backend.Backend = if (options.backend == .external and
+            tx.to != null and target_code.len == 0 and valueTransferEmitsLog(hardfork, tx.value) and
+            findPrecompileOverride(effective_precompile_overrides, tx.to.?) != null)
+            .guillotine_mini
+        else
+            options.backend;
+        break :blk backend.execute(allocator, .{
             .host = host_iface,
             .hardfork = hardfork,
             .block_context = block_ctx,
@@ -799,6 +829,7 @@ pub fn processTransactionWithOptions(
             .blob_versioned_hashes = options.blob_versioned_hashes,
             .precompile_overrides = effective_precompile_overrides,
             .inspector = options.inspector,
+            .passive_inspector = options.passive_inspector,
             .reusable_evm = options.reusable_evm,
             .capture_output = options.capture_output != null,
             .borrow_reusable_result = options.reusable_evm != null,
@@ -907,7 +938,11 @@ pub fn processTransactionWithOptions(
         .to = tx.to,
         .cumulative_gas_used = effective_gas_used_u256,
         .gas_used = effective_gas_used_u256,
-        .contract_address = result.created_address,
+        // Report the attempted address even if the constructor reverted.
+        .contract_address = if (tx.to == null)
+            result.created_address orelse (primitives.Address.calculateCreateAddress(allocator, caller, tx.nonce) catch return TxError.OutOfMemory)
+        else
+            null,
         .logs = logs,
         .logs_bloom = computeLogsBloom(logs),
         .status = primitives.Receipt.TransactionStatus{ .success = result.success, .gas_used = effective_gas_used_u256 },
@@ -922,7 +957,22 @@ pub fn processTransactionWithOptions(
     transaction_checkpoint_open = false;
 
     if (options.capture_output) |output| output.* = captured_output.?;
+    if (options.capture_execution) |info| {
+        info.* = .{
+            .max_used_gas = @max(gas_used_without_floor, gas_floor),
+            .failure = if (result.success) null else result.failure orelse .other_halt,
+            .evaluator = result.evaluator,
+        };
+        std.debug.assert(info.max_used_gas >= effective_gas_used);
+    }
     return receipt;
+}
+
+/// Whether a top-level transfer of `value` can emit a log (EIP-7708, Amsterdam).
+/// Only the EVM produces that log, so a shortcut that just moves balances must
+/// not settle such a transfer. Self-transfers emit nothing; the EVM decides that.
+pub fn valueTransferEmitsLog(hardfork: guillotine_mini.Hardfork, value: u256) bool {
+    return value > 0 and hardfork.isAtLeast(.AMSTERDAM);
 }
 
 /// Apply the EIP-7702 authorization list and return the gas refund.
@@ -1029,15 +1079,20 @@ fn isValidDelegationCode(code: []const u8) bool {
 /// exists and is empty (zero nonce, zero balance, no code) counts, as
 /// `account_exists` does in the execution specs.
 ///
-/// Without a fork backend the caches are the state, so presence in any of
-/// them is existence (the rule `deleteTouchedEmptyAccount` uses). With a fork
-/// backend a read caches accounts the remote state does not hold, so presence
-/// proves nothing and the EIP-161 non-empty rule decides.
+/// With a persistent state backend (for example `FlatDb`), the backend's
+/// three-way presence decides: an `.empty` account is in the state. Without a
+/// fork backend the caches are the state, so presence in any of them is
+/// existence (the rule `deleteTouchedEmptyAccount` uses). With a fork backend
+/// a read caches accounts the remote state does not hold, so presence proves
+/// nothing and the EIP-161 non-empty rule decides.
 fn authorityExistsInState(
     sm: *state_manager.StateManager,
     adapter: ?*host_adapter.HostAdapter,
     authority: primitives.Address,
 ) !bool {
+    if (!zevm_build_options.light_only_wasm and sm.hasBackend()) {
+        return (try sm.accountPresence(authority)) != .absent;
+    }
     const journal = &sm.journaled_state;
     if (journal.fork_backend == null) {
         if (journal.account_cache.has(authority) or

@@ -34,10 +34,11 @@ const RunningState = struct {
     codes: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
     trie_accounts: std.StringHashMapUnmanaged(?[]const u8) = .empty,
     trie_storage: std.StringHashMapUnmanaged(?[]const u8) = .empty,
-    history_ops: std.ArrayListUnmanaged(kv_mod.Op) = .empty,
+    history_ops: std.ArrayList(kv_mod.Op) = .empty,
 
     fn currentAccount(self: *RunningState, ah: [32]u8) !?codec.AccountRecord {
         if (self.accounts.get(ah)) |rec| return rec;
+        if (self.db.cache.accounts.peek(ah)) |cached| return cached;
         if (try self.db.kv.get(.accounts, &ah, &self.db.scratch, self.db.allocator)) {
             return try codec.decodeAccount(self.db.scratch.items);
         }
@@ -47,6 +48,7 @@ const RunningState = struct {
     fn currentStorage(self: *RunningState, sk: [64]u8) !u256 {
         if (self.storage.get(sk)) |val| return val;
         if (self.wiped.contains(sk[0..32].*)) return 0;
+        if (self.db.cache.storage.peek(sk)) |cached| return cached;
         if (try self.db.kv.get(.storage, &sk, &self.db.scratch, self.db.allocator)) {
             return try codec.decodeSlotValue(self.db.scratch.items);
         }
@@ -92,14 +94,16 @@ const RunningState = struct {
     }
 };
 
-/// Stages `chain` into one atomic KV write batch, including wipe tombstones,
-/// exact per-block reverse pre-images, history pruning, and `meta.persisted`.
+/// Commits `chain` in one atomic KV write batch: wipe tombstones, exact per-block
+/// reverse pre-images, pruning, and `meta.persisted`. Then refreshes `ReadCache`.
 pub fn flushChainAtomic(
     db: *flat_db.FlatDb,
     chain: []const *const layer_mod.BlockLayer,
     durable: bool,
 ) !void {
     std.debug.assert(chain.len > 0);
+    if (chain.len == 1 and chain[0].wiped_storage.count() == 0) return flushSingleLayerAtomic(db, chain[0], durable);
+
     var arena_state = std.heap.ArenaAllocator.init(db.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -108,17 +112,25 @@ pub fn flushChainAtomic(
     const last = chain[chain.len - 1];
     const target_floor = computeHistoryFloor(db.history_floor, db.options.history_retention, last.block_number);
     const record_history = db.options.history_retention == null or db.options.history_retention.? > 0;
+    var earliest_recorded: ?u64 = null;
     for (chain) |blk| {
-        const rec_blk = record_history and blk.block_number > target_floor;
+        const rec_blk = record_history and blk.block_number > target_floor and blk.block_number > 0;
+        const ops_before = state.history_ops.items.len;
         try applyLayer(&state, blk, rec_blk);
+        if (state.history_ops.items.len > ops_before and earliest_recorded == null) {
+            earliest_recorded = blk.block_number;
+        }
     }
 
-    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var ops = std.ArrayList(kv_mod.Op).empty;
+    const est_ops = state.codes.count() + state.accounts.count() + state.storage.count() +
+        state.trie_accounts.count() + state.trie_storage.count() + state.history_ops.items.len + 2;
+    try ops.ensureTotalCapacity(arena, est_ops);
     try emitWipedDiskTombstones(&state, &ops);
     try emitFinalStateOps(&state, &ops);
     try ops.appendSlice(arena, state.history_ops.items);
 
-    const new_floor = try appendHistoryPruning(db, arena, target_floor, &ops);
+    const prune = try appendHistoryPruning(db, arena, target_floor, &ops);
     const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(.{
         .number = last.block_number,
         .hash = last.block_hash,
@@ -127,7 +139,156 @@ pub fn flushChainAtomic(
     try ops.append(arena, .{ .column = .meta, .key = keys.meta_persisted, .value = marker_bytes });
 
     try db.kv.write(ops.items, durable);
-    db.history_floor = new_floor;
+    db.history_floor = prune.floor;
+    updateNextPruneBlock(db, prune.next_block, earliest_recorded);
+    refreshCacheForChain(&state, chain, ops.items);
+}
+
+/// Zero-rehash single-layer flush fast path (99%+ of steady-state FCU flushes).
+/// Streams directly from `blk`'s deduplicated maps into a pre-sized `ops` batch
+/// without constructing intermediate `RunningState` hashmaps or duplicating keys.
+fn flushSingleLayerAtomic(
+    db: *flat_db.FlatDb,
+    blk: *const layer_mod.BlockLayer,
+    durable: bool,
+) !void {
+    var arena_state = std.heap.ArenaAllocator.init(db.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const target_floor = computeHistoryFloor(db.history_floor, db.options.history_retention, blk.block_number);
+    const record_history = db.options.history_retention == null or db.options.history_retention.? > 0;
+    const rec_blk = record_history and blk.block_number > target_floor and blk.block_number > 0;
+    const hist_cap = if (rec_blk) (blk.accounts.count() + blk.storage.count()) * 2 else 0;
+    const total_cap = blk.codes.count() + blk.accounts.count() + blk.storage.count() +
+        blk.trie_accounts.count() + blk.trie_storage.count() + hist_cap + 2;
+
+    var ops = std.ArrayList(kv_mod.Op).empty;
+    try ops.ensureTotalCapacity(arena, total_cap);
+
+    var code_it = blk.codes.iterator();
+    while (code_it.next()) |entry| {
+        ops.appendAssumeCapacity(.{ .column = .code, .key = entry.key_ptr[0..], .value = entry.value_ptr.* });
+    }
+
+    var recorded_any_history = false;
+    var acct_it = blk.accounts.iterator();
+    while (acct_it.next()) |entry| {
+        const ah = entry.key_ptr.*;
+        if (rec_blk) {
+            const prev = try readBaseAccount(db, ah);
+            try appendAccountPreimageOps(arena, &ops, blk.block_number, ah, prev);
+            recorded_any_history = true;
+        }
+        if (entry.value_ptr.*) |rec| {
+            var buf: [codec.max_account_rlp_len]u8 = undefined;
+            const val = try arena.dupe(u8, codec.encodeSlimAccount(&buf, rec));
+            ops.appendAssumeCapacity(.{ .column = .accounts, .key = entry.key_ptr[0..], .value = val });
+        } else {
+            ops.appendAssumeCapacity(.{ .column = .accounts, .key = entry.key_ptr[0..], .value = null });
+        }
+    }
+
+    var slot_it = blk.storage.iterator();
+    while (slot_it.next()) |entry| {
+        const sk = entry.key_ptr.*;
+        if (rec_blk) {
+            const prev = try readBaseStorage(db, sk);
+            try appendStoragePreimageOps(arena, &ops, blk.block_number, sk, prev);
+            recorded_any_history = true;
+        }
+        if (entry.value_ptr.* != 0) {
+            var buf: [32]u8 = undefined;
+            const val = try arena.dupe(u8, codec.encodeSlotValue(&buf, entry.value_ptr.*));
+            ops.appendAssumeCapacity(.{ .column = .storage, .key = entry.key_ptr[0..], .value = val });
+        } else {
+            ops.appendAssumeCapacity(.{ .column = .storage, .key = entry.key_ptr[0..], .value = null });
+        }
+    }
+
+    var ta_it = blk.trie_accounts.iterator();
+    while (ta_it.next()) |entry| {
+        const val: ?[]const u8 = if (entry.value_ptr.*) |b| b else null;
+        ops.appendAssumeCapacity(.{ .column = .trie_accounts, .key = entry.key_ptr.*, .value = val });
+    }
+    var ts_it = blk.trie_storage.iterator();
+    while (ts_it.next()) |entry| {
+        const val: ?[]const u8 = if (entry.value_ptr.*) |b| b else null;
+        ops.appendAssumeCapacity(.{ .column = .trie_storage, .key = entry.key_ptr.*, .value = val });
+    }
+
+    const prune = try appendHistoryPruning(db, arena, target_floor, &ops);
+    const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(.{
+        .number = blk.block_number,
+        .hash = blk.block_hash,
+        .state_root = blk.state_root,
+    }));
+    try ops.append(arena, .{ .column = .meta, .key = keys.meta_persisted, .value = marker_bytes });
+
+    try db.kv.write(ops.items, durable);
+    db.history_floor = prune.floor;
+    updateNextPruneBlock(db, prune.next_block, if (recorded_any_history) blk.block_number else null);
+    db.refreshCacheForLayer(blk, null);
+}
+
+fn readBaseAccount(db: *flat_db.FlatDb, ah: [32]u8) !?codec.AccountRecord {
+    if (db.cache.accounts.peek(ah)) |cached| return cached;
+    if (try db.kv.get(.accounts, &ah, &db.scratch, db.allocator)) {
+        return try codec.decodeAccount(db.scratch.items);
+    }
+    return null;
+}
+
+fn readBaseStorage(db: *flat_db.FlatDb, sk: [64]u8) !u256 {
+    if (db.cache.storage.peek(sk)) |cached| return cached;
+    if (try db.kv.get(.storage, &sk, &db.scratch, db.allocator)) {
+        return try codec.decodeSlotValue(db.scratch.items);
+    }
+    return 0;
+}
+
+fn appendAccountPreimageOps(
+    arena: std.mem.Allocator,
+    ops: *std.ArrayList(kv_mod.Op),
+    block_num: u64,
+    ah: [32]u8,
+    prev: ?codec.AccountRecord,
+) !void {
+    const hk = keys.historyAccountChange(block_num, ah);
+    const ik = keys.historyAccountIndex(ah, block_num);
+    const val: []const u8 = if (prev) |rec| blk: {
+        var buf: [codec.max_account_rlp_len]u8 = undefined;
+        break :blk try arena.dupe(u8, codec.encodeSlimAccount(&buf, rec));
+    } else &.{};
+    ops.appendAssumeCapacity(.{ .column = .history, .key = try arena.dupe(u8, hk.slice()), .value = val });
+    ops.appendAssumeCapacity(.{ .column = .history, .key = try arena.dupe(u8, ik.slice()), .value = &.{} });
+}
+
+fn appendStoragePreimageOps(
+    arena: std.mem.Allocator,
+    ops: *std.ArrayList(kv_mod.Op),
+    block_num: u64,
+    sk: [64]u8,
+    prev: u256,
+) !void {
+    const hk = keys.historyStorageChange(block_num, sk);
+    const ik = keys.historyStorageIndex(sk, block_num);
+    const val: []const u8 = if (prev != 0) blk: {
+        var buf: [32]u8 = undefined;
+        break :blk try arena.dupe(u8, codec.encodeSlotValue(&buf, prev));
+    } else &.{};
+    ops.appendAssumeCapacity(.{ .column = .history, .key = try arena.dupe(u8, hk.slice()), .value = val });
+    ops.appendAssumeCapacity(.{ .column = .history, .key = try arena.dupe(u8, ik.slice()), .value = &.{} });
+}
+
+fn updateNextPruneBlock(db: *flat_db.FlatDb, scanned_next: ?u64, earliest_recorded: ?u64) void {
+    var next = scanned_next orelse db.next_prune_block;
+    if (earliest_recorded) |rec_blk| {
+        if (next) |existing| {
+            next = @min(existing, rec_blk);
+        }
+    }
+    db.next_prune_block = next;
 }
 
 pub fn computeHistoryFloor(current_floor: u64, retention: ?u64, persisted_block: u64) u64 {
@@ -189,7 +350,7 @@ fn applyContractWipe(
     rec_hist: bool,
     wiped_recorded: *std.AutoHashMapUnmanaged([64]u8, void),
 ) !void {
-    var live_keys = std.ArrayListUnmanaged([64]u8).empty;
+    var live_keys = std.ArrayList([64]u8).empty;
     var s_it = state.storage.iterator();
     while (s_it.next()) |entry| {
         if (!std.mem.eql(u8, entry.key_ptr.*[0..32], &ah)) continue;
@@ -223,7 +384,7 @@ fn dropStorageTriePrefix(
     map: *std.StringHashMapUnmanaged(?[]const u8),
     ah: [32]u8,
 ) !void {
-    var doomed = std.ArrayListUnmanaged([]const u8).empty;
+    var doomed = std.ArrayList([]const u8).empty;
     var it = map.keyIterator();
     while (it.next()) |k| {
         if (k.len >= 32 and std.mem.eql(u8, k.*[0..32], &ah)) {
@@ -245,7 +406,7 @@ fn mergeTrieMap(
     }
 }
 
-fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv_mod.Op)) !void {
+fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayList(kv_mod.Op)) !void {
     var wipe_it = state.wiped.keyIterator();
     while (wipe_it.next()) |ah_ptr| {
         const ah = ah_ptr.*;
@@ -274,7 +435,7 @@ fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv
     }
 }
 
-fn emitFinalStateOps(state: *RunningState, ops: *std.ArrayListUnmanaged(kv_mod.Op)) !void {
+fn emitFinalStateOps(state: *RunningState, ops: *std.ArrayList(kv_mod.Op)) !void {
     var code_it = state.codes.iterator();
     while (code_it.next()) |entry| {
         const k = try state.arena.dupe(u8, &entry.key_ptr.*);
@@ -310,7 +471,7 @@ fn emitTrieMap(
     arena: std.mem.Allocator,
     column: kv_mod.Column,
     map: *const std.StringHashMapUnmanaged(?[]const u8),
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
 ) !void {
     var it = map.iterator();
     while (it.next()) |entry| {
@@ -318,23 +479,38 @@ fn emitTrieMap(
     }
 }
 
+const PruneResult = struct {
+    floor: u64,
+    next_block: ?u64 = null,
+};
+
 fn appendHistoryPruning(
     db: *flat_db.FlatDb,
     arena: std.mem.Allocator,
     new_floor: u64,
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
-) !u64 {
-    if (new_floor <= db.history_floor) return db.history_floor;
+    ops: *std.ArrayList(kv_mod.Op),
+) !PruneResult {
+    if (new_floor <= db.history_floor) return .{ .floor = db.history_floor };
 
-    const start_key = keys.historyBlockPrefix(db.history_floor);
-    const it = try db.kv.iterate(db.allocator, .history, &start_key);
-    defer it.deinit();
-    while (try it.next()) |entry| {
-        if (entry.key.len < 10 or entry.key[0] != 'd') break;
-        const blk_num = std.mem.readInt(u64, entry.key[1..9], .big);
-        if (blk_num > new_floor) break;
-        try ops.append(arena, .{ .column = .history, .key = try arena.dupe(u8, entry.key), .value = null });
-        try appendCorrespondingIndexDelete(arena, blk_num, entry.key[9], entry.key[10..], ops);
+    var next_block: ?u64 = db.next_prune_block;
+    const must_scan = if (db.next_prune_block) |known| new_floor >= known else true;
+    if (must_scan) {
+        const scan_from = db.next_prune_block orelse db.history_floor;
+        const start_key = keys.historyBlockPrefix(scan_from);
+        const it = try db.kv.iterate(db.allocator, .history, &start_key);
+        defer it.deinit();
+        var observed_next: u64 = std.math.maxInt(u64);
+        while (try it.next()) |entry| {
+            if (entry.key.len < 10 or entry.key[0] != 'd') break;
+            const blk_num = std.mem.readInt(u64, entry.key[1..9], .big);
+            if (blk_num > new_floor) {
+                observed_next = blk_num;
+                break;
+            }
+            try ops.append(arena, .{ .column = .history, .key = try arena.dupe(u8, entry.key), .value = null });
+            try appendCorrespondingIndexDelete(arena, blk_num, entry.key[9], entry.key[10..], ops);
+        }
+        next_block = observed_next;
     }
 
     var floor_buf: [8]u8 = undefined;
@@ -344,7 +520,7 @@ fn appendHistoryPruning(
         .key = keys.meta_history_floor,
         .value = try arena.dupe(u8, &floor_buf),
     });
-    return new_floor;
+    return .{ .floor = new_floor, .next_block = next_block };
 }
 
 fn appendCorrespondingIndexDelete(
@@ -352,7 +528,7 @@ fn appendCorrespondingIndexDelete(
     blk_num: u64,
     kind: u8,
     subject: []const u8,
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
 ) !void {
     if (kind == keys.kind_account and subject.len == 32) {
         const ik = keys.historyAccountIndex(subject[0..32].*, blk_num);
@@ -366,6 +542,28 @@ fn appendCorrespondingIndexDelete(
 /// Returns true when historical state at `block_number` is retained by `db`.
 pub fn historyCovers(db: *const flat_db.FlatDb, block_number: u64) bool {
     return block_number >= db.history_floor;
+}
+
+/// Brings `ReadCache` up to date with a committed `chain`. Runs only after
+/// `kv.write` succeeded and cannot fail.
+///
+/// Wipes evict exactly the slots they erased, so other contracts stay warm. A
+/// cached slot mirrors the pre-flush KV value: if a wipe makes it stale, it was
+/// nonzero on disk, so `ops` either tombstones it or rewrites it.
+fn refreshCacheForChain(
+    state: *const RunningState,
+    chain: []const *const layer_mod.BlockLayer,
+    ops: []const kv_mod.Op,
+) void {
+    const db = state.db;
+    const wiped = state.wiped.count() > 0;
+    if (wiped) {
+        for (ops) |op| {
+            if (op.column == .storage and op.value == null) db.cache.storage.invalidate(op.key[0..64].*);
+        }
+    }
+    // Oldest first, so the newest layer's value for a key is the one that stays.
+    for (chain) |blk| db.refreshCacheForLayer(blk, if (wiped) &state.storage else null);
 }
 
 /// Resolves the ancestor hash at `target_block` along `persisted..tip_hash`.
@@ -505,4 +703,101 @@ test "multi-block flush preserves exact history across repeated writes, wipes, a
     try std.testing.expectEqual(@as(u256, 200), (try accountAt(&db, h3, 2, ah)).?.balance);
     try std.testing.expectEqual(@as(u256, 77), try storageAt(&db, h3, 2, ah, sh2));
     try std.testing.expectEqual(@as(u256, 300), (try accountAt(&db, h3, 3, ah)).?.balance);
+}
+
+test "single-layer flush fast path preserves exact history and next_prune_block skips empty prune scans" {
+    const allocator = std.testing.allocator;
+    const CountingKv = struct {
+        inner: kv_mod.KvBackend,
+        history_iter_calls: usize = 0,
+
+        fn get(ptr: *anyopaque, col: kv_mod.Column, key: []const u8, out: *std.ArrayList(u8), a: std.mem.Allocator) kv_mod.Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.get(col, key, out, a);
+        }
+        fn write(ptr: *anyopaque, ops: []const kv_mod.Op, sync: bool) kv_mod.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.write(ops, sync);
+        }
+        fn iterate(ptr: *anyopaque, a: std.mem.Allocator, col: kv_mod.Column, start: []const u8) kv_mod.Error!kv_mod.Iterator {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (col == .history) self.history_iter_calls += 1;
+            return self.inner.iterate(a, col, start);
+        }
+        fn deleteRange(ptr: *anyopaque, col: kv_mod.Column, start: []const u8, end: []const u8) kv_mod.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.deleteRange(col, start, end);
+        }
+        fn setCacheBudget(ptr: *anyopaque, col: kv_mod.Column, bytes: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.inner.setCacheBudget(col, bytes);
+        }
+        fn backend(self: *@This()) kv_mod.KvBackend {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .get = get,
+                    .write = write,
+                    .iterate = iterate,
+                    .deleteRange = deleteRange,
+                    .setCacheBudget = setCacheBudget,
+                },
+            };
+        }
+    };
+
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var counting = CountingKv{ .inner = mem.backend() };
+
+    // Simulate snap-synced mainnet head at block 1000 with retention = 100 (empty `.history`).
+    var db = try flat_db.FlatDb.open(allocator, counting.backend(), .{
+        .cache_bytes = 32 * 1024,
+        .history_retention = 100,
+    });
+    defer db.deinit();
+
+    const ah = keys.accountHash(@as([20]u8, @splat(0x55)));
+    const sh = keys.slotHash(9);
+    const sk = keys.storageKey(ah, sh);
+    var parent = db.persistedMarker().hash;
+
+    // Flush blocks 1001..1010 one by one via single-layer fast path.
+    for (1001..1011) |bn| {
+        var bh = @as([32]u8, @splat(0));
+        std.mem.writeInt(u64, bh[0..8], bn, .big);
+        var l = layer_mod.BlockLayer.init(allocator, bn, bh, parent, bh);
+        try l.putAccount(ah, .{ .nonce = bn, .balance = bn * 10 });
+        try l.putStorage(sk, bn * 3);
+        try db.pushLayer(l);
+        try db.flushTo(bh, true);
+        parent = bh;
+    }
+
+    // Only block 1001 scanned `.history` (once); blocks 1002..1010 skipped all `.history` scans!
+    try std.testing.expectEqual(@as(usize, 1), counting.history_iter_calls);
+    try std.testing.expectEqual(@as(u64, 910), db.history_floor);
+    try std.testing.expectEqual(@as(?u64, 1001), db.next_prune_block);
+
+    // Reverse history queries across single-layer flushes match exact per-block values.
+    try std.testing.expect((try accountAt(&db, parent, 1000, ah)) == null);
+    try std.testing.expectEqual(@as(u256, 10010), (try accountAt(&db, parent, 1001, ah)).?.balance);
+    try std.testing.expectEqual(@as(u256, 3003), try storageAt(&db, parent, 1001, ah, sh));
+    try std.testing.expectEqual(@as(u256, 10050), (try accountAt(&db, parent, 1005, ah)).?.balance);
+    try std.testing.expectEqual(@as(u256, 3015), try storageAt(&db, parent, 1005, ah, sh));
+
+    // Lower retention so block 1011 advances floor to 1002 (>= next_prune_block 1001): must scan & prune!
+    const scans_before = counting.history_iter_calls;
+    db.options.history_retention = 9;
+    var bh11 = @as([32]u8, @splat(0));
+    std.mem.writeInt(u64, bh11[0..8], 1011, .big);
+    var l11 = layer_mod.BlockLayer.init(allocator, 1011, bh11, parent, bh11);
+    try l11.putAccount(ah, .{ .nonce = 1011, .balance = 10110 });
+    try db.pushLayer(l11);
+    try db.flushTo(bh11, true);
+    try std.testing.expectEqual(scans_before + 1, counting.history_iter_calls);
+    try std.testing.expectEqual(@as(u64, 1002), db.history_floor);
+    try std.testing.expectEqual(@as(?u64, 1003), db.next_prune_block);
+    try std.testing.expectError(error.HistoryPruned, accountAt(&db, bh11, 1001, ah));
+    try std.testing.expectEqual(@as(u256, 10020), (try accountAt(&db, bh11, 1002, ah)).?.balance);
 }

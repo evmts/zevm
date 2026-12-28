@@ -57,6 +57,30 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }.f, .{});
     }
 
+    // 58bc33e: compare a scalar tail, whole 16-byte vectors and both
+    // together, using the caller-owned output path from 93bd275.
+    {
+        const text = "0x" ++ (std.mem.asBytes(&@as([32][16]u8, @splat("0aB1C2d3E4f56789".*))));
+        const Ctx = struct {
+            encoded: std.json.Value,
+            decoded: []u8,
+        };
+        var buf: [256]u8 = undefined;
+        inline for (.{ 15, 16, 17, 31, 32, 33, 256 }) |len| {
+            var ctx = Ctx{
+                .encoded = .{ .string = text[0 .. 2 + 2 * len] },
+                .decoded = buf[0..len],
+            };
+            const name = std.fmt.comptimePrint("rpc/decode_data_{d}", .{len});
+            try runner.run(name, &ctx, struct {
+                fn f(c: *Ctx) !void {
+                    try zevm.rpc.parse.decodeHexDataInto(c.encoded, c.decoded);
+                    std.mem.doNotOptimizeAway(c.decoded);
+                }
+            }.f, .{ .bytes_per_op = len });
+        }
+    }
+
     // 2. Full NodeRuntime + RPC dispatcher + HTTP server framing benchmarks
     {
         var rt = try zevm.node_runtime.NodeRuntime.init(allocator, null);

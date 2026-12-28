@@ -180,28 +180,27 @@ function resolveTestRepoAndRev() {
   const targetRev = "2dec1baacea5";
   const hasJj = fs.existsSync(path.join(REPO_ROOT, ".jj"));
   if (hasJj) {
-    try {
-      execFileSync("jj", ["--no-pager", "--ignore-working-copy", "log", "-r", targetRev, "--no-graph", "--limit", "1", "-T", "commit_id"], {
-        cwd: REPO_ROOT,
-        stdio: "ignore",
-      });
-      return { repoRoot: REPO_ROOT, rev: targetRev, cleanup: () => {} };
-    } catch {}
+    // The collector prefers jj even in colocated checkouts. Resolve a committed,
+    // nonempty change with a real parent without snapshotting the working copy.
+    const fallback = "heads(::@- ~ empty() ~ (root() | root()+))";
+    const rev = execFileSync(
+      "jj",
+      ["--no-pager", "--ignore-working-copy", "log", "-r", `coalesce(present(${targetRev}), ${fallback})`,
+        "--no-graph", "--limit", "1", "-T", "commit_id"],
+      { cwd: REPO_ROOT, encoding: "utf8" },
+    ).trim();
+    if (rev) return { repoRoot: REPO_ROOT, rev, cleanup: () => {} };
+  } else {
+    for (const rev of [targetRev, "HEAD"]) {
+      try {
+        execFileSync("git", ["rev-parse", "--verify", "--quiet", `${rev}~1^{commit}`], {
+          cwd: REPO_ROOT,
+          stdio: "ignore",
+        });
+        return { repoRoot: REPO_ROOT, rev, cleanup: () => {} };
+      } catch {}
+    }
   }
-  try {
-    execFileSync("git", ["rev-parse", "--verify", "--quiet", `${targetRev}~1^{commit}`], {
-      cwd: REPO_ROOT,
-      stdio: "ignore",
-    });
-    return { repoRoot: REPO_ROOT, rev: targetRev, cleanup: () => {} };
-  } catch {}
-  try {
-    execFileSync("git", ["rev-parse", "--verify", "--quiet", "HEAD~1^{commit}"], {
-      cwd: REPO_ROOT,
-      stdio: "ignore",
-    });
-    return { repoRoot: REPO_ROOT, rev: "HEAD", cleanup: () => {} };
-  } catch {}
 
   // Shallow single-commit CI checkout (fetch-depth: 1): materialize a lightweight 2-commit
   // git fixture sharing ZEVM's real config, Lean specs, and Zean specs so the test exercises

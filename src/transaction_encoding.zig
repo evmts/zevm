@@ -724,12 +724,25 @@ pub fn signLegacyTransaction(
     private_key: crypto.Crypto.PrivateKey,
     chain_id: u64,
 ) !primitives.Transaction.LegacyTransaction {
+    return signLegacyTransactionForFork(allocator, tx, private_key, chain_id, .SPURIOUS_DRAGON);
+}
+
+/// For managed development transactions only. A pre-EIP-155 block cannot
+/// replay a chain-ID envelope. The wire decoder enforces that rule separately.
+pub fn signLegacyTransactionForFork(
+    allocator: std.mem.Allocator,
+    tx: primitives.Transaction.LegacyTransaction,
+    private_key: crypto.Crypto.PrivateKey,
+    chain_id: u64,
+    fork: primitives.Hardfork,
+) !primitives.Transaction.LegacyTransaction {
     _ = allocator;
-    const hash = legacySigningHashForChainId(tx, chain_id);
+    const protected = fork.isAtLeast(.SPURIOUS_DRAGON);
+    const hash = legacySigningHashForChainId(tx, if (protected) chain_id else null);
     const signature = try crypto.Crypto.unaudited_signHash(hash, private_key);
 
     var signed = tx;
-    signed.v = try eip155V(chain_id, signature.v - 27);
+    signed.v = if (protected) try eip155V(chain_id, signature.v - 27) else signature.v;
     std.mem.writeInt(u256, &signed.r, signature.r, .big);
     std.mem.writeInt(u256, &signed.s, signature.s, .big);
     return signed;
@@ -765,7 +778,7 @@ pub fn decodeLegacyEnvelopeAllowInvalidSignature(raw: []const u8) TransactionEnc
 
     var payload_index: usize = 0;
     var fields: [9][]const u8 = undefined;
-    for (&fields) |*field| {
+    inline for (&fields) |*field| {
         const item = try parseRlpItem(payload, &payload_index);
         field.* = switch (item) {
             .string => |bytes| bytes,
@@ -910,14 +923,47 @@ pub fn legacyChainId(tx: primitives.Transaction.LegacyTransaction) ?u64 {
     return null;
 }
 
-fn hashRlpHeader(hasher: *std.crypto.hash.sha3.Keccak256, base: u8, payload_len: usize) void {
+/// Stack-buffered Keccak-256 hasher that routes payloads <= 1 KiB (almost all
+/// signed transactions) through hardware-accelerated `primitives.Hash.keccak256`
+/// (ARM64 SHA3) and falls back seamlessly to streaming Keccak-256 for large txs.
+const FastKeccak = struct {
+    buf: [1024]u8 = undefined,
+    len: usize = 0,
+    fallback: ?std.crypto.hash.sha3.Keccak256 = null,
+
+    inline fn update(self: *FastKeccak, data: []const u8) void {
+        if (self.fallback) |*fb| {
+            fb.update(data);
+            return;
+        }
+        if (self.len + data.len <= self.buf.len) {
+            @memcpy(self.buf[self.len .. self.len + data.len], data);
+            self.len += data.len;
+            return;
+        }
+        var fb = std.crypto.hash.sha3.Keccak256.init(.{});
+        fb.update(self.buf[0..self.len]);
+        fb.update(data);
+        self.fallback = fb;
+    }
+
+    inline fn final(self: *FastKeccak, out: *[32]u8) void {
+        if (self.fallback) |*fb| {
+            fb.final(out);
+            return;
+        }
+        out.* = primitives.Hash.keccak256(self.buf[0..self.len]);
+    }
+};
+
+fn hashRlpHeader(hasher: *FastKeccak, base: u8, payload_len: usize) void {
     var buf: [1 + @sizeOf(usize)]u8 = undefined;
     var offset: usize = 0;
     writeRlpHeader(&buf, &offset, base, payload_len);
     hasher.update(buf[0..offset]);
 }
 
-fn hashRlpBytes(hasher: *std.crypto.hash.sha3.Keccak256, bytes: []const u8) void {
+fn hashRlpBytes(hasher: *FastKeccak, bytes: []const u8) void {
     if (bytes.len == 1 and bytes[0] < 0x80) {
         hasher.update(bytes);
         return;
@@ -926,7 +972,7 @@ fn hashRlpBytes(hasher: *std.crypto.hash.sha3.Keccak256, bytes: []const u8) void
     hasher.update(bytes);
 }
 
-fn hashRlpUint(comptime T: type, hasher: *std.crypto.hash.sha3.Keccak256, value: T) void {
+fn hashRlpUint(comptime T: type, hasher: *FastKeccak, value: T) void {
     var buf: [1 + @sizeOf(T)]u8 = undefined;
     var offset: usize = 0;
     writeRlpUint(T, &buf, &offset, value);
@@ -944,7 +990,7 @@ fn rlpAccessListPayloadLen(access_list: []const primitives.Transaction.AccessLis
 }
 
 fn hashRlpAccessList(
-    hasher: *std.crypto.hash.sha3.Keccak256,
+    hasher: *FastKeccak,
     access_list: []const primitives.Transaction.AccessListItem,
     payload_len: usize,
 ) void {
@@ -981,7 +1027,7 @@ fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Au
 }
 
 fn hashRlpAuthorizationList(
-    hasher: *std.crypto.hash.sha3.Keccak256,
+    hasher: *FastKeccak,
     auth_list: []const primitives.Authorization.Authorization,
     payload_len: usize,
 ) void {
@@ -1014,7 +1060,7 @@ fn legacySigningHashForChainId(
         payload_len += rlpUintLen(u64, id) + 2;
     }
 
-    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    var hasher = FastKeccak{};
     hashRlpHeader(&hasher, 0xc0, payload_len);
     hashRlpUint(u64, &hasher, tx.nonce);
     hashRlpUint(u256, &hasher, tx.gas_price);
@@ -1122,7 +1168,7 @@ fn typedSigningHash(
     tx: anytype,
 ) ![32]u8 {
     _ = allocator;
-    var hasher = std.crypto.hash.sha3.Keccak256.init(.{});
+    var hasher = FastKeccak{};
     const type_prefix = [_]u8{tx_type};
     hasher.update(&type_prefix);
 
@@ -1263,7 +1309,9 @@ fn legacyVIsValidForFork(v: u64, fork: primitives.Hardfork) bool {
     return v == 27 or v == 28;
 }
 
-fn parseRlpItem(input: []const u8, index: *usize) TransactionEncodingError!RlpItem {
+// Keep the single-byte and short-string paths inline in fixed-field decoders.
+// Long strings and lists share a helper so unrolling does not duplicate them.
+inline fn parseRlpItem(input: []const u8, index: *usize) TransactionEncodingError!RlpItem {
     if (index.* >= input.len) return error.InputTooShort;
 
     const prefix = input[index.*];
@@ -1282,6 +1330,10 @@ fn parseRlpItem(input: []const u8, index: *usize) TransactionEncodingError!RlpIt
         return .{ .string = input[start..end] };
     }
 
+    return parseLongStringOrList(input, index, prefix);
+}
+
+fn parseLongStringOrList(input: []const u8, index: *usize, prefix: u8) TransactionEncodingError!RlpItem {
     if (prefix <= 0xbf) {
         const len_of_len: usize = prefix - 0xb7;
         const len = try readLongLength(input, index, len_of_len);
@@ -1371,16 +1423,7 @@ fn rlpItemToTransactionAccessList(
         const keys_payload = try rlpItemList(try parseRlpItem(entry_payload, &entry_index));
         if (entry_index != entry_payload.len) return error.InvalidLength;
 
-        var keys: std.ArrayList([32]u8) = .empty;
-        errdefer {
-            keys.deinit(allocator);
-        }
-        var keys_index: usize = 0;
-        while (keys_index < keys_payload.len) {
-            try keys.append(allocator, try rlpStringToRawFixed32(try rlpItemString(try parseRlpItem(keys_payload, &keys_index))));
-        }
-
-        const owned_keys = try keys.toOwnedSlice(allocator);
+        const owned_keys = try decodeHashList([32]u8, allocator, keys_payload);
         errdefer allocator.free(owned_keys);
         try entries.append(allocator, .{
             .address = address,
@@ -1405,17 +1448,32 @@ fn rlpItemToBlobVersionedHashes(
     allocator: std.mem.Allocator,
     item: RlpItem,
 ) TransactionEncodingError![]primitives.Blob.VersionedHash {
-    const payload = try rlpItemList(item);
-    var hashes: std.ArrayList(primitives.Blob.VersionedHash) = .empty;
-    errdefer hashes.deinit(allocator);
+    return decodeHashList(primitives.Blob.VersionedHash, allocator, try rlpItemList(item));
+}
 
+/// Storage keys and blob hashes are each encoded as 0xa0 and 32 bytes.
+/// Check framing before allocation and use the RLP parser for the first
+/// malformed item to preserve its exact error, including a truncated tail.
+fn decodeHashList(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    payload: []const u8,
+) TransactionEncodingError![]T {
+    if (payload.len == 0) return &.{};
     var index: usize = 0;
-    while (index < payload.len) {
-        try hashes.append(allocator, .{
-            .bytes = try rlpStringToRawFixed32(try rlpItemString(try parseRlpItem(payload, &index))),
-        });
+    while (index < payload.len) : (index += 33) {
+        if (payload[index] != 0xa0 or payload.len - index < 33) {
+            _ = try rlpItemString(try parseRlpItem(payload, &index));
+            return error.InvalidLength;
+        }
     }
-    return hashes.toOwnedSlice(allocator);
+
+    const hashes = try allocator.alloc(T, payload.len / 33);
+    for (hashes, 0..) |*hash, i| {
+        const bytes = payload[i * 33 + 1 ..][0..32].*;
+        hash.* = if (T == [32]u8) bytes else .{ .bytes = bytes };
+    }
+    return hashes;
 }
 
 fn rlpItemToAuthorizationList(
@@ -1452,7 +1510,7 @@ fn decodeRlpPayloadFields(
 ) TransactionEncodingError![field_count]RlpItem {
     var payload_index: usize = 0;
     var fields: [field_count]RlpItem = undefined;
-    for (&fields) |*field| {
+    inline for (&fields) |*field| {
         field.* = try parseRlpItem(payload, &payload_index);
     }
     if (payload_index != payload.len) return error.InvalidLength;
@@ -1486,8 +1544,9 @@ fn readLongLength(
 
 fn rlpStringToU64(bytes: []const u8) TransactionEncodingError!u64 {
     if (bytes.len > 8) return error.InvalidLength;
-    const value = try rlpStringToU256(bytes);
-    return std.math.cast(u64, value) orelse error.InvalidLength;
+    if (bytes.len == 0) return 0;
+    if (bytes[0] == 0) return error.NonCanonicalInteger;
+    return std.mem.readVarInt(u64, bytes, .big);
 }
 
 fn rlpStringToU8(bytes: []const u8) TransactionEncodingError!u8 {
@@ -1496,14 +1555,9 @@ fn rlpStringToU8(bytes: []const u8) TransactionEncodingError!u8 {
 }
 
 fn rlpStringToU256(bytes: []const u8) TransactionEncodingError!u256 {
-    if (bytes.len > 32) return error.InvalidLength;
-    if (bytes.len == 1 and bytes[0] == 0) return error.NonCanonicalInteger;
-    if (bytes.len > 1 and bytes[0] == 0) return error.NonCanonicalInteger;
-    var out: u256 = 0;
-    for (bytes) |byte| {
-        out = (out << 8) | byte;
-    }
-    return out;
+    if (bytes.len <= 8) return try rlpStringToU64(bytes);
+    const padded = try rlpStringToFixed32(bytes);
+    return std.mem.readInt(u256, &padded, .big);
 }
 
 fn rlpStringToFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
@@ -1513,11 +1567,6 @@ fn rlpStringToFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
     var out: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(out[32 - bytes.len ..], bytes);
     return out;
-}
-
-fn rlpStringToRawFixed32(bytes: []const u8) TransactionEncodingError![32]u8 {
-    if (bytes.len != 32) return error.InvalidLength;
-    return bytes[0..32].*;
 }
 
 fn rlpStringToOptionalAddress(bytes: []const u8) TransactionEncodingError!?primitives.Address {
@@ -1558,6 +1607,21 @@ fn encodeRlpListFromEncodedFields(
     return try result.toOwnedSlice(allocator);
 }
 
+test "fixed RLP fields advance across short and long string and list boundaries" {
+    const bytes = @as([56]u8, @splat(0x42));
+    const payload = "\x7f\x81\x80\xb7" ++ bytes[0..55] ++ "\xb8\x38" ++ bytes ++ "\xf7" ++ bytes[0..55] ++ "\xf8\x38" ++ bytes;
+    const fields = try decodeRlpPayloadFields(6, payload);
+    try std.testing.expectEqualSlices(u8, "\x7f", try rlpItemString(fields[0]));
+    try std.testing.expectEqualSlices(u8, "\x80", try rlpItemString(fields[1]));
+    try std.testing.expectEqualSlices(u8, bytes[0..55], try rlpItemString(fields[2]));
+    try std.testing.expectEqualSlices(u8, &bytes, try rlpItemString(fields[3]));
+    try std.testing.expectEqualSlices(u8, bytes[0..55], try rlpItemList(fields[4]));
+    try std.testing.expectEqualSlices(u8, &bytes, try rlpItemList(fields[5]));
+    try std.testing.expectError(error.InvalidLength, decodeRlpPayloadFields(5, payload));
+    try std.testing.expectError(error.InputTooShort, decodeRlpPayloadFields(6, payload[0 .. payload.len - 1]));
+    try std.testing.expectError(error.NonCanonicalSize, decodeRlpPayloadFields(2, "\x01\xb8\x37" ++ bytes[0..55]));
+}
+
 test "legacy envelope encodes signature scalars canonically" {
     const data = [_]u8{ 0xaa, 0xbb };
     var r = @as([32]u8, @splat(0));
@@ -1588,6 +1652,36 @@ test "legacy envelope encodes signature scalars canonically" {
         0x82, 0xaa, 0xbb, 0x25, 0x01, 0x81, 0x80,
     };
     try std.testing.expectEqualSlices(u8, &expected, encoded);
+}
+
+test "fixed-width RLP hash lists allocate once and retain leading zeros" {
+    const first = @as([32]u8, @splat(0));
+    const second = @as([32]u8, @splat(0xff));
+    const payload = "\xa0" ++ first ++ "\xa0" ++ second;
+    inline for (.{ [32]u8, primitives.Blob.VersionedHash }) |T| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+        const allocator = failing.allocator();
+        const empty = try decodeHashList(T, allocator, &.{});
+        defer allocator.free(empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+        const hashes = try decodeHashList(T, allocator, payload);
+        defer allocator.free(hashes);
+        try std.testing.expectEqual(@as(usize, 2), hashes.len);
+        try std.testing.expectEqual(first, if (T == [32]u8) hashes[0] else hashes[0].bytes);
+        try std.testing.expectEqual(second, if (T == [32]u8) hashes[1] else hashes[1].bytes);
+        try std.testing.expectEqual(@as(usize, 1), failing.allocations);
+    }
+}
+
+test "fixed-width RLP hash lists report the first malformed item before allocating" {
+    const valid = "\xa0" ++ @as([32]u8, @splat(0x42));
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const allocator = failing.allocator();
+    try std.testing.expectError(error.InputTooShort, decodeHashList([32]u8, allocator, valid ++ "\xa0\x01"));
+    try std.testing.expectError(error.NonCanonicalSize, decodeHashList([32]u8, allocator, valid ++ "\x81\x01"));
+    try std.testing.expectError(error.UnexpectedInput, decodeHashList([32]u8, allocator, valid ++ "\xc0\xa0"));
+    try std.testing.expectError(error.InvalidLength, decodeHashList([32]u8, allocator, valid ++ "\x80" ++ valid));
+    try std.testing.expectError(error.OutOfMemory, decodeHashList([32]u8, allocator, valid));
 }
 
 test "eip4844 blob sidecars decode from network wrapper" {
@@ -1901,10 +1995,16 @@ test "EIP-155 legacy signatures recover from Spurious Dragon and are rejected be
     try std.testing.expect(protected.v == 37 or protected.v == 38);
 
     for ([_]primitives.Hardfork{ .FRONTIER, .HOMESTEAD, .DAO, .TANGERINE_WHISTLE }) |fork| {
+        const signed = try signLegacyTransactionForFork(std.testing.allocator, unsigned, private_key, 1, fork);
+        try std.testing.expect(signed.v == 27 or signed.v == 28);
+        const sender = try recoverLegacySenderForFork(std.testing.allocator, signed, fork);
+        try std.testing.expectEqualSlices(u8, &signer.bytes, &sender.bytes);
         try std.testing.expectError(error.InvalidSignatureV, recoverLegacySenderForFork(std.testing.allocator, protected, fork));
         try std.testing.expectError(error.InvalidSignatureV, recoverEnvelopeSenderForFork(std.testing.allocator, .{ .legacy = protected }, fork));
     }
     for ([_]primitives.Hardfork{ .SPURIOUS_DRAGON, .BYZANTIUM, .CANCUN }) |fork| {
+        const signed = try signLegacyTransactionForFork(std.testing.allocator, unsigned, private_key, 1, fork);
+        try std.testing.expectEqualDeep(protected, signed);
         try std.testing.expectEqualSlices(u8, &signer.bytes, &(try recoverLegacySenderForFork(std.testing.allocator, protected, fork)).bytes);
         try std.testing.expectEqualSlices(u8, &signer.bytes, &(try recoverEnvelopeSenderForFork(std.testing.allocator, .{ .legacy = protected }, fork)).bytes);
     }
@@ -2032,4 +2132,43 @@ test "envelopeGasLimit reads the gas limit from framing without signature checks
     try std.testing.expectError(error.InvalidTransactionType, envelopeGasLimit(&.{ 0x05, 0xc0 }));
     try std.testing.expectError(error.InputTooShort, envelopeGasLimit(&.{ 0x02, 0xc2, 0x01, 0x80 }));
     try std.testing.expectError(error.InvalidRemainder, envelopeGasLimit(&.{ 0xc0, 0x00 }));
+}
+
+test "RLP integer widths decode big endian values and reject noncanonical zero" {
+    var input: [33]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @intCast(255 - i);
+    for (0..33) |len| {
+        var expected: u256 = 0;
+        for (input[0..len]) |byte| expected = (expected << 8) | byte;
+        try std.testing.expectEqual(expected, try rlpStringToU256(input[0..len]));
+        if (len <= 8) {
+            try std.testing.expectEqual(@as(u64, @intCast(expected)), try rlpStringToU64(input[0..len]));
+        } else {
+            try std.testing.expectError(error.InvalidLength, rlpStringToU64(input[0..len]));
+        }
+    }
+    try std.testing.expectError(error.InvalidLength, rlpStringToU256(&input));
+    input[0] = 0;
+    for (1..33) |len| {
+        try std.testing.expectError(error.NonCanonicalInteger, rlpStringToU256(input[0..len]));
+        if (len <= 8) {
+            try std.testing.expectError(error.NonCanonicalInteger, rlpStringToU64(input[0..len]));
+        } else {
+            try std.testing.expectError(error.InvalidLength, rlpStringToU64(input[0..len]));
+        }
+    }
+    try std.testing.expectError(error.InvalidLength, rlpStringToU256(&input));
+}
+
+test "managed legacy envelope tags preserve chain and parity around each width boundary" {
+    for (0..63) |bit| {
+        const chain = @as(u64, 1) << @as(u6, @intCast(bit));
+        for ([_]u8{ 0, 1 }) |parity| {
+            const v = try eip155V(chain, parity);
+            try std.testing.expectEqual(parity, legacyRecoveryId(v));
+            try std.testing.expectEqual(chain, (v - 35) / 2);
+            try std.testing.expect(!legacyVIsValidForFork(v, .TANGERINE_WHISTLE));
+            try std.testing.expect(legacyVIsValidForFork(v, .SPURIOUS_DRAGON));
+        }
+    }
 }

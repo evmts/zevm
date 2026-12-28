@@ -43,6 +43,7 @@ pub const MiningMode = enum {
 };
 
 pub const MiningBlockOptions = struct {
+    gpu_shadow: ?*@import("gpu_shadow.zig").Shadow = null,
     prevrandao: u256 = 0,
     blob_gas_used: u64 = 0,
     block_hashes: []const [32]u8 = &.{},
@@ -371,6 +372,7 @@ pub const MiningCoordinator = struct {
             self.pending_txs.items,
             block_ctx,
             .{
+                .gpu_shadow = options.gpu_shadow,
                 .fork = block_builder.hardforkFromEvm(active_hardfork),
                 .dev_runtime = options.dev_runtime,
                 .hardfork_config = self.chain_config,

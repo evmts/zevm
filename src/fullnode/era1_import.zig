@@ -184,7 +184,7 @@ fn validateEra1Ommers(
     // RLP inside the 6-block ommer window abort validation immediately.
     var ancestor_hashes: [7][32]u8 = undefined;
     var anc_count: usize = 0;
-    var included_ommers = std.ArrayListUnmanaged([32]u8).empty;
+    var included_ommers = std.ArrayList([32]u8).empty;
     defer included_ommers.deinit(allocator);
     var body_buf: std.ArrayList(u8) = .empty;
     defer body_buf.deinit(allocator);
@@ -266,7 +266,7 @@ fn executeAndCommitEra1Block(
     try validateEra1Ommers(allocator, node, header, body.ommers.items, body.ommer_hashes.items, body.ommer_list_raw);
 
     node.attachStateManager(sm, header.parent_hash);
-    var hint_addrs = std.ArrayListUnmanaged([20]u8).empty;
+    var hint_addrs = std.ArrayList([20]u8).empty;
     defer hint_addrs.deinit(allocator);
     try hint_addrs.append(allocator, header.beneficiary.bytes);
     for (body.txs.items) |tx| {

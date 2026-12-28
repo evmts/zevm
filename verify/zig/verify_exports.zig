@@ -147,8 +147,8 @@ export fn flat_persisted_marker_num_ref(block_num: u64, hash_lo: u64, root_lo: u
 }
 
 export fn flat_persisted_marker_num_fast(block_num: u64, hash_lo: u64, root_lo: u64) u64 {
-    var h = [_]u8{0} ** 32;
-    var sr = [_]u8{0} ** 32;
+    var h = @as([32]u8, @splat(0));
+    var sr = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, h[0..8], hash_lo, .big);
     std.mem.writeInt(u64, sr[0..8], root_lo, .big);
     const enc = zevm.flat.codec.encodePersistedMarker(.{
@@ -278,7 +278,7 @@ export fn pathtrie_childref_inline_tag_ref(len_raw: u8) u8 {
 
 export fn pathtrie_childref_inline_tag_fast(len_raw: u8) u8 {
     const len: usize = len_raw & 0x1f;
-    const buf = [_]u8{0xab} ** 31;
+    const buf = @as([31]u8, @splat(0xab));
     return switch (zevm.pathtrie.node_codec.ChildRef.fromNodeRlp(buf[0..len])) {
         .empty => 0,
         .inline_rlp => 1,
@@ -291,7 +291,7 @@ export fn flat_history_account_index_be_ref(block_num: u64) u64 {
 }
 
 export fn flat_history_account_index_be_fast(block_num: u64) u64 {
-    const ah = [_]u8{0x11} ** 32;
+    const ah = @as([32]u8, @splat(0x11));
     const hk = zevm.flat.keys.historyAccountIndex(ah, block_num);
     return std.mem.readInt(u64, hk.buf[34..42], .big);
 }
@@ -301,8 +301,8 @@ export fn flat_storage_key_parts_ref(ah_lo: u64, sh_lo: u64) u128 {
 }
 
 export fn flat_storage_key_parts_fast(ah_lo: u64, sh_lo: u64) u128 {
-    var ah = [_]u8{0} ** 32;
-    var sh = [_]u8{0} ** 32;
+    var ah = @as([32]u8, @splat(0));
+    var sh = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, ah[0..8], ah_lo, .big);
     std.mem.writeInt(u64, sh[0..8], sh_lo, .big);
     const sk = zevm.flat.keys.storageKey(ah, sh);
@@ -375,19 +375,19 @@ export fn difficulty_frontier_early_hi_fast(pts: u64, cts: u64, pd_raw: U256Abi,
 }
 
 export fn premerge_difficulty_fork_mainnet_ref(block_number: u64) u8 {
-    if (block_number >= 15_537_394) return @intFromEnum(zevm.difficulty.DifficultyFork.merge);
-    if (block_number >= 15_050_000) return @intFromEnum(zevm.difficulty.DifficultyFork.gray_glacier);
-    if (block_number >= 13_773_000) return @intFromEnum(zevm.difficulty.DifficultyFork.arrow_glacier);
-    if (block_number >= 12_965_000) return @intFromEnum(zevm.difficulty.DifficultyFork.london);
-    if (block_number >= 9_200_000) return @intFromEnum(zevm.difficulty.DifficultyFork.muir_glacier);
-    if (block_number >= 7_280_000) return @intFromEnum(zevm.difficulty.DifficultyFork.constantinople);
-    if (block_number >= 4_370_000) return @intFromEnum(zevm.difficulty.DifficultyFork.byzantium);
-    if (block_number >= 1_150_000) return @intFromEnum(zevm.difficulty.DifficultyFork.homestead);
-    return @intFromEnum(zevm.difficulty.DifficultyFork.frontier);
+    if (block_number >= 15_537_394) return @backingInt(zevm.difficulty.DifficultyFork.merge);
+    if (block_number >= 15_050_000) return @backingInt(zevm.difficulty.DifficultyFork.gray_glacier);
+    if (block_number >= 13_773_000) return @backingInt(zevm.difficulty.DifficultyFork.arrow_glacier);
+    if (block_number >= 12_965_000) return @backingInt(zevm.difficulty.DifficultyFork.london);
+    if (block_number >= 9_200_000) return @backingInt(zevm.difficulty.DifficultyFork.muir_glacier);
+    if (block_number >= 7_280_000) return @backingInt(zevm.difficulty.DifficultyFork.constantinople);
+    if (block_number >= 4_370_000) return @backingInt(zevm.difficulty.DifficultyFork.byzantium);
+    if (block_number >= 1_150_000) return @backingInt(zevm.difficulty.DifficultyFork.homestead);
+    return @backingInt(zevm.difficulty.DifficultyFork.frontier);
 }
 
 export fn premerge_difficulty_fork_mainnet_fast(block_number: u64) u8 {
-    return @intFromEnum(zevm.fullnode.premerge.difficultyForkForBlock(
+    return @backingInt(zevm.fullnode.premerge.difficultyForkForBlock(
         zevm.hardfork_schedule.MAINNET_CHAIN_CONFIG,
         block_number,
     ));
@@ -404,7 +404,7 @@ export fn era_e2store_read_hdr8_ref(entry_type: u16, length: u32, reserved: u16)
 }
 
 export fn era_e2store_read_hdr8_fast(entry_type: u16, length: u32, reserved: u16) u32 {
-    var buf = [_]u8{0} ** 16;
+    var buf = @as([16]u8, @splat(0));
     std.mem.writeInt(u16, buf[0..2], entry_type, .little);
     std.mem.writeInt(u32, buf[2..6], length, .little);
     std.mem.writeInt(u16, buf[6..8], reserved, .little);

@@ -287,7 +287,7 @@ pub fn runSyncScheduler(allocator: std.mem.Allocator, input: []const u8) !void {
     });
     defer sched.deinit();
 
-    var actions = std.ArrayListUnmanaged(sync_scheduler.Action).empty;
+    var actions = std.ArrayList(sync_scheduler.Action).empty;
     defer actions.deinit(allocator);
 
     var now_ms: i64 = 1_000;

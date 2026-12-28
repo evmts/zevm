@@ -107,6 +107,9 @@ pub const ForkConfig = struct {
 };
 
 pub const TrustedConfig = struct {
+    gpu_shadow: bool = false,
+    gpu_execute: bool = false,
+    gpu_min_calls: u32 = node_runtime.DEFAULT_GPU_MIN_CALLS,
     chain_id: u64,
     coinbase_index: u8,
     initial_balance: u256,
@@ -150,6 +153,9 @@ pub const TrustedConfig = struct {
 
     pub fn toNodeConfig(self: TrustedConfig) node_runtime.NodeConfig {
         return .{
+            .gpu_shadow = self.gpu_shadow,
+            .gpu_execute = self.gpu_execute,
+            .gpu_min_calls = self.gpu_min_calls,
             .chain_id = self.chain_id,
             .coinbase_index = self.coinbase_index,
             .initial_balance = self.initial_balance,
@@ -297,6 +303,9 @@ const FileFork = struct {
 };
 
 const FileTrusted = struct {
+    gpu_shadow: bool = false,
+    gpu_execute: bool = false,
+    gpu_min_calls: u32 = node_runtime.DEFAULT_GPU_MIN_CALLS,
     chain: ?[]const u8 = null,
     chain_id: ?u64 = null,
     coinbase_index: ?u8 = null,
@@ -652,6 +661,9 @@ fn resolveTrusted(
     if (preset) |value| std.debug.assert(chain_id == value.chain_id and genesis_alloc_path == null and fork == null);
 
     return .{
+        .gpu_shadow = file_value.gpu_shadow,
+        .gpu_execute = file_value.gpu_execute,
+        .gpu_min_calls = file_value.gpu_min_calls,
         .chain_id = chain_id,
         .coinbase_index = coinbase_index,
         .initial_balance = options.initial_balance orelse file_value.initial_balance orelse node_runtime.DEFAULT_BALANCE,
@@ -1143,6 +1155,14 @@ fn parseTrusted(value: std.json.Value) LoadError!FileTrusted {
             trusted.storage_engine = cli.storageEngineFromString(text) orelse return error.InvalidConfig;
         } else if (std.mem.eql(u8, key, "inMemory")) {
             trusted.in_memory = try parseBool(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "gpuShadow")) {
+            trusted.gpu_shadow = try parseBool(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "gpuExecute")) {
+            trusted.gpu_execute = try parseBool(entry.value_ptr.*);
+        } else if (std.mem.eql(u8, key, "gpuMinCalls")) {
+            const minimum = try parseU64(entry.value_ptr.*);
+            if (minimum == 0 or minimum > 65536) return error.InvalidConfig;
+            trusted.gpu_min_calls = @intCast(minimum);
         } else if (std.mem.eql(u8, key, "syncMode")) {
             const text = try parseString(entry.value_ptr.*);
             trusted.sync_mode = cli.syncModeFromString(text) orelse return error.InvalidConfig;

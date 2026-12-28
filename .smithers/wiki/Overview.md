@@ -26,7 +26,7 @@ Forking is a trusted-mode configuration, not a separate runtime mode.
 - [[Formal-Verification-and-Fuzzing]]: 4-layer formal verification (254 `ZevmSpec` + 29 Zean Lean 4 theorems with 0 `sorry`, 121 SMT-LIB2 theorems / 90 SHA-256 pins, 28 LLVM 20 IR kernels), 110k differential fuzz vectors, and 116 native Zig fuzz targets
 - [[Native-Bindings-and-Releases]]: C ABI, N-API 11-platform matrix, WASM, and reproducible release tuples
 - [[Smithers-Factory-and-Trust]]: Smithers Cloud factory, shared cache trust boundary, Lighthouse backpressure, and MCP auth
-- [[Mythical-History]]: clean architectural evolution of ZEVM from initial prototype to native Zig `0.2.0` (`flat_lsm` full client)
+- [[Mythical-History]]: clean architectural evolution of ZEVM from initial prototype to native Zig `0.3.0` (`flat_lsm` full client)
 
 ## The Tevm Stack
 

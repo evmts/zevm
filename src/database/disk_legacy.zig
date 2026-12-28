@@ -33,7 +33,7 @@ pub const Legacy = struct {
     storage: std.AutoHashMapUnmanaged(disk_state_store.StorageKey, u256) = .empty,
     codes: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
     /// `blocks.items[i]` is canonical block `i + 1`.
-    blocks: std.ArrayListUnmanaged(block_record.StoredBlock) = .empty,
+    blocks: std.ArrayList(block_record.StoredBlock) = .empty,
     snapshot_seq: u64 = 0,
 
     pub fn deinit(self: *Legacy) void {
@@ -111,7 +111,7 @@ pub const Legacy = struct {
             else => return err,
         };
         var last_seq = self.snapshot_seq;
-        var batch = std.ArrayListUnmanaged(wal.Record).empty;
+        var batch = std.ArrayList(wal.Record).empty;
         var scanner = wal.Scanner.init(bytes);
         while (scanner.next()) |record| {
             if (record.tag != .commit) {

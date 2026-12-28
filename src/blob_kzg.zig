@@ -1,7 +1,7 @@
 const std = @import("std");
 const native_io = @import("platform/native/io.zig");
 const builtin = @import("builtin");
-const browser_kzg_setup = @import("browser_kzg_setup.zig");
+const verification = @import("kzg_verification");
 const crypto = @import("crypto");
 const transaction_encoding = @import("transaction_encoding.zig");
 const ckzg = @import("ckzg");
@@ -165,7 +165,7 @@ fn loadSettings(allocator: std.mem.Allocator, verify_only: bool) !ckzg.KZGSettin
 
 fn loadVerifyOnlySettings() !ckzg.KZGSettings {
     var subset: ckzg.KZGSettings = undefined;
-    browser_kzg_setup.load(ckzg, &subset) catch |err| return switch (err) {
+    verification.loader.load(ckzg, &subset) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidTrustedSetup => error.KzgFailure,
     };

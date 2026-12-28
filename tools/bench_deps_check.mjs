@@ -30,7 +30,10 @@ function parseRootExports() {
 
 // Named modules whose root file lives in src/ (build.zig `createModuleSet`).
 // Importing one by name pulls its whole file tree into the dependency set.
-const LOCAL_MODULE_ROOTS = new Map([["precompiles", "src/native_precompiles.zig"]]);
+const LOCAL_MODULE_ROOTS = new Map([
+  ["precompiles", "src/native_precompiles.zig"],
+  ["kzg_verification", "src/kzg_verification.zig"],
+]);
 
 function collectTransitiveZigImports(entryFiles) {
   const visited = new Set();
@@ -168,6 +171,8 @@ for (const suite of suites) {
 }
 
 if (failures > 0) {
-  process.exit(1);
+  // Let Node drain queued diagnostics when stderr is a pipe.
+  process.exitCode = 1;
+} else {
+  console.log(`bench-deps-check: all ${suites.length} benchmark PACKAGE.ts declarations cover their exact transitive Zig inputs.`);
 }
-console.log(`bench-deps-check: all ${suites.length} benchmark PACKAGE.ts declarations cover their exact transitive Zig inputs.`);

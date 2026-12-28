@@ -6,8 +6,8 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:17 (init)
-;;   |     fn init(filter: []const u8, hash: u64) Probes {
+;; --- src/lsm/bloom.zig:26 (init)
+;;   |     fn init(filter: []const u8, hash: u64) LegacyProbes {
 ;;   |         std.debug.assert(filter.len > 0);
 ;;   |         return .{ .bits = filter.len * 8, .at = hash, .step = std.math.rotr(u64, hash, 33) | 1 };
 ;;   |     }

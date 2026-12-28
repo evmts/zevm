@@ -107,7 +107,8 @@ pub fn exportOtlpJsonPage(
     var ring_dropped: u64 = 0;
     if (oldest_first and snap.trace_count > 0) {
         const oldest_id = snap.traces[0].span_id;
-        if (oldest_id > min_span_id + 1) ring_dropped = oldest_id - (min_span_id + 1);
+        // Count IDs strictly between the cursor and the oldest retained span.
+        ring_dropped = oldest_id -| min_span_id -| 1;
     }
 
     var emitted: usize = 0;
@@ -750,4 +751,71 @@ test "exportOtlpJson preserves linkage/uniqueness, OtlpPusher delivers exact spa
     @memset(&dyn_eng, 'Y');
     try std.testing.expect(!completed);
     try std.testing.expect(abort_ms >= 200 and abort_ms < 1_000);
+}
+
+test "history: maximum OTLP cursor has no later spans or skipped IDs" {
+    if (comptime builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+    telemetry.recordRpc("eth_chainId", 1, 0, 1, 0, false);
+    const maximum = std.math.maxInt(u64);
+    const page = try exportOtlpJsonPage(std.testing.allocator, "test", 1, "local", 42, maximum, 1, true);
+    defer std.testing.allocator.free(page.json);
+    try std.testing.expectEqual(@as(u64, 0), page.ring_dropped);
+    try std.testing.expectEqual(@as(usize, 0), page.span_count);
+    try std.testing.expectEqual(maximum, page.max_span_id);
+    try std.testing.expect(!page.has_more);
+}
+
+test "history: oldest-first OTLP pagination reports a ring gap once and never repeats IDs" {
+    if (comptime builtin.target.cpu.arch.isWasm()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+    const anchor = telemetry.recordSpan("anchor", .rpc, telemetry.nowNs(), 1, 0);
+    const dropped = 19;
+    for (0..telemetry.MAX_TRACE_EVENTS + dropped) |i| {
+        telemetry.recordRpc("eth_getBalance", i + 1, 1, i, 0, i % 7 == 0);
+    }
+    const seed = 0x6687085;
+    const first = try exportOtlpJsonPage(allocator, "test", 1, "local", seed, anchor, 0, true);
+    defer allocator.free(first.json);
+    try std.testing.expectEqual(@as(u64, dropped), first.ring_dropped);
+    try std.testing.expectEqual(@as(usize, 1), first.span_count);
+    try std.testing.expectEqual(anchor + dropped + 1, first.max_span_id);
+    try std.testing.expect(first.has_more);
+
+    // Consume the final 257 spans at a changing page size, validating the
+    // serialized IDs independently from the cursor and declared counts.
+    const end = anchor + telemetry.MAX_TRACE_EVENTS + dropped;
+    var cursor = end - 257;
+    var prng = std.Random.DefaultPrng.init(seed);
+    var seen: usize = 0;
+    while (cursor < end) {
+        const limit = 1 + prng.random().uintLessThan(usize, 51);
+        const page = try exportOtlpJsonPage(allocator, "test", 1, "local", seed, cursor, limit, true);
+        defer allocator.free(page.json);
+        var ids = std.ArrayList([16]u8).empty;
+        defer ids.deinit(allocator);
+        try collectOtlpSpanIds(allocator, page.json, &ids);
+        try std.testing.expectEqual(@min(end - cursor, limit), ids.items.len);
+        try std.testing.expectEqual(page.span_count, ids.items.len);
+        try std.testing.expectEqual(@as(u64, 0), page.ring_dropped);
+        for (ids.items) |id| {
+            cursor += 1;
+            try std.testing.expectEqual(mixId(seed ^ cursor), try std.fmt.parseInt(u64, &id, 16));
+            seen += 1;
+        }
+        try std.testing.expectEqual(cursor, page.max_span_id);
+        try std.testing.expectEqual(cursor != end, page.has_more);
+    }
+    try std.testing.expectEqual(@as(usize, 257), seen);
 }

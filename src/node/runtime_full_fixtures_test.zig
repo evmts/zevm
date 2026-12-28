@@ -19,9 +19,9 @@ pub const base_coinbase: u8 = 0x11;
 /// A produced chain of blocks `1..=height`, owned by the test.
 pub const TestChain = struct {
     allocator: std.mem.Allocator,
-    blocks: std.ArrayListUnmanaged(primitives.Block.Block) = .empty,
-    bodies: std.ArrayListUnmanaged(chain_import.OwnedBlockBody) = .empty,
-    rlps: std.ArrayListUnmanaged([]u8) = .empty,
+    blocks: std.ArrayList(primitives.Block.Block) = .empty,
+    bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty,
+    rlps: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *TestChain) void {
         for (self.bodies.items) |*body| body.deinit(self.allocator);

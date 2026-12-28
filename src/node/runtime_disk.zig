@@ -233,7 +233,7 @@ fn syncAccount(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore, address
 /// Deletes accounts the tracker persisted earlier that no cache holds now.
 fn dropDeadAccounts(allocator: std.mem.Allocator, store: *database.DiskStore) !void {
     const tracker = &store.tracker;
-    var dead = std.ArrayListUnmanaged(primitives.Address).empty;
+    var dead = std.ArrayList(primitives.Address).empty;
     defer dead.deinit(allocator);
     var it = tracker.accounts.iterator();
     while (it.next()) |entry| {
@@ -305,7 +305,7 @@ fn syncAllStorage(
 ) !void {
     var owner_it = cache.cache.keyIterator();
     while (owner_it.next()) |address| try syncAddressStorage(allocator, cache, store, address.*);
-    var stale = std.ArrayListUnmanaged(database.disk_state_store.StorageKey).empty;
+    var stale = std.ArrayList(database.disk_state_store.StorageKey).empty;
     defer stale.deinit(allocator);
     {
         var it = try store.db.iterator(&[_]u8{database.keys.storage_prefix});

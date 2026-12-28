@@ -19,7 +19,10 @@
 //! record (a torn append) is truncated away, so a batch is applied entirely or
 //! not at all. A damaged batch followed by later commits is refused with
 //! `error.CorruptKvWal` and the log is left as it is. The store is single-writer and not thread-safe; callers hold
-//! the runtime mutex.
+//! the runtime mutex. Direct callers can open a store without a node, so
+//! `open` also locks `kv.wal` before recovery. A second open returns
+//! `error.DataDirLocked` until `deinit`. The node still needs its datadir
+//! lock because the other storage engine uses a different log.
 const std = @import("std");
 const native_io = @import("../../platform/native/io.zig");
 const wal = @import("../wal.zig");
@@ -87,9 +90,15 @@ pub const Db = struct {
     pub fn open(allocator: std.mem.Allocator, path: []const u8, options: Options) !Db {
         std.debug.assert(options.max_tables >= 2 and options.max_tables < merge_iter.max_sources);
         try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
-        const dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{ .iterate = true });
+        var dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{ .iterate = true });
         errdefer dir.close(native_io.handle());
-        const wal_file = try dir.createFile(native_io.handle(), wal_name, .{ .read = true, .truncate = false });
+        // Recovery deletes stray tables and truncates the log, so the lock comes first.
+        const wal_file = dir.createFile(native_io.handle(), wal_name, .{
+            .read = true,
+            .truncate = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch |err| return if (err == error.WouldBlock) error.DataDirLocked else err;
         errdefer wal_file.close(native_io.handle());
         // Make the log's directory entry durable before any batch relies on it.
         try durable.syncDir(dir);
@@ -405,7 +414,7 @@ pub const Db = struct {
             index -= 1;
             var it = try self.tables.items[index].seek(self.allocator, &self.cache, key);
             defer it.deinit();
-            const entry = (try it.next()) orelse continue;
+            const entry = (try it.next(native_io.handle())) orelse continue;
             if (!std.mem.eql(u8, entry.key, key)) continue;
             const value = entry.value orelse return false;
             try out.appendSlice(self.allocator, value);

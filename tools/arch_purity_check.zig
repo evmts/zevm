@@ -46,6 +46,15 @@ const forbidden_in_pure = [_][]const u8{
     "std.posix",
     "std.process",
     "std.crypto.random",
+    "std.Io.Clock",
+    "std.Io.Dir",
+    "std.Io.File",
+    "std.Io.Threaded",
+    "std.Io.Timestamp",
+    "std.Io.net",
+    "std.c.",
+    "native/io.zig",
+    "native/net.zig",
     "std.heap.c_allocator",
     "std.heap.page_allocator",
     "@cImport",
@@ -78,6 +87,11 @@ const forbidden_direct_os_io = [_][]const u8{
     "std.Thread.sleep",
     "std.http.Client",
     "std.time.timestamp",
+    "std.Io.Clock",
+    "std.Io.Threaded",
+    "std.Io.net",
+    "native_io.sleep",
+    "native_io.timestamp",
 };
 
 pub fn main() !void {

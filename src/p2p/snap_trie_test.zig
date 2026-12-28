@@ -28,7 +28,7 @@ fn randomLeaves(arena: std.mem.Allocator, seed: u64, count: usize) ![]trie.Leaf 
     return leaves;
 }
 
-fn freeProof(allocator: std.mem.Allocator, proof: *std.ArrayListUnmanaged([]const u8)) void {
+fn freeProof(allocator: std.mem.Allocator, proof: *std.ArrayList([]const u8)) void {
     for (proof.items) |item| allocator.free(item);
     proof.deinit(allocator);
 }
@@ -45,7 +45,7 @@ fn checkWindow(leaves: []const trie.Leaf, root: [32]u8, origin: [32]u8, count: u
     const start = lowerBound(leaves, origin);
     const end = @min(start + count, leaves.len);
     const selected = leaves[start..end];
-    var proof: std.ArrayListUnmanaged([]const u8) = .empty;
+    var proof: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &proof);
     try trie.prove(allocator, leaves, origin, &proof);
     if (selected.len > 0) try trie.prove(allocator, leaves, selected[selected.len - 1].key, &proof);
@@ -137,7 +137,7 @@ const Tamper = struct {
     root: [32]u8,
     origin: [32]u8,
     selected: []const trie.Leaf,
-    proof: std.ArrayListUnmanaged([]const u8) = .empty,
+    proof: std.ArrayList([]const u8) = .empty,
 
     fn init(arena: std.mem.Allocator, start: usize, len: usize) !Tamper {
         const leaves = try randomLeaves(arena, 0x7a3b, 500);
@@ -234,13 +234,13 @@ test "p2p snap trie empty range responses" {
     var beyond = leaves[leaves.len - 1].key;
     beyond[31] +%= 1;
     std.debug.assert(lowerBound(leaves, beyond) == leaves.len);
-    var proof: std.ArrayListUnmanaged([]const u8) = .empty;
+    var proof: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &proof);
     try trie.prove(allocator, leaves, beyond, &proof);
     const result = try trie.verifyRange(allocator, root, beyond, &.{}, proof.items);
     try std.testing.expect(!result.more);
     // Origin before existing keys: an empty response hides them.
-    var hidden: std.ArrayListUnmanaged([]const u8) = .empty;
+    var hidden: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &hidden);
     try trie.prove(allocator, leaves, leaves[10].key, &hidden);
     const at_key = trie.verifyRange(allocator, root, leaves[10].key, &.{}, hidden.items);
@@ -318,7 +318,7 @@ test "p2p snap trie prove covers present and absent keys without duplicates" {
     defer arena.deinit();
     const leaves = try randomLeaves(arena.allocator(), 0x9a0e, 200);
     const root = try trie.root(allocator, leaves);
-    var proof: std.ArrayListUnmanaged([]const u8) = .empty;
+    var proof: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &proof);
     try trie.prove(allocator, leaves, leaves[50].key, &proof);
     try std.testing.expectEqualSlices(u8, &root, &trie.hashOf(proof.items[0]));
@@ -333,7 +333,7 @@ test "p2p snap trie prove covers present and absent keys without duplicates" {
     try std.testing.expect(proof.items.len > first_len);
     for (proof.items[1..]) |item| try std.testing.expect(item.len >= 32);
     // Single-key range: the proof for one key verifies that key alone.
-    var single: std.ArrayListUnmanaged([]const u8) = .empty;
+    var single: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &single);
     try trie.prove(allocator, leaves, leaves[50].key, &single);
     const result = try trie.verifyRange(allocator, root, leaves[50].key, leaves[50..51], single.items);

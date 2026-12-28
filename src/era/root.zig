@@ -13,4 +13,5 @@ test {
     _ = @import("e2store.zig");
     _ = @import("era1.zig");
     _ = @import("snappy_framed.zig");
+    _ = @import("snappy_framed_test.zig");
 }

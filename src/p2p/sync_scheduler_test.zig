@@ -11,8 +11,8 @@ const t = std.testing;
 
 /// A remote chain: `headers[n]` is block n. The body of a block is its hash.
 const Model = struct {
-    headers: std.ArrayListUnmanaged([]u8) = .empty,
-    hashes: std.ArrayListUnmanaged([32]u8) = .empty,
+    headers: std.ArrayList([]u8) = .empty,
+    hashes: std.ArrayList([32]u8) = .empty,
 
     fn deinit(self: *Model) void {
         for (self.headers.items) |raw| t.allocator.free(raw);
@@ -54,8 +54,8 @@ const Model = struct {
 /// The local node: imports a block only when its parent is known.
 const Local = struct {
     known: std.AutoHashMapUnmanaged([32]u8, sync_header.Info) = .empty,
-    canonical: std.ArrayListUnmanaged([32]u8) = .empty,
-    imported: std.ArrayListUnmanaged(u64) = .empty,
+    canonical: std.ArrayList([32]u8) = .empty,
+    imported: std.ArrayList(u64) = .empty,
     /// Block number that fails validation (an invalid chain).
     reject_number: ?u64 = null,
     /// Block number whose import fails once for a local reason (storage, memory).
@@ -178,9 +178,9 @@ const Range = struct { first: u64, last: u64, issued_at: i64 };
 const Sim = struct {
     sched: sync_scheduler.Scheduler,
     local: *Local,
-    peers: std.ArrayListUnmanaged(SimPeer) = .empty,
-    flights: std.ArrayListUnmanaged(Flight) = .empty,
-    header_ranges: std.ArrayListUnmanaged(Range) = .empty,
+    peers: std.ArrayList(SimPeer) = .empty,
+    flights: std.ArrayList(Flight) = .empty,
+    header_ranges: std.ArrayList(Range) = .empty,
     prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0x73796e63),
     now: i64 = 0,
     seen_session: u64 = 0,
@@ -249,7 +249,7 @@ const Sim = struct {
             try self.claimRange(start, amount);
             sim_peer.chunks_served += 1;
         }
-        var items = std.ArrayListUnmanaged([]u8).empty;
+        var items = std.ArrayList([]u8).empty;
         errdefer freeItems(items.items);
         var number = start;
         while (number < start + amount and number <= model.head()) : (number += 1) {
@@ -267,7 +267,7 @@ const Sim = struct {
     fn bodiesFor(self: *Sim, sim_peer: *SimPeer, first: usize, count: usize) ![][]u8 {
         const hashes = try self.sched.bodyHashes(t.allocator, first, count);
         defer t.allocator.free(hashes);
-        var items = std.ArrayListUnmanaged([]u8).empty;
+        var items = std.ArrayList([]u8).empty;
         errdefer freeItems(items.items);
         for (hashes) |hash| {
             // Like a real node: only blocks of its own chain have bodies.
@@ -320,7 +320,7 @@ const Sim = struct {
         });
     }
 
-    fn deliverDue(self: *Sim, actions: *std.ArrayListUnmanaged(sync_scheduler.Action)) !void {
+    fn deliverDue(self: *Sim, actions: *std.ArrayList(sync_scheduler.Action)) !void {
         var index: usize = 0;
         while (index < self.flights.items.len) {
             if (self.flights.items[index].deliver_at > self.now) {
@@ -341,7 +341,7 @@ const Sim = struct {
 
     /// One 10 ms tick: assign, deliver, import.
     fn step(self: *Sim) !void {
-        var actions = std.ArrayListUnmanaged(sync_scheduler.Action).empty;
+        var actions = std.ArrayList(sync_scheduler.Action).empty;
         defer actions.deinit(t.allocator);
         try self.sched.poll(self.now, &actions);
         try self.deliverDue(&actions);

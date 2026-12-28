@@ -680,7 +680,7 @@ test "summarize of constant samples has zero IQR and stddev" {
 test "runInterleaved alternates the starting side every round" {
     const Probe = struct {
         id: u8,
-        log: *std.ArrayListUnmanaged(u8),
+        log: *std.ArrayList(u8),
         setups: usize = 0,
         teardowns: usize = 0,
 
@@ -697,7 +697,7 @@ test "runInterleaved alternates the starting side every round" {
             self.teardowns += 1;
         }
     };
-    var log: std.ArrayListUnmanaged(u8) = .empty;
+    var log: std.ArrayList(u8) = .empty;
     defer log.deinit(std.testing.allocator);
     var a = Probe{ .id = 'A', .log = &log };
     var b = Probe{ .id = 'B', .log = &log };

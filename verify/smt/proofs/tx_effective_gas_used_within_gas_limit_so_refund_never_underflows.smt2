@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:273 (effectiveGasUsed)
+;; --- src/tx_processor.zig:292 (effectiveGasUsed)
 ;;   | pub fn effectiveGasUsed(
 ;;   |     gas_used_without_floor: u64,
 ;;   |     gas_floor: u64,
@@ -22,7 +22,7 @@
 ;;   |     const refund = @min(refund_counter, max_refund);
 ;;   |     return @max(gas_used_without_floor - refund, gas_floor);
 ;;   | }
-;; --- src/tx_processor.zig:511 (processTransactionWithOptions)
+;; --- src/tx_processor.zig:530 (processTransactionWithOptions)
 ;;   | pub fn processTransactionWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     sm: *state_manager.StateManager,
@@ -232,7 +232,9 @@
 ;;   |     // code, is not a precompile, and no external backend/precompile override targets `to`.
 ;;   |     // Both built-in backends (guillotine-mini and Guillotine) produce exactly this
 ;;   |     // result for such a transfer; only `.external` runners may observe or mock it.
+;;   |     // A transfer that emits a log needs the EVM to produce it.
 ;;   |     const is_fast_eoa_transfer = tx.to != null and
+;;   |         !valueTransferEmitsLog(hardfork, tx.value) and
 ;;   |         target_code.len == 0 and
 ;;   |         adapter != null and
 ;;   |         adapter.?.balance_changes == null and
@@ -265,6 +267,7 @@
 ;;   |             }
 ;;   |             break :blk evm_backend.ExecutionResult{
 ;;   |                 .success = true,
+;;   |                 .evaluator = .transfer,
 ;;   |                 .gas_left = execution_gas,
 ;;   |                 .output = &.{},
 ;;   |                 .refund_counter = 0,
@@ -274,7 +277,7 @@
 ;;   |         }
 ;;   | 
 ;;   |         if (tx.to) |to| {
-;;   |             if (target_code.len == 0) {
+;;   |             if (target_code.len == 0 and !valueTransferEmitsLog(hardfork, tx.value)) {
 ;;   |                 if (findPrecompileOverride(effective_precompile_overrides, to)) |override| {
 ;;   |                     if (tx.value > 0) {
 ;;   |                         const caller_balance = sm.getBalance(caller) catch |err| return stateError(err);
@@ -298,7 +301,15 @@
 ;;   |             }
 ;;   |         }
 ;;   | 
-;;   |         break :blk options.backend.execute(allocator, .{
+;;   |         // A registered top-level override takes precedence over an external
+;;   |         // runner. Mini invokes it and journals the Amsterdam transfer log.
+;;   |         const backend: evm_backend.Backend = if (options.backend == .external and
+;;   |             tx.to != null and target_code.len == 0 and valueTransferEmitsLog(hardfork, tx.value) and
+;;   |             findPrecompileOverride(effective_precompile_overrides, tx.to.?) != null)
+;;   |             .guillotine_mini
+;;   |         else
+;;   |             options.backend;
+;;   |         break :blk backend.execute(allocator, .{
 ;;   |             .host = host_iface,
 ;;   |             .hardfork = hardfork,
 ;;   |             .block_context = block_ctx,
@@ -314,6 +325,7 @@
 ;;   |             .blob_versioned_hashes = options.blob_versioned_hashes,
 ;;   |             .precompile_overrides = effective_precompile_overrides,
 ;;   |             .inspector = options.inspector,
+;;   |             .passive_inspector = options.passive_inspector,
 ;;   |             .reusable_evm = options.reusable_evm,
 ;;   |             .capture_output = options.capture_output != null,
 ;;   |             .borrow_reusable_result = options.reusable_evm != null,
@@ -422,7 +434,11 @@
 ;;   |         .to = tx.to,
 ;;   |         .cumulative_gas_used = effective_gas_used_u256,
 ;;   |         .gas_used = effective_gas_used_u256,
-;;   |         .contract_address = result.created_address,
+;;   |         // Report the attempted address even if the constructor reverted.
+;;   |         .contract_address = if (tx.to == null)
+;;   |             result.created_address orelse (primitives.Address.calculateCreateAddress(allocator, caller, tx.nonce) catch return TxError.OutOfMemory)
+;;   |         else
+;;   |             null,
 ;;   |         .logs = logs,
 ;;   |         .logs_bloom = computeLogsBloom(logs),
 ;;   |         .status = primitives.Receipt.TransactionStatus{ .success = result.success, .gas_used = effective_gas_used_u256 },
@@ -437,6 +453,14 @@
 ;;   |     transaction_checkpoint_open = false;
 ;;   | 
 ;;   |     if (options.capture_output) |output| output.* = captured_output.?;
+;;   |     if (options.capture_execution) |info| {
+;;   |         info.* = .{
+;;   |             .max_used_gas = @max(gas_used_without_floor, gas_floor),
+;;   |             .failure = if (result.success) null else result.failure orelse .other_halt,
+;;   |             .evaluator = result.evaluator,
+;;   |         };
+;;   |         std.debug.assert(info.max_used_gas >= effective_gas_used);
+;;   |     }
 ;;   |     return receipt;
 ;;   | }
 ;; ==========================================================================

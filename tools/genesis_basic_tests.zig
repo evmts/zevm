@@ -109,8 +109,8 @@ fn computeAllocStateRoot(allocator: std.mem.Allocator, alloc_obj: std.json.Objec
     var acct_store = pathtrie.parallel.MemPathStore.init(allocator);
     defer acct_store.deinit();
 
-    var acct_muts = std.ArrayListUnmanaged(pathtrie.trie.Mutation).empty;
-    var acct_rlps = std.ArrayListUnmanaged([]u8).empty;
+    var acct_muts = std.ArrayList(pathtrie.trie.Mutation).empty;
+    var acct_rlps = std.ArrayList([]u8).empty;
     defer {
         for (acct_rlps.items) |b| allocator.free(b);
         acct_rlps.deinit(allocator);
@@ -154,8 +154,8 @@ fn computeStorageRoot(allocator: std.mem.Allocator, storage_obj: std.json.Object
 
     var store = pathtrie.parallel.MemPathStore.init(allocator);
     defer store.deinit();
-    var muts = std.ArrayListUnmanaged(pathtrie.trie.Mutation).empty;
-    var bufs = std.ArrayListUnmanaged([33]u8).empty;
+    var muts = std.ArrayList(pathtrie.trie.Mutation).empty;
+    var bufs = std.ArrayList([33]u8).empty;
     defer muts.deinit(allocator);
     defer bufs.deinit(allocator);
 

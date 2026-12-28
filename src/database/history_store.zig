@@ -56,7 +56,7 @@ pub const Transition = struct {
 /// from subject bytes to pre-image bytes in first-seen order.
 fn addImage(
     arena: std.mem.Allocator,
-    images: *std.StringArrayHashMapUnmanaged([]const u8),
+    images: *std.array_hash_map.String([]const u8),
     subject: []const u8,
     image: []const u8,
 ) !void {
@@ -81,7 +81,7 @@ pub fn record(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var images = std.StringArrayHashMapUnmanaged([]const u8){};
+    var images = std.array_hash_map.String([]const u8){};
     // Older pre-images win, so fold dropped changesets (ascending) first.
     if (t.base < t.old_head) try foldAbove(allocator, arena, db, batch, &images, t.base);
     for (changes.accounts.items) |change| {
@@ -121,7 +121,7 @@ fn foldAbove(
     arena: std.mem.Allocator,
     db: *kv.Db,
     batch: *write_batch.WriteBatch,
-    images: *std.StringArrayHashMapUnmanaged([]const u8),
+    images: *std.array_hash_map.String([]const u8),
     base: u64,
 ) !void {
     {

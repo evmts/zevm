@@ -27,7 +27,11 @@ const ZERO_CODE_HASH = @as([32]u8, @splat(0));
 /// Distinct EVM hardforks recognized by Guillotine's comptime configuration.
 /// Pinned `guillotine` enforces EIP-2929 (Berlin+) and EIP-3529 (London+) gas
 /// and refund rules, so pre-London forks (`FRONTIER..BERLIN`) route to
-/// `guillotine-mini` via `handles(request)` and are excluded here.
+/// `guillotine-mini` via `handles(request)` and are excluded here. `AMSTERDAM`
+/// is excluded too: the pin lacks its opcodes (EIP-7843, EIP-8024), its gas
+/// schedule (EIP-8037, EIP-8038), and its transfer logs (EIP-7708). Map a fork
+/// here only when Guillotine implements that fork; an older fork's rules
+/// return wrong results without an error.
 pub const CanonicalFork = enum(u8) {
     LONDON,
     MERGE,
@@ -49,14 +53,14 @@ pub const CanonicalFork = enum(u8) {
             .ISTANBUL,
             .MUIR_GLACIER,
             .BERLIN,
+            .AMSTERDAM,
             => null,
             .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => .LONDON,
             .MERGE => .MERGE,
             .SHANGHAI => .SHANGHAI,
             .CANCUN => .CANCUN,
             .PRAGUE => .PRAGUE,
-            .OSAKA, .AMSTERDAM => .OSAKA,
-            .BOGOTA => null,
+            .OSAKA => .OSAKA,
         };
     }
 
@@ -132,14 +136,37 @@ pub const HostDatabase = struct {
 
     const StorageMap = std.HashMapUnmanaged(StorageKey, u256, StorageKeyContext, std.hash_map.default_max_load_percentage);
 
+    // Each cached value keeps its transaction-start value through nested commits.
+    // The EVM owns warmth, gas and refunds independently of this cache.
+    const Slot = struct {
+        original: u256,
+        current: u256,
+        checkpoint: u64 = 0,
+        listed: bool = false,
+    };
+
+    const SlotMap = std.array_hash_map.Custom(u256, Slot, std.array_hash_map.AutoContext(u256), true);
+
+    const AccountSlots = struct {
+        slots: SlotMap = .{},
+        nonzero: usize = 0,
+
+        fn update(self: *AccountSlots, slot: *Slot, value: u256) void {
+            if (slot.current == 0 and value != 0) self.nonzero += 1;
+            if (slot.current != 0 and value == 0) self.nonzero -= 1;
+            slot.current = value;
+        }
+    };
+
     const Snapshot = struct {
         id: u64,
         undo_len: usize,
+        dirty_len: usize,
     };
 
     const UndoEntry = union(enum) {
         account: struct { address: [20]u8, prev: ?(?guillotine.Account) },
-        storage: struct { key: StorageKey, prev: ?u256 },
+        storage: struct { key: StorageKey, prev: ?u256, checkpoint: u64, listed: bool },
         transient: struct { key: StorageKey, prev: ?u256 },
         cleared_storage: struct { address: [20]u8, was_cleared: bool },
     };
@@ -152,6 +179,18 @@ pub const HostDatabase = struct {
         code_hash: ?[32]u8 = null,
     };
 
+    pub const CachedCode = struct {
+        address: [20]u8,
+        hash: [32]u8,
+        bytes: []const u8,
+    };
+
+    pub const StorageReadEntry = struct {
+        value: u256,
+        slot_ptr: ?*u256,
+        writable: bool = true,
+    };
+
     allocator: std.mem.Allocator,
     code_arena: std.heap.ArenaAllocator,
     host: ?guillotine_mini.HostInterface = null,
@@ -160,17 +199,32 @@ pub const HostDatabase = struct {
     synthetic_zero_nonce_sender: ?[20]u8 = null,
     oom_occurred: bool = false,
     failure: ?Error = null,
+    /// Monotonic non-zero epoch bumped on storage rehash/clear/revert/reset.
+    /// `0` is reserved as invalid sentinel for Guillotine's `warm_slots`.
+    storage_epoch: u64 = 1,
+    /// Monotonic non-zero epoch bumped on snapshot open/commit/revert/reset.
+    snapshot_epoch: u64 = 1,
+    hot_code_gen: u64 = 1,
+    hot_code_gens: [256]u64 = @splat(0),
+    hot_code: [256]CachedCode = undefined,
+    last_code_ptr: usize = 0,
+    last_code_len: usize = 0,
+    last_code_hash: [32]u8 = ZERO_CODE_HASH,
+    precompile_probed: bool = false,
+    precompile_accounts_mask: u32 = 0,
+    precompile_p256_account_present: bool = false,
 
-    orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
-    accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
-    orig_storage: StorageMap = .{},
-    storage: StorageMap = .{},
+    orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .empty,
+    accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .empty,
+    storage: std.AutoHashMapUnmanaged([20]u8, AccountSlots) = .empty,
+    free_slot_maps: std.ArrayList(SlotMap) = .empty,
+    dirty_slots: std.ArrayList(StorageKey) = .empty,
     transient_storage: StorageMap = .{},
-    cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .{},
-    code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .{},
+    cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .empty,
+    code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
 
-    snapshots: std.ArrayListUnmanaged(Snapshot) = .empty,
-    undo_log: std.ArrayListUnmanaged(UndoEntry) = .empty,
+    snapshots: std.ArrayList(Snapshot) = .empty,
+    undo_log: std.ArrayList(UndoEntry) = .empty,
     next_snapshot_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) HostDatabase {
@@ -183,7 +237,11 @@ pub const HostDatabase = struct {
     pub fn deinit(self: *HostDatabase) void {
         self.orig_accounts.deinit(self.allocator);
         self.accounts.deinit(self.allocator);
-        self.orig_storage.deinit(self.allocator);
+        var groups = self.storage.valueIterator();
+        while (groups.next()) |group| group.slots.deinit(self.allocator);
+        for (self.free_slot_maps.items) |*slot_map| slot_map.deinit(self.allocator);
+        self.free_slot_maps.deinit(self.allocator);
+        self.dirty_slots.deinit(self.allocator);
         self.storage.deinit(self.allocator);
         self.transient_storage.deinit(self.allocator);
         self.cleared_storage_addrs.deinit(self.allocator);
@@ -191,6 +249,95 @@ pub const HostDatabase = struct {
         self.snapshots.deinit(self.allocator);
         self.undo_log.deinit(self.allocator);
         self.code_arena.deinit();
+    }
+
+    inline fn codeIndex(address: [20]u8) u8 {
+        return address[0] ^ address[9] ^ address[19];
+    }
+
+    inline fn bumpStorageEpoch(self: *HostDatabase) void {
+        self.storage_epoch = if (self.storage_epoch == std.math.maxInt(u64)) 1 else self.storage_epoch + 1;
+    }
+
+    inline fn bumpSnapshotEpoch(self: *HostDatabase) void {
+        self.snapshot_epoch = if (self.snapshot_epoch == std.math.maxInt(u64)) 1 else self.snapshot_epoch + 1;
+    }
+
+    inline fn invalidateHotCode(self: *HostDatabase, address: [20]u8) void {
+        self.hot_code_gens[codeIndex(address)] = 0;
+    }
+
+    fn resetHotCode(self: *HostDatabase) void {
+        if (self.hot_code_gen == std.math.maxInt(u64)) {
+            @memset(&self.hot_code_gens, 0);
+            self.hot_code_gen = 1;
+        } else {
+            self.hot_code_gen += 1;
+        }
+    }
+
+    pub inline fn cachedCode(self: *const HostDatabase, address: [20]u8) ?CachedCode {
+        const idx = codeIndex(address);
+        if (self.hot_code_gens[idx] != self.hot_code_gen) return null;
+        const entry = self.hot_code[idx];
+        return if (std.mem.eql(u8, &entry.address, &address)) entry else null;
+    }
+
+    pub fn rememberCode(self: *HostDatabase, address: [20]u8, hash: [32]u8, bytes: []const u8) void {
+        if (bytes.len == 0 or isEmptyCodeHash(hash)) return;
+        if (self.hardfork.isAtLeast(.PRAGUE) and parseDelegationTarget(bytes) != null) return;
+        const idx = codeIndex(address);
+        self.hot_code[idx] = .{ .address = address, .hash = hash, .bytes = bytes };
+        self.hot_code_gens[idx] = self.hot_code_gen;
+    }
+
+    pub inline fn hasPrecompileAccount(self: *const HostDatabase, address: [20]u8) bool {
+        if (!self.precompile_probed) return true;
+        if (address[18] == 0) {
+            if (address[19] < 32) {
+                return (self.precompile_accounts_mask & (@as(u32, 1) << @intCast(address[19]))) != 0;
+            }
+            return true;
+        }
+        if (address[18] == 0x01 and address[19] == 0x00) {
+            return self.precompile_p256_account_present;
+        }
+        return true;
+    }
+
+    inline fn notePrecompileAccount(self: *HostDatabase, address: [20]u8) void {
+        const hi = std.mem.readInt(u128, address[0..16], .big) |
+            @as(u128, std.mem.readInt(u16, address[16..18], .big));
+        if (hi != 0) return;
+        if (address[18] == 0 and address[19] < 32) {
+            self.precompile_accounts_mask |= @as(u32, 1) << @intCast(address[19]);
+        } else if (address[18] == 0x01 and address[19] == 0x00) {
+            self.precompile_p256_account_present = true;
+        }
+    }
+
+    /// Probes the four zero-allocation fast-builtin precompile addresses once
+    /// per heavy contract call so Guillotine's `executeFastBuiltinPrecompile`
+    /// can bypass nested frame creation when those addresses hold no account state.
+    pub fn probeFastPrecompiles(self: *HostDatabase, hardfork: primitives.Hardfork) void {
+        const host = self.host orelse return;
+        var mask: u32 = 0;
+        inline for ([_]u8{ 1, 2, 4 }) |id| {
+            var addr = @as([20]u8, @splat(0));
+            addr[19] = id;
+            if (host.accountExists(.{ .bytes = addr })) {
+                mask |= @as(u32, 1) << id;
+            }
+        }
+        var p256_present = false;
+        if (hardfork.isAtLeast(.OSAKA)) {
+            var p256 = @as([20]u8, @splat(0));
+            p256[18] = 0x01;
+            p256_present = host.accountExists(.{ .bytes = p256 });
+        }
+        self.precompile_accounts_mask = mask;
+        self.precompile_p256_account_present = p256_present;
+        self.precompile_probed = true;
     }
 
     pub fn resetForTx(
@@ -205,6 +352,9 @@ pub const HostDatabase = struct {
         self.synthetic_zero_nonce_sender = null;
         self.oom_occurred = false;
         self.failure = null;
+        self.precompile_probed = false;
+        self.precompile_accounts_mask = 0;
+        self.precompile_p256_account_present = false;
         // Hashing `code` here cost one Keccak256 per transaction even though the
         // host usually holds the same code; `overrideCodeFor` hashes on demand.
         self.top_level_code_override = if (to) |target| blk: {
@@ -214,20 +364,28 @@ pub const HostDatabase = struct {
 
         self.orig_accounts.clearRetainingCapacity();
         self.accounts.clearRetainingCapacity();
-        self.orig_storage.clearRetainingCapacity();
-        self.storage.clearRetainingCapacity();
+        self.clearSlots();
         self.transient_storage.clearRetainingCapacity();
         self.cleared_storage_addrs.clearRetainingCapacity();
         self.code_by_hash.clearRetainingCapacity();
         self.snapshots.clearRetainingCapacity();
         self.undo_log.clearRetainingCapacity();
         self.next_snapshot_id = 1;
+        self.bumpStorageEpoch();
+        self.bumpSnapshotEpoch();
+        self.resetHotCode();
+        self.last_code_ptr = 0;
+        self.last_code_len = 0;
         _ = self.code_arena.reset(.retain_capacity);
     }
 
-    fn noteOom(self: *HostDatabase) Error {
+    fn recordOom(self: *HostDatabase) void {
         self.oom_occurred = true;
-        self.failure = Error.OutOfMemory;
+        if (self.failure == null) self.failure = Error.OutOfMemory;
+    }
+
+    fn noteOom(self: *HostDatabase) Error {
+        self.recordOom();
         return Error.OutOfMemory;
     }
 
@@ -237,8 +395,7 @@ pub const HostDatabase = struct {
         const ovr = &(self.top_level_code_override orelse return null);
         if (!std.mem.eql(u8, &ovr.address, &address)) return null;
         const hash = ovr.code_hash orelse blk: {
-            var computed: [32]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(ovr.code, &computed, .{});
+            const computed = primitives.Hash.keccak256(ovr.code);
             ovr.code_hash = computed;
             break :blk computed;
         };
@@ -250,21 +407,69 @@ pub const HostDatabase = struct {
     /// A `HostAdapter` host serves the hash from `ContractCache.getCodeHash`,
     /// which hashes each deployed code once and drops the entry whenever the
     /// code at `address` changes or reverts; other hosts hash every load.
+    fn cachedHostCodeHash(
+        self: *HostDatabase,
+        host: guillotine_mini.HostInterface,
+        address: primitives.Address,
+        code: []const u8,
+    ) [32]u8 {
+        const ptr = @intFromPtr(code.ptr);
+        if (ptr == self.last_code_ptr and code.len == self.last_code_len) return self.last_code_hash;
+        const hash = hostCodeHash(host, address, code);
+        self.last_code_ptr = ptr;
+        self.last_code_len = code.len;
+        self.last_code_hash = hash;
+        return hash;
+    }
+
     fn hostCodeHash(host: guillotine_mini.HostInterface, address: primitives.Address, code: []const u8) [32]u8 {
         std.debug.assert(code.len > 0);
         if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
             const contracts = &adapter.state.journaled_state.contract_cache;
             if (contracts.getCodeHash(address)) |hash| return hash;
         }
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
-        return hash;
+        return primitives.Hash.keccak256(code);
     }
 
     fn parseDelegationTarget(code: []const u8) ?primitives.Address {
         if (code.len != 23) return null;
         if (code[0] != 0xef or code[1] != 0x01 or code[2] != 0x00) return null;
         return .{ .bytes = code[3..23].* };
+    }
+
+    fn buildLoadedAccount(
+        self: *HostDatabase,
+        address: [20]u8,
+        balance: u256,
+        nonce: u64,
+        code: []const u8,
+        known_code_hash: [32]u8,
+    ) Error!guillotine.Account {
+        var code_hash = ZERO_CODE_HASH;
+        var delegated_address: ?primitives.Address = null;
+        if (code.len > 0) {
+            if (self.hardfork.isAtLeast(.PRAGUE)) {
+                if (parseDelegationTarget(code)) |target| delegated_address = target;
+            }
+            if (delegated_address == null) {
+                code_hash = if (!isEmptyCodeHash(known_code_hash))
+                    known_code_hash
+                else
+                    primitives.Hash.keccak256(code);
+                self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
+                self.rememberCode(address, code_hash, code);
+            }
+        } else if (try self.overrideCodeFor(address)) |hash| {
+            code_hash = hash;
+            if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
+        }
+        return .{
+            .balance = balance,
+            .nonce = nonce,
+            .code_hash = code_hash,
+            .storage_root = ZERO_CODE_HASH,
+            .delegated_address = delegated_address,
+        };
     }
 
     fn loadAccountFromHost(self: *HostDatabase, address: [20]u8) Error!?guillotine.Account {
@@ -274,40 +479,34 @@ pub const HostDatabase = struct {
         const addr = primitives.Address{ .bytes = address };
 
         var loaded: ?guillotine.Account = null;
-        if (host.accountExists(addr)) {
-            const balance = host.getBalance(addr);
-            const nonce = host.getNonce(addr);
-            const code = host.getCode(addr);
-            var code_hash = ZERO_CODE_HASH;
-            var delegated_address: ?primitives.Address = null;
-            if (code.len > 0) {
-                if (self.hardfork.isAtLeast(.PRAGUE)) {
-                    if (parseDelegationTarget(code)) |target| {
-                        delegated_address = target;
-                    }
+        if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
+            const maybe_acc = adapter.loadAccount(addr) catch |err| blk: {
+                if (adapter.host_error == null) {
+                    adapter.host_error = switch (err) {
+                        error.OutOfMemory => .out_of_memory,
+                        error.MissingKey => .missing_key,
+                        error.RpcPending => .rpc_pending,
+                        error.InvalidResponse => .invalid_response,
+                        error.InvalidRequest => .invalid_request,
+                        error.StateWriteFailed => .state_write_failed,
+                        error.StateReadFailed => .state_read_failed,
+                    };
                 }
-                if (delegated_address == null) {
-                    code_hash = hostCodeHash(host, addr, code);
-                    self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
-                }
+                break :blk null;
+            };
+            if (maybe_acc) |acc| {
+                loaded = try self.buildLoadedAccount(address, acc.balance, acc.nonce, acc.code, acc.code_hash);
             } else if (try self.overrideCodeFor(address)) |hash| {
-                code_hash = hash;
+                if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
+                loaded = .{ .balance = 0, .nonce = 0, .code_hash = hash, .storage_root = ZERO_CODE_HASH };
             }
-            loaded = guillotine.Account{
-                .balance = balance,
-                .nonce = nonce,
-                .code_hash = code_hash,
-                .storage_root = ZERO_CODE_HASH,
-                .delegated_address = delegated_address,
-            };
+        } else if (host.accountExists(addr)) {
+            const code = host.getCode(addr);
+            const known_hash = if (code.len > 0) self.cachedHostCodeHash(host, addr, code) else ZERO_CODE_HASH;
+            loaded = try self.buildLoadedAccount(address, host.getBalance(addr), host.getNonce(addr), code, known_hash);
         } else if (try self.overrideCodeFor(address)) |hash| {
-            loaded = guillotine.Account{
-                .balance = 0,
-                .nonce = 0,
-                .code_hash = hash,
-                .storage_root = ZERO_CODE_HASH,
-                .delegated_address = null,
-            };
+            if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
+            loaded = .{ .balance = 0, .nonce = 0, .code_hash = hash, .storage_root = ZERO_CODE_HASH };
         }
 
         self.orig_accounts.put(self.allocator, address, loaded) catch return self.noteOom();
@@ -329,6 +528,13 @@ pub const HostDatabase = struct {
             self.undo_log.append(self.allocator, .{ .account = .{ .address = address, .prev = prev } }) catch return self.noteOom();
         }
         self.accounts.put(self.allocator, address, account) catch return self.noteOom();
+        self.notePrecompileAccount(address);
+        self.invalidateHotCode(address);
+        if (account.delegated_address == null and !isEmptyCodeHash(account.code_hash)) {
+            if (self.code_by_hash.get(account.code_hash)) |bytes| {
+                self.rememberCode(address, account.code_hash, bytes);
+            }
+        }
     }
 
     pub fn delete_account(self: *HostDatabase, address: [20]u8) Error!void {
@@ -340,6 +546,7 @@ pub const HostDatabase = struct {
             self.undo_log.append(self.allocator, .{ .account = .{ .address = address, .prev = prev } }) catch return self.noteOom();
         }
         self.accounts.put(self.allocator, address, null) catch return self.noteOom();
+        self.invalidateHotCode(address);
     }
 
     pub fn clear_account_storage(self: *HostDatabase, address: [20]u8) Error!void {
@@ -348,18 +555,13 @@ pub const HostDatabase = struct {
             self.undo_log.append(self.allocator, .{ .cleared_storage = .{ .address = address, .was_cleared = was_cleared } }) catch return self.noteOom();
         }
         self.cleared_storage_addrs.put(self.allocator, address, {}) catch return self.noteOom();
+        self.bumpStorageEpoch();
 
-        var keys_to_clear: std.ArrayListUnmanaged(StorageKey) = .empty;
-        defer keys_to_clear.deinit(self.allocator);
-
-        var it = self.storage.iterator();
-        while (it.next()) |entry| {
-            if (std.mem.eql(u8, &entry.key_ptr.address, &address) and entry.value_ptr.* != 0) {
-                keys_to_clear.append(self.allocator, entry.key_ptr.*) catch return self.noteOom();
-            }
-        }
-        for (keys_to_clear.items) |k| {
-            try self.set_storage(k.address, k.key, 0);
+        const group = self.storage.getPtr(address) orelse return;
+        if (group.nonzero == 0) return;
+        // writeSlot only mutates values. No iterator or key survives table growth.
+        for (group.slots.keys(), group.slots.values()) |key, *slot| {
+            if (slot.current != 0) try self.writeSlot(group, .{ .address = address, .key = key }, slot, 0, false);
         }
     }
 
@@ -406,15 +608,41 @@ pub const HostDatabase = struct {
         return true;
     }
 
-    pub fn get_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
-        const sk = StorageKey{ .address = address, .key = key };
-        if (self.storage.get(sk)) |v| return v;
-        if (self.cleared_storage_addrs.contains(address)) return 0;
+    fn clearSlots(self: *HostDatabase) void {
+        var groups = self.storage.valueIterator();
+        while (groups.next()) |group| {
+            if (self.free_slot_maps.items.len < 64) {
+                group.slots.clearRetainingCapacity();
+                self.free_slot_maps.append(self.allocator, group.slots) catch {
+                    group.slots.deinit(self.allocator);
+                };
+            } else {
+                group.slots.deinit(self.allocator);
+            }
+        }
+        self.storage.clearRetainingCapacity();
+        self.dirty_slots.clearRetainingCapacity();
+    }
 
+    fn accountSlots(self: *HostDatabase, address: [20]u8) Error!*AccountSlots {
+        const entry = self.storage.getOrPut(self.allocator, address) catch return self.noteOom();
+        if (!entry.found_existing) {
+            const recycled = self.free_slot_maps.pop() orelse SlotMap{};
+            entry.value_ptr.* = .{ .slots = recycled };
+        }
+        return entry.value_ptr;
+    }
+
+    pub fn get_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
+        const group = try self.accountSlots(address);
+        if (group.slots.getPtr(key)) |slot| return slot.current;
+        if (self.cleared_storage_addrs.contains(address)) return 0;
         const host = self.host orelse return 0;
         const val = host.getStorage(.{ .bytes = address }, key);
-        self.orig_storage.put(self.allocator, sk, val) catch return self.noteOom();
-        self.storage.put(self.allocator, sk, val) catch return self.noteOom();
+        const cap_before = group.slots.capacity();
+        group.slots.put(self.allocator, key, .{ .original = val, .current = val }) catch return self.noteOom();
+        if (group.slots.capacity() != cap_before) self.bumpStorageEpoch();
+        if (val != 0) group.nonzero += 1;
         return val;
     }
 
@@ -425,13 +653,84 @@ pub const HostDatabase = struct {
         };
     }
 
-    pub fn has_storage(self: *HostDatabase, address: [20]u8) Error!bool {
-        // Check local working storage map first.
-        var it = self.storage.iterator();
-        while (it.next()) |entry| {
-            if (std.mem.eql(u8, &entry.key_ptr.address, &address) and entry.value_ptr.* != 0) {
-                return true;
+    pub fn read_storage_hashed(self: *HostDatabase, address: [20]u8, key: u256, _: u64) u256 {
+        return self.read_storage(address, key);
+    }
+
+    pub inline fn read_storage_entry_hashed(
+        self: *HostDatabase,
+        address: [20]u8,
+        key: u256,
+        _: u64,
+    ) StorageReadEntry {
+        const group = self.accountSlots(address) catch {
+            return .{ .value = 0, .slot_ptr = null, .writable = false };
+        };
+        if (group.slots.getPtr(key)) |slot| {
+            return .{ .value = slot.current, .slot_ptr = &slot.current, .writable = true };
+        }
+        if (self.cleared_storage_addrs.contains(address)) {
+            return .{ .value = 0, .slot_ptr = null, .writable = false };
+        }
+        const host = self.host orelse return .{ .value = 0, .slot_ptr = null, .writable = false };
+        const val = host.getStorage(.{ .bytes = address }, key);
+        const cap_before = group.slots.capacity();
+        const entry = group.slots.getOrPut(self.allocator, key) catch {
+            self.recordOom();
+            return .{ .value = val, .slot_ptr = null, .writable = false };
+        };
+        if (group.slots.capacity() != cap_before) self.bumpStorageEpoch();
+        entry.value_ptr.* = .{ .original = val, .current = val };
+        if (val != 0) group.nonzero += 1;
+        return .{ .value = val, .slot_ptr = &entry.value_ptr.current, .writable = true };
+    }
+
+    /// In-place warm-slot update when zero-ness does not change (`group.nonzero`
+    /// is invariant). Uses `@fieldParentPtr` to update `Slot` metadata in O(1)
+    /// without re-probing any hash map.
+    pub inline fn try_update_slot_fast(
+        self: *HostDatabase,
+        address: [20]u8,
+        key: u256,
+        slot_ptr: *u256,
+        current: u256,
+        value: u256,
+    ) bool {
+        if ((current == 0) != (value == 0)) return false;
+        const slot: *Slot = @fieldParentPtr("current", slot_ptr);
+        const sk = StorageKey{ .address = address, .key = key };
+        if (!slot.listed) {
+            self.dirty_slots.ensureUnusedCapacity(self.allocator, 1) catch {
+                self.recordOom();
+                return false;
+            };
+        }
+        if (self.snapshots.getLastOrNull()) |snapshot| {
+            if (slot.checkpoint != snapshot.id) {
+                self.undo_log.append(self.allocator, .{ .storage = .{
+                    .key = sk,
+                    .prev = current,
+                    .checkpoint = slot.checkpoint,
+                    .listed = slot.listed,
+                } }) catch {
+                    self.recordOom();
+                    return false;
+                };
+                slot.checkpoint = snapshot.id;
             }
+        }
+        if (!slot.listed) {
+            self.dirty_slots.appendAssumeCapacity(sk);
+            slot.listed = true;
+        }
+        slot.current = value;
+        return true;
+    }
+
+    pub fn has_storage(self: *HostDatabase, address: [20]u8) Error!bool {
+        const group = self.storage.getPtr(address);
+        if (group) |cached| {
+            if (cached.nonzero != 0) return true;
         }
         if (self.cleared_storage_addrs.contains(address)) return false;
 
@@ -444,12 +743,10 @@ pub const HostDatabase = struct {
                     if (adapter.state.journaled_state.storage_cache.cache.get(addr)) |slots| {
                         var slot_it = slots.iterator();
                         while (slot_it.next()) |slot_entry| {
-                            const sk = StorageKey{ .address = address, .key = slot_entry.key_ptr.* };
-                            if (self.storage.get(sk)) |override_val| {
-                                if (override_val != 0) return true;
-                            } else if (slot_entry.value_ptr.* != 0) {
-                                return true;
+                            if (group) |cached| {
+                                if (cached.slots.contains(slot_entry.key_ptr.*)) continue;
                             }
+                            if (slot_entry.value_ptr.* != 0) return true;
                         }
                     }
                     return false;
@@ -468,21 +765,104 @@ pub const HostDatabase = struct {
     }
 
     pub fn set_storage(self: *HostDatabase, address: [20]u8, key: u256, value: u256) Error!void {
-        const sk = StorageKey{ .address = address, .key = key };
-        if (!self.orig_storage.contains(sk)) {
-            const orig: u256 = if (self.cleared_storage_addrs.contains(address))
-                0
-            else if (self.host) |h|
-                h.getStorage(.{ .bytes = address }, key)
+        const group = try self.accountSlots(address);
+        const cap_before = group.slots.capacity();
+        const entry = group.slots.getOrPut(self.allocator, key) catch return self.noteOom();
+        if (group.slots.capacity() != cap_before) self.bumpStorageEpoch();
+        const slot = entry.value_ptr;
+        const after_clear = !entry.found_existing and self.cleared_storage_addrs.contains(address);
+        if (!entry.found_existing) {
+            if (after_clear and value == 0) {
+                _ = group.slots.swapRemove(key);
+                self.bumpStorageEpoch();
+                return;
+            }
+            const original = if (!after_clear and self.host != null)
+                self.host.?.getStorage(.{ .bytes = address }, key)
             else
                 0;
-            self.orig_storage.put(self.allocator, sk, orig) catch return self.noteOom();
+            slot.* = .{ .original = original, .current = original };
+            if (original != 0) group.nonzero += 1;
         }
-        const prev = self.storage.get(sk);
-        if (self.snapshots.items.len > 0) {
-            self.undo_log.append(self.allocator, .{ .storage = .{ .key = sk, .prev = prev } }) catch return self.noteOom();
+        errdefer if (after_clear) {
+            _ = group.slots.swapRemove(key);
+            self.bumpStorageEpoch();
+        };
+        try self.writeSlot(group, .{ .address = address, .key = key }, slot, value, after_clear);
+    }
+
+    pub fn set_storage_hashed(self: *HostDatabase, address: [20]u8, key: u256, _: u64, value: u256) Error!void {
+        return self.set_storage(address, key, value);
+    }
+
+    pub fn set_storage_hashed_ptr(self: *HostDatabase, address: [20]u8, key: u256, _: u64, value: u256) Error!*u256 {
+        return self.setStoragePtr(address, key, value);
+    }
+
+    pub fn set_absent_storage_hashed_ptr(
+        self: *HostDatabase,
+        address: [20]u8,
+        key: u256,
+        _: u64,
+        value: u256,
+    ) Error!*u256 {
+        return self.setStoragePtr(address, key, value);
+    }
+
+    fn setStoragePtr(self: *HostDatabase, address: [20]u8, key: u256, value: u256) Error!*u256 {
+        const group = try self.accountSlots(address);
+        const cap_before = group.slots.capacity();
+        const entry = group.slots.getOrPut(self.allocator, key) catch return self.noteOom();
+        if (group.slots.capacity() != cap_before) self.bumpStorageEpoch();
+        const slot = entry.value_ptr;
+        const after_clear = !entry.found_existing and self.cleared_storage_addrs.contains(address);
+        if (!entry.found_existing) {
+            const original = if (!after_clear and self.host != null)
+                self.host.?.getStorage(.{ .bytes = address }, key)
+            else
+                0;
+            slot.* = .{ .original = original, .current = original };
+            if (original != 0) group.nonzero += 1;
         }
-        self.storage.put(self.allocator, sk, value) catch return self.noteOom();
+        errdefer if (after_clear) {
+            _ = group.slots.swapRemove(key);
+            self.bumpStorageEpoch();
+        };
+        if (after_clear and value == 0 and self.snapshots.getLastOrNull() != null) {
+            self.undo_log.append(self.allocator, .{ .storage = .{
+                .key = .{ .address = address, .key = key },
+                .prev = null,
+                .checkpoint = 0,
+                .listed = false,
+            } }) catch return self.noteOom();
+            slot.checkpoint = self.snapshots.items[self.snapshots.items.len - 1].id;
+            return &slot.current;
+        }
+        try self.writeSlot(group, .{ .address = address, .key = key }, slot, value, after_clear);
+        return &slot.current;
+    }
+
+    fn writeSlot(self: *HostDatabase, group: *AccountSlots, key: StorageKey, slot: *Slot, value: u256, after_clear: bool) Error!void {
+        if (slot.current == value) return;
+        if (!slot.listed) self.dirty_slots.ensureUnusedCapacity(self.allocator, 1) catch return self.noteOom();
+        if (self.snapshots.getLastOrNull()) |snapshot| {
+            // First mutation per snapshot. Committed children retain their undo
+            // records until the outermost snapshot commits or rolls back.
+            if (slot.checkpoint != snapshot.id) {
+                self.undo_log.append(self.allocator, .{ .storage = .{
+                    .key = key,
+                    .prev = if (after_clear) null else slot.current,
+                    .checkpoint = slot.checkpoint,
+                    .listed = slot.listed,
+                } }) catch return self.noteOom();
+                slot.checkpoint = snapshot.id;
+            }
+        }
+        if (!slot.listed) {
+            self.dirty_slots.appendAssumeCapacity(key);
+            slot.listed = true;
+        }
+        group.update(slot, value);
     }
 
     pub fn get_transient_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
@@ -523,8 +903,7 @@ pub const HostDatabase = struct {
     }
 
     pub fn set_code_and_slice(self: *HostDatabase, code: []const u8) Error!struct { hash: [32]u8, bytes: []const u8 } {
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha3.Keccak256.hash(code, &hash, .{});
+        const hash = primitives.Hash.keccak256(code);
         if (self.code_by_hash.get(hash)) |existing| return .{ .hash = hash, .bytes = existing };
 
         const copy = self.code_arena.allocator().dupe(u8, code) catch return self.noteOom();
@@ -538,25 +917,57 @@ pub const HostDatabase = struct {
 
     pub fn revert_to_depth(self: *HostDatabase, depth: usize) void {
         if (depth >= self.snapshots.items.len) return;
-        const target_undo_len = self.snapshots.items[depth].undo_len;
+        const target = self.snapshots.items[depth];
+        // A synthetic zero after a clear can have an undo record without
+        // ever joining the dirty list. Restore each list independently.
+        self.dirty_slots.shrinkRetainingCapacity(target.dirty_len);
         self.snapshots.shrinkRetainingCapacity(depth);
-        self.unwindUndoLog(target_undo_len);
+        self.bumpStorageEpoch();
+        self.bumpSnapshotEpoch();
+        self.unwindUndoLog(target.undo_len);
     }
 
     pub fn commit_to_depth(self: *HostDatabase, depth: usize) void {
         if (depth < self.snapshots.items.len) {
             self.snapshots.shrinkRetainingCapacity(depth);
+            self.bumpSnapshotEpoch();
         }
         if (self.snapshots.items.len == 0) {
             self.undo_log.clearRetainingCapacity();
         }
     }
 
+    // The outer storage map is stable throughout writeback and rollback.
+    // Traverse dense slots in either direction, always checking the key:
+    // reads, nested calls and swap-removal can all break insertion order.
+    const SlotCursor = struct {
+        address: [20]u8 = undefined,
+        group: ?*AccountSlots = null,
+        next: usize = 0,
+
+        fn lookup(self: *SlotCursor, db: *HostDatabase, sk: StorageKey, comptime reverse: bool) *Slot {
+            if (self.group == null or !std.mem.eql(u8, &self.address, &sk.address)) {
+                self.address = sk.address;
+                self.group = db.storage.getPtr(sk.address).?;
+                self.next = if (reverse) self.group.?.slots.count() -| 1 else 0;
+            }
+            const slots = &self.group.?.slots;
+            const index = if (self.next < slots.count() and slots.keys()[self.next] == sk.key)
+                self.next
+            else
+                slots.getIndex(sk.key).?;
+            self.next = if (reverse) index -| 1 else index + 1;
+            return &slots.values()[index];
+        }
+    };
+
     fn unwindUndoLog(self: *HostDatabase, target_undo_len: usize) void {
+        var cursor = SlotCursor{};
         while (self.undo_log.items.len > target_undo_len) {
             const entry = self.undo_log.pop().?;
             switch (entry) {
                 .account => |a| {
+                    self.invalidateHotCode(a.address);
                     if (a.prev) |prev_val| {
                         self.accounts.put(self.allocator, a.address, prev_val) catch {
                             self.oom_occurred = true;
@@ -568,14 +979,16 @@ pub const HostDatabase = struct {
                     }
                 },
                 .storage => |s| {
-                    if (s.prev) |prev_val| {
-                        self.storage.put(self.allocator, s.key, prev_val) catch {
-                            self.oom_occurred = true;
-                            if (self.failure == null) self.failure = error.OutOfMemory;
-                            return;
-                        };
+                    const slot = cursor.lookup(self, s.key, true);
+                    const group = cursor.group.?;
+                    group.update(slot, s.prev orelse 0);
+                    if (s.prev == null) {
+                        // The original zero was synthetic after a clear. A later
+                        // direct write must fetch the real original from the host.
+                        _ = group.slots.swapRemove(s.key.key);
                     } else {
-                        _ = self.storage.remove(s.key);
+                        slot.listed = s.listed;
+                        slot.checkpoint = s.checkpoint;
                     }
                 },
                 .transient => |t| {
@@ -610,7 +1023,9 @@ pub const HostDatabase = struct {
         self.snapshots.append(self.allocator, .{
             .id = id,
             .undo_len = self.undo_log.items.len,
+            .dirty_len = self.dirty_slots.items.len,
         }) catch return self.noteOom();
+        self.bumpSnapshotEpoch();
         return id;
     }
 
@@ -635,6 +1050,7 @@ pub const HostDatabase = struct {
             i -= 1;
             if (self.snapshots.items[i].id == snapshot_id) {
                 self.snapshots.shrinkRetainingCapacity(i);
+                self.bumpSnapshotEpoch();
                 if (self.snapshots.items.len == 0) {
                     self.undo_log.clearRetainingCapacity();
                 }
@@ -704,18 +1120,14 @@ pub const HostDatabase = struct {
             }
         }
 
-        var st_it = self.storage.iterator();
-        while (st_it.next()) |entry| {
-            const sk = entry.key_ptr.*;
-            // Deleted accounts already had their storage cleared by `deleteAccount`.
+        var cursor = SlotCursor{};
+        for (self.dirty_slots.items) |sk| {
+            const slot = cursor.lookup(self, sk, false);
+            if (slot.current == slot.original) continue;
             if (self.accounts.get(sk.address)) |acc_opt| {
                 if (acc_opt == null) continue;
             }
-            const final_val = entry.value_ptr.*;
-            const orig_val = self.orig_storage.get(sk) orelse 0;
-            if (final_val != orig_val) {
-                host.setStorage(.{ .bytes = sk.address }, sk.key, final_val);
-            }
+            host.setStorage(.{ .bytes = sk.address }, sk.key, slot.current);
         }
     }
 };
@@ -728,6 +1140,20 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
         .enable_precompiles = true,
         .track_state_dump = false,
         .enable_cold_tier0 = true,
+        // Enable Guillotine's native AArch64 / x86-64 Tier 2 JIT on supported
+        // native hosts.
+        .enable_jit = (builtin.os.tag == .macos or builtin.os.tag == .linux) and
+            (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64),
+        .enable_keccak_cache = true,
+        .tier_policy = .{
+            .admission = .ski_rental_ticks,
+            .compile = .sync,
+            .ski_mult_x10 = 10,
+            .min_code_bytes = 32,
+            .enable_templates = true,
+            .cache_capacity = 4096,
+            .max_native_bytes = 256 * 1024 * 1024,
+        },
         .dispatch_cache_entries = 16_384,
         .dispatch_cache_bytes = 512 * 1024 * 1024,
         .block_gas_limit = std.math.maxInt(i64),
@@ -743,8 +1169,8 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
 
 /// Reports whether Guillotine can run `request` itself. Requests with an
 /// inspector, intermediate balance-change tracing (`eth_simulateV1`
-/// `traceTransfers`), or pre-London hardforks (before EIP-2929/EIP-3529
-/// gas/refund rules) route transparently to `guillotine-mini`.
+/// `traceTransfers`), or a hardfork without a `CanonicalFork` (pre-London and
+/// Amsterdam) route transparently to `guillotine-mini`.
 pub fn handles(request: evm_backend.ExecutionRequest) bool {
     if (request.inspector != null) return false;
     if (host_adapter.HostAdapter.fromHostInterface(request.host)) |adapter| {
@@ -766,10 +1192,15 @@ pub fn handles(request: evm_backend.ExecutionRequest) bool {
 /// and memory pools, the call arena, and `HostDatabase` backing maps across
 /// transactions.
 pub const ReusableEvm = struct {
+    // Older pins provide thread-local caching only. Attach a shared table
+    // when the backend supports per-instance ownership.
+    const owns_keccak_table = @hasDecl(guillotine.keccak_cache, "OwnedTable");
     const fork_count = std.enums.values(CanonicalFork).len;
 
     allocator: std.mem.Allocator,
     db: HostDatabase,
+    keccak_table: if (owns_keccak_table) guillotine.keccak_cache.OwnedTable else void =
+        if (owns_keccak_table) .{} else {},
     /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@backingInt(CanonicalFork)`.
     instances: [fork_count]?*anyopaque = @splat(null),
     /// Scratch buffer holding `block_hashes` in Guillotine's newest-first order
@@ -793,6 +1224,7 @@ pub const ReusableEvm = struct {
                 self.instances[idx] = null;
             }
         }
+        if (comptime owns_keccak_table) self.keccak_table.deinit();
         self.db.deinit();
     }
 
@@ -874,6 +1306,8 @@ pub const ReusableEvm = struct {
     ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
         const EvmT = EvmTypeFor(fork);
         const hardfork = comptime fork.toHardfork();
+        if (comptime owns_keccak_table) self.keccak_table.attach();
+        defer if (comptime owns_keccak_table) self.keccak_table.detach();
         const prepared = prepareTxContext(&self.db, &self.recent_block_hashes, request);
         const evm = try self.getOrCreateInstance(fork, prepared.block_info, prepared.tx_context, request.gas_price, request.caller);
         return executeOnEvm(EvmT, hardfork, evm, &self.db, result_allocator, request, &.{});
@@ -946,6 +1380,9 @@ pub fn executeOnEvm(
 
     // Pre-warm EIP-2929 / EIP-3651 / EIP-2930 / EIP-7702 access lists.
     try preWarmAccessList(EvmT, hardfork, evm, request);
+    if (request.gas >= 250_000 and request.code.len > 0 and request.precompile_overrides.len == 0 and extra_precompile_overrides.len == 0) {
+        db.probeFastPrecompiles(hardfork);
+    }
 
     // Top-level CREATE: `tx_processor` already incremented `caller`'s nonce before
     // calling the backend (unless `skip_nonce_state_increment` was set on a 0-nonce
@@ -1022,6 +1459,8 @@ pub fn executeOnEvm(
         return error.OutOfMemory;
     }
     if (evm.host_failure) |host_err| {
+        // A missing trusted setup is a host failure, never an invalid proof.
+        if (host_err == error.TrustedSetupNotLoaded) return error.EvmInitError;
         if (host_err == error.OutOfMemory or host_err == error.AllocationError) {
             return error.OutOfMemory;
         }
@@ -1072,6 +1511,8 @@ pub fn executeOnEvm(
 
     return evm_backend.ExecutionResult.initOwned(result_allocator, .{
         .success = call_result.success,
+        .failure = if (call_result.success) null else if (call_result.reverted) .revert else .other_halt,
+        .evaluator = .guillotine,
         .gas_left = call_result.gas_left,
         .output = result_output,
         .refund_counter = if (call_result.success) evm.gas_refund_counter else 0,
@@ -1155,8 +1596,11 @@ fn preWarmAccessList(
     if (request.to) |to| {
         _ = evm.access_list.access_address(to) catch return error.OutOfMemory;
         if (comptime fork.isAtLeast(.PRAGUE)) {
-            if (HostDatabase.parseDelegationTarget(request.host.getCode(to))) |delegate| {
-                _ = evm.access_list.access_address(delegate) catch return error.OutOfMemory;
+            const to_acc = evm.database.get_account(to.bytes) catch |err| return mapDbError(err);
+            if (to_acc) |acc| {
+                if (acc.delegated_address) |delegate| {
+                    _ = evm.access_list.access_address(delegate) catch return error.OutOfMemory;
+                }
             }
         }
     }

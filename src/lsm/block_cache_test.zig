@@ -2,9 +2,7 @@ const std = @import("std");
 const block_cache = @import("block_cache.zig");
 
 fn usedBytes(cache: *block_cache.BlockCache, column: u8) u64 {
-    var total: u64 = 0;
-    for (&cache.shards) |*shard| total += shard.columns[column].used;
-    return total;
+    return cache.columnUsedBytes(column);
 }
 
 test "cache enforces per-column budgets and keeps evicted blocks readable" {

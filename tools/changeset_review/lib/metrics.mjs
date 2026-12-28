@@ -125,7 +125,7 @@ export function resolveTrustTier(mode = "auto", repoSlug = "evmts/zevm") {
       label: "Untrusted PR / Fork",
       gateAuthoritative: false,
       cachePolicy: "read-only (PR namespace isolated)",
-      summary: "Static diff inspection and untrusted preview run. Zero write secrets exposed; human approval required to merge.",
+      summary: "Static diff inspection and untrusted preview run. No write credentials. Check repository merge policy before landing.",
       runUrl,
     };
   }
@@ -612,7 +612,7 @@ export function collectUphillMetrics(repoRoot, changedPaths, config, { runUphill
     const candidates = [process.env.UPHILL_BIN, path.join(process.env.HOME || "", ".uphill/bin/uphill"), "uphill"].filter(Boolean);
     const bin = candidates.find((c) => c === "uphill" || fs.existsSync(c));
     if (bin) {
-      const zvmDir = path.join(process.env.HOME || "", ".zvm/0.15.2");
+      const zvmDir = path.join(process.env.HOME || "", ".zvm/0.17.1");
       const nextPath = fs.existsSync(zvmDir) ? `${zvmDir}:${process.env.PATH || ""}` : process.env.PATH || "";
       const res = spawnSync(bin, ["--compact"], {
         cwd: repoRoot,
@@ -956,7 +956,7 @@ export function collectGovernanceAndCi(repoRoot, changedFiles, baseNativePinsTex
     addTarget("//.smithers:wiki-check", "Obsidian wiki links & mythical history check", [".smithers/wiki/**", ".smithers/history/**", ".smithers/coding-project.json", "tools/wiki_sync.mjs"], "fast");
     addTarget("//:factory-tools-test", "Node unit tests for factory, audit & review tooling", ["tools/*.mjs", "tools/changeset_review/**", ".smithers/HOME.mjs", ".smithers/wiki/**", ".smithers/review.config.json"], "fast");
     addTarget("//bench:deps-check", "Exact transitive Zig source soundness for bench PACKAGE.ts", ["src/**/*.zig", "bench/**/*.zig", "bench/**/PACKAGE.ts", "tools/bench_deps_check.mjs"], "fast");
-    addTarget("//:dependency-preflight", "Zig 0.15.2 & build.zig.zon pin validation", zigSourceGlobs, "core");
+    addTarget("//:dependency-preflight", "Zig 0.17.1 & build.zig.zon pin validation", zigSourceGlobs, "core");
     addTarget("//:build", "Build ZEVM CLI binary", zigSourceGlobs, "core");
     addTarget("//:test", "Fast Zig unit, startup-smoke & test-graph suite", zigSourceGlobs, "core");
     addTarget("//:c-smoke", "C ABI static-library smoke test", zigSourceGlobs, "core");
@@ -991,6 +991,7 @@ export function collectGovernanceAndCi(repoRoot, changedFiles, baseNativePinsTex
 
   return {
     personOnlyMerge:
+      factoryJson?.github?.changes !== "send-upstream" &&
       factoryJson?.policy?.approvals?.approve === "person" &&
       factoryJson?.policy?.approvals?.merge === "person",
     maintainers: factoryJson?.github?.maintainers ?? config.repo?.maintainers ?? [],

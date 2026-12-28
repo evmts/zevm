@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("fuzz/byte_input.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
@@ -1870,42 +1871,57 @@ test "EIP-7702 credits the refund for an authority that exists and is empty (R4-
 
     // intrinsic = 21_000 + 25_000. The 12_500 refund is capped at a fifth of
     // the gas used (9_200).
-    const Case = struct { authority_in_state: bool, gas_used: u256 };
+    const Case = struct { balance: ?u256, gas_used: u256 };
     const cases = [_]Case{
-        .{ .authority_in_state = false, .gas_used = 46_000 },
-        .{ .authority_in_state = true, .gas_used = 46_000 - 9_200 },
+        .{ .balance = null, .gas_used = 46_000 },
+        .{ .balance = 0, .gas_used = 46_000 - 9_200 },
+        .{ .balance = 1, .gas_used = 46_000 - 9_200 },
     };
 
-    for (cases) |case| {
-        var sm = try state_manager.StateManager.init(std.testing.allocator, null);
-        defer sm.deinit();
-        var adapter = host_adapter.HostAdapter{ .state = &sm };
-        try sm.setBalance(r1_sender, r1_sender_balance);
-        try sm.setBalance(recipient, 1);
-        // In the state with zero nonce, zero balance and no code.
-        if (case.authority_in_state) try sm.setBalance(authority, 0);
+    for ([_]bool{ false, true }) |persistent| {
+        if (!state_manager.state_backend_enabled and persistent) continue;
+        for (cases) |case| {
+            var backend = state_manager.MemoryStateBackend.init(std.testing.allocator);
+            defer backend.deinit();
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            if (state_manager.state_backend_enabled and persistent) sm.attachBackend(backend.backend());
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try sm.setBalance(r1_sender, r1_sender_balance);
+            try sm.setBalance(recipient, 1);
+            // Only the absent case is ineligible, even when the balance is zero.
+            if (case.balance) |balance| {
+                if (persistent) {
+                    var account = state_manager.AccountState.init();
+                    account.balance = balance;
+                    try backend.putAccount(authority, account);
+                } else {
+                    try sm.setBalance(authority, balance);
+                }
+            }
 
-        var receipt = try tx_processor.processTransactionWithOptions(
-            std.testing.allocator,
-            &sm,
-            adapter.hostInterface(),
-            r1_sender,
-            makeLegacyTx(.{ .to = recipient, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 1, .nonce = 0 }),
-            defaultBlockContext(),
-            .{
-                .receipt_type = .eip7702,
-                .max_fee_per_gas = 1,
-                .max_priority_fee_per_gas = 1,
-                .authorization_list = &authorizations,
-                .hardfork_override = .PRAGUE,
-            },
-        );
-        defer receipt.deinit(std.testing.allocator);
+            var receipt = try tx_processor.processTransactionWithOptions(
+                std.testing.allocator,
+                &sm,
+                adapter.hostInterface(),
+                r1_sender,
+                makeLegacyTx(.{ .to = recipient, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 1, .nonce = 0 }),
+                defaultBlockContext(),
+                .{
+                    .receipt_type = .eip7702,
+                    .max_fee_per_gas = 1,
+                    .max_priority_fee_per_gas = 1,
+                    .authorization_list = &authorizations,
+                    .hardfork_override = .PRAGUE,
+                },
+            );
+            defer receipt.deinit(std.testing.allocator);
 
-        try std.testing.expect(receipt.status.?.success);
-        try std.testing.expectEqual(case.gas_used, receipt.gas_used);
-        try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(authority));
-        try std.testing.expectEqual(@as(usize, 23), (try sm.getCode(authority)).len);
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(case.gas_used, receipt.gas_used);
+            try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(authority));
+            try std.testing.expectEqual(@as(usize, 23), (try sm.getCode(authority)).len);
+        }
     }
 }
 
@@ -2164,6 +2180,117 @@ test "plain EOA transfer keeps fast path when console_logs buffer is attached" {
     try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
 }
 
+/// Runs one call transaction on `backend` and returns its receipt.
+fn processOnBackend(
+    sm: *state_manager.StateManager,
+    backend: evm_backend.Backend,
+    hardfork: primitives.Hardfork,
+    tx: primitives.Transaction.LegacyTransaction,
+    overrides: []const guillotine_mini.PrecompileOverride,
+) !primitives.Receipt.Receipt {
+    var adapter = host_adapter.HostAdapter{ .state = sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+    return tx_processor.processTransactionWithOptions(
+        std.testing.allocator,
+        sm,
+        adapter.hostInterface(),
+        r1_sender,
+        tx,
+        defaultBlockContext(),
+        .{ .hardfork_override = hardfork, .backend = backend, .precompile_overrides = overrides },
+    );
+}
+
+/// Checks the EIP-7708 log for `value` wei sent from `r1_sender` to `to`.
+fn expectTransferLog(log: primitives.EventLog.EventLog, to: primitives.Address, value: u256) !void {
+    const topic0 = [_]u8{
+        0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+        0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
+    };
+    try std.testing.expectEqualSlices(u8, &(@as([19]u8, @splat(0xff)) ++ [_]u8{0xfe}), &log.address.bytes);
+    try std.testing.expectEqual(@as(usize, 3), log.topics.len);
+    try std.testing.expectEqualSlices(u8, &topic0, &log.topics[0]);
+    try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0)) ++ r1_sender.bytes), &log.topics[1]);
+    try std.testing.expectEqualSlices(u8, &(@as([12]u8, @splat(0)) ++ to.bytes), &log.topics[2]);
+    try std.testing.expectEqual(@as(usize, 32), log.data.len);
+    try std.testing.expectEqual(value, std.mem.readInt(u256, log.data[0..32], .big));
+}
+
+test "Amsterdam value transfers emit the EIP-7708 log on every built-in backend" {
+    const Case = struct { fork: primitives.Hardfork, to: primitives.Address, value: u256, logs: usize };
+    const cases = [_]Case{
+        .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 500, .logs = 1 },
+        .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 0, .logs = 0 },
+        .{ .fork = .AMSTERDAM, .to = r1_sender, .value = 500, .logs = 0 },
+        .{ .fork = .OSAKA, .to = r1_recipient, .value = 500, .logs = 0 },
+    };
+    for ([_]evm_backend.Backend{ .guillotine_mini, .guillotine }) |backend| {
+        for (cases) |case| {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            const tx = makeLegacyTx(.{ .to = case.to, .value = case.value, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
+            var receipt = try processOnBackend(&sm, backend, case.fork, tx, &.{});
+            defer receipt.deinit(std.testing.allocator);
+
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
+            try std.testing.expectEqual(case.logs, receipt.logs.len);
+            const bloom = tx_processor.computeLogsBloom(receipt.logs);
+            try std.testing.expectEqualSlices(u8, &bloom, &receipt.logs_bloom);
+            const sent = if (case.to.equals(r1_sender)) 0 else case.value;
+            try std.testing.expectEqual(r1_sender_balance - 21_000 - sent, try sm.getBalance(r1_sender));
+            if (sent > 0) try std.testing.expectEqual(sent, try sm.getBalance(case.to));
+            if (case.logs == 1) {
+                try expectTransferLog(receipt.logs[0], case.to, case.value);
+                try std.testing.expect(!std.mem.allEqual(u8, &receipt.logs_bloom, 0));
+            }
+        }
+    }
+}
+
+test "Amsterdam value sent to an overridden precompile logs only when the call succeeds" {
+    const Stub = struct {
+        fn succeed(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: u64) anyerror!guillotine_mini.PrecompileOutput {
+            return .{ .output = &.{}, .gas_used = 7, .success = true };
+        }
+        fn fail(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: u64) anyerror!guillotine_mini.PrecompileOutput {
+            return .{ .output = &.{}, .gas_used = 0, .success = false };
+        }
+    };
+    const target = primitives.Address.fromU256(0x0203);
+    const tx = makeLegacyTx(.{ .to = target, .value = 9, .data = &.{}, .gas_limit = 30_000, .gas_price = 1, .nonce = 0 });
+    var probe = R1ExternalProbe{ .fail_with_oom = true };
+    for ([_]evm_backend.Backend{
+        .guillotine_mini,
+        .guillotine,
+        .{ .external = .{ .context = &probe, .execute = R1ExternalProbe.execute } },
+    }) |backend| {
+        {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            const overrides = [_]guillotine_mini.PrecompileOverride{.{ .address = target, .execute = Stub.succeed, .context = null }};
+            var receipt = try processOnBackend(&sm, backend, .AMSTERDAM, tx, &overrides);
+            defer receipt.deinit(std.testing.allocator);
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(@as(u256, 21_007), receipt.gas_used);
+            try std.testing.expectEqual(@as(u256, 9), try sm.getBalance(target));
+            try std.testing.expectEqual(@as(usize, 1), receipt.logs.len);
+            try expectTransferLog(receipt.logs[0], target, 9);
+        }
+        {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            const overrides = [_]guillotine_mini.PrecompileOverride{.{ .address = target, .execute = Stub.fail, .context = null }};
+            var receipt = try processOnBackend(&sm, backend, .AMSTERDAM, tx, &overrides);
+            defer receipt.deinit(std.testing.allocator);
+            try std.testing.expect(!receipt.status.?.success);
+            try std.testing.expectEqual(@as(usize, 0), receipt.logs.len);
+            try std.testing.expectEqual(@as(u256, 0), try sm.getBalance(target));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+}
+
 const NestedEcrecoverResult = struct {
     success: u256,
     return_size: u256,
@@ -2272,4 +2399,242 @@ test "nested STATICCALL to ecrecover (0x01) fails below 3000 gas and returns emp
         try std.testing.expectEqual(@as(u256, 0), result.return_size);
         try std.testing.expectEqual(@as(u256, 0), result.word);
     }
+}
+
+test "failed creation receipt retains the attempted address without deploying code" {
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, r1_sender_balance);
+    const nonce = 128;
+    try sm.setNonce(r1_sender, nonce);
+    const expected = try primitives.Address.calculateCreateAddress(allocator, r1_sender, nonce);
+    const revert_init = [_]u8{ 0x60, 0, 0x60, 0, 0xfd };
+    var receipt = try tx_processor.processTransactionWithOptions(
+        allocator,
+        &sm,
+        adapter.hostInterface(),
+        r1_sender,
+        makeLegacyTx(.{ .to = null, .value = 0, .data = &revert_init, .gas_limit = 100_000, .gas_price = 1, .nonce = nonce }),
+        defaultBlockContext(),
+        .{ .hardfork_override = .BYZANTIUM },
+    );
+    defer receipt.deinit(allocator);
+    try std.testing.expect(!receipt.status.?.success);
+    try std.testing.expectEqual(@as(?primitives.Address, expected), receipt.contract_address);
+    try std.testing.expectEqual(@as(u64, nonce + 1), try sm.getNonce(r1_sender));
+    try std.testing.expectEqual(@as(usize, 0), (try sm.getCode(expected)).len);
+}
+
+// 102467d: the fee cap gates admission. GASPRICE and the sender's in-flight
+// balance reflect the price actually paid. The beneficiary gets only the tip.
+test "gas history: dynamic fee observations agree with receipt and balances" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x102467d);
+    const rand = prng.random();
+    for (0..32) |i| {
+        var sm = try state_manager.StateManager.init(a, null);
+        defer sm.deinit();
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        const base: u256 = 10 + @as(u256, rand.int(u8));
+        const headroom: u256 = i % 8;
+        const cap = base + headroom;
+        const tip: u256 = rand.int(u4);
+        const expected_tip = @min(headroom, tip);
+        const price = base + expected_tip;
+        const limit: u64 = 120_000;
+        var ctx = defaultBlockContext();
+        ctx.block_base_fee = base;
+        try sm.setBalance(r1_sender, r1_sender_balance);
+        // Store BALANCE(CALLER), GASPRICE and BASEFEE in slots 0, 1 and 2.
+        try sm.setCode(r1_recipient, &.{ 0x33, 0x31, 0x60, 0, 0x55, 0x3a, 0x60, 1, 0x55, 0x48, 0x60, 2, 0x55, 0 });
+        const tx = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = limit, .gas_price = cap, .nonce = 0 });
+        var receipt = try tx_processor.processTransactionWithOptions(a, &sm, adapter.hostInterface(), r1_sender, tx, ctx, .{
+            .receipt_type = .eip1559,
+            .max_fee_per_gas = cap,
+            .max_priority_fee_per_gas = tip,
+            .hardfork_override = .LONDON,
+        });
+        defer receipt.deinit(a);
+        try std.testing.expect(receipt.status.?.success);
+        try std.testing.expectEqual(price, receipt.effective_gas_price);
+        try std.testing.expectEqual(r1_sender_balance - limit * price, try sm.getStorage(r1_recipient, 0));
+        try std.testing.expectEqual(price, try sm.getStorage(r1_recipient, 1));
+        try std.testing.expectEqual(base, try sm.getStorage(r1_recipient, 2));
+        try std.testing.expectEqual(r1_sender_balance - receipt.gas_used * price, try sm.getBalance(r1_sender));
+        try std.testing.expectEqual(receipt.gas_used * expected_tip, try sm.getBalance(ctx.block_coinbase));
+    }
+}
+
+// e891cf6: the Prague calldata floor is applied after storage refunds.
+test "gas history: clearing storage cannot discount the Prague calldata floor" {
+    const a = std.testing.allocator;
+    var data: [1024]u8 = @splat(0);
+    for ([_]usize{ 0, 1, 31, 32, 33, 512, 1024 }) |nonzero| {
+        @memset(data[0..nonzero], 1);
+        const floor: u64 = 21_000 + 10 * (data.len + 3 * nonzero);
+        var sm = try state_manager.StateManager.init(a, null);
+        defer sm.deinit();
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        try sm.setBalance(r1_sender, r1_sender_balance);
+        try sm.setStorage(r1_recipient, 0, 19);
+        try sm.setCode(r1_recipient, &.{ 0x60, 0, 0x60, 0, 0x55, 0 });
+        const tx = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &data, .gas_limit = 100_000, .gas_price = 3, .nonce = 0 });
+        var receipt = try tx_processor.processTransactionWithOptions(a, &sm, adapter.hostInterface(), r1_sender, tx, defaultBlockContext(), .{
+            .hardfork_override = .PRAGUE,
+        });
+        defer receipt.deinit(a);
+        try std.testing.expect(receipt.status.?.success);
+        try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(r1_recipient, 0));
+        try std.testing.expectEqual(@as(u256, floor), receipt.gas_used);
+        try std.testing.expectEqual(r1_sender_balance - 3 * floor, try sm.getBalance(r1_sender));
+    }
+}
+
+// 403cb71: compare hash-derived and explicit gas usage at the exact boundary.
+test "gas history: remaining blob budget and price settle independently of execution gas" {
+    const a = std.testing.allocator;
+    const entry = [_]u8{1} ++ @as([31]u8, @splat(0));
+    const hashes = @as([9][32]u8, @splat(entry));
+    const tx = makeLegacyTx(.{ .to = r1_recipient, .value = 0, .data = &.{}, .gas_limit = 21_000, .gas_price = 7, .nonce = 0 });
+    for (1..10) |count| {
+        const used = count * blob_fee.GAS_PER_BLOB;
+        for ([_]bool{ false, true }) |explicit| {
+            var options = tx_processor.ProcessTransactionOptions{
+                .receipt_type = .eip4844,
+                .max_fee_per_gas = 7,
+                .max_priority_fee_per_gas = 2,
+                .blob_gas_price = 3,
+                .max_fee_per_blob_gas = 5,
+                .blob_versioned_hashes = hashes[0..count],
+                .blob_gas_used = if (explicit) used else null,
+                .hardfork_override = if (count <= 6) .CANCUN else .PRAGUE,
+                .remaining_block_blob_gas = used - 1,
+            };
+            try expectRejectedWithoutStateChange(error.TooManyBlobs, tx, defaultBlockContext(), options);
+            options.remaining_block_blob_gas = used;
+            var sm = try state_manager.StateManager.init(a, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try sm.setBalance(r1_sender, r1_sender_balance);
+            var receipt = try tx_processor.processTransactionWithOptions(a, &sm, adapter.hostInterface(), r1_sender, tx, defaultBlockContext(), options);
+            defer receipt.deinit(a);
+            try std.testing.expect(receipt.status.?.success);
+            try std.testing.expectEqual(@as(?u256, used), receipt.blob_gas_used);
+            try std.testing.expectEqual(r1_sender_balance - 21_000 * 2 - used * 3, try sm.getBalance(r1_sender));
+        }
+    }
+}
+
+// ae34e59, b63e9b6 and d16e2f6: compare the byte counter against a scalar
+// reference, including unaligned calldata and tails around each 32-byte word.
+test "gas history: intrinsic, floor and refund schedules agree with scalar accounting" {
+    const Case = struct { fork: guillotine_mini.Hardfork, create: u64, word: u64, nonzero: u64, divisor: u64, floor: bool };
+    const cases = [_]Case{
+        .{ .fork = .FRONTIER, .create = 0, .word = 0, .nonzero = 68, .divisor = 2, .floor = false },
+        .{ .fork = .HOMESTEAD, .create = 32_000, .word = 0, .nonzero = 68, .divisor = 2, .floor = false },
+        .{ .fork = .ISTANBUL, .create = 32_000, .word = 0, .nonzero = 16, .divisor = 2, .floor = false },
+        .{ .fork = .LONDON, .create = 32_000, .word = 0, .nonzero = 16, .divisor = 5, .floor = false },
+        .{ .fork = .SHANGHAI, .create = 32_000, .word = 2, .nonzero = 16, .divisor = 5, .floor = false },
+        .{ .fork = .PRAGUE, .create = 32_000, .word = 2, .nonzero = 16, .divisor = 5, .floor = true },
+        .{ .fork = .OSAKA, .create = 32_000, .word = 2, .nonzero = 16, .divisor = 5, .floor = true },
+    };
+    var prng = std.Random.DefaultPrng.init(0xe891cf6);
+    const rand = prng.random();
+    var buf: [288]u8 = undefined;
+    for (0..512) |i| {
+        const data = buf[i % 32 ..][0 .. i % 257];
+        var zeros: u64 = 0;
+        for (data) |*byte| {
+            byte.* = if (rand.boolean()) rand.int(u8) else 0;
+            zeros += @intFromBool(byte.* == 0);
+        }
+        const other = data.len - zeros;
+        for (cases) |case| {
+            const base = 21_000 + 4 * zeros + case.nonzero * other;
+            const create = base + case.create + case.word * ((data.len + 31) / 32);
+            const floor = if (case.floor) 21_000 + 10 * zeros + 40 * other else 0;
+            try std.testing.expectEqual(base, tx_processor.intrinsicGasForFork(data, false, case.fork));
+            try std.testing.expectEqual(create, tx_processor.intrinsicGasForFork(data, true, case.fork));
+            try std.testing.expectEqual(floor, try tx_processor.transactionGasFloorForFork(data, case.fork));
+            const refund = rand.int(u16);
+            const charged = @max(floor, base - @min(base / case.divisor, refund));
+            try std.testing.expectEqual(charged, tx_processor.effectiveGasUsed(base, floor, refund, case.fork));
+        }
+    }
+}
+
+// 35dd8c2: exercise one-unit differences independently and in combination.
+// The full block and its remaining budget are checked before the fee fields.
+fn checkLondonAdmission(_: void, input: []const u8) !void {
+    if (input.len < 3) return;
+    const flags = input[0];
+    const cap = 1 + @as(u256, input[1]);
+    const gas = 21_000 + @as(u64, input[2]);
+    var ctx = defaultBlockContext();
+    ctx.block_gas_limit = gas - (flags & 1);
+    ctx.block_base_fee = cap + ((flags >> 2) & 1);
+    const tx = makeLegacyTx(.{ .to = r1_recipient, .value = 1, .data = &.{}, .gas_limit = gas, .gas_price = cap, .nonce = 0 });
+    const options = tx_processor.ProcessTransactionOptions{
+        .hardfork_override = .LONDON,
+        .receipt_type = .eip1559,
+        .max_fee_per_gas = cap,
+        .max_priority_fee_per_gas = cap + ((flags >> 3) & 1),
+        .remaining_block_gas = ctx.block_gas_limit - ((flags >> 1) & 1),
+    };
+    if (flags & 3 != 0) return expectRejectedWithoutStateChange(error.BlockGasLimitExceeded, tx, ctx, options);
+    if (flags & 8 != 0) return expectRejectedWithoutStateChange(error.TipExceedsFeeCap, tx, ctx, options);
+    if (flags & 4 != 0) return expectRejectedWithoutStateChange(error.GasPriceBelowBaseFee, tx, ctx, options);
+
+    // All four bounds are inclusive. The cap covers the declared gas,
+    // while a plain transfer spends only 21,000 and the rest is returned.
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    try sm.setBalance(r1_sender, gas * cap + 1);
+    var receipt = try tx_processor.processTransactionWithOptions(allocator, &sm, adapter.hostInterface(), r1_sender, tx, ctx, options);
+    defer receipt.deinit(allocator);
+    try std.testing.expect(receipt.status.?.success);
+    try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
+    try std.testing.expectEqual((gas - 21_000) * cap, try sm.getBalance(r1_sender));
+    try std.testing.expectEqual(@as(u256, 1), try sm.getBalance(r1_recipient));
+}
+
+test "admission history: London block budget and fee equality boundaries" {
+    for (0..16) |flags| {
+        for ([_]u8{ 0, 1, 127, 255 }) |offset| {
+            try checkLondonAdmission({}, &.{ @intCast(flags), offset, offset });
+        }
+    }
+    try byte_input.fuzz({}, checkLondonAdmission, .{ .corpus = &.{
+        "\x00\x00\xff",
+        "\x02\xff\x01",
+        "\x04\x10\x10",
+        "\x08\x20\x01",
+        "\x0f\xff\xff",
+    } });
+}
+
+fn checkDeclaredGasLimit(_: void, input: []const u8) !void {
+    if (input.len < 8) return;
+    const gas = std.mem.readInt(u64, input[0..8], .little);
+    try tx_processor.validateTransactionGasLimit(gas, .PRAGUE);
+    const result = tx_processor.validateTransactionGasLimit(gas, .OSAKA);
+    if (gas <= 1 << 24) {
+        try result;
+    } else {
+        try std.testing.expectError(error.TransactionGasLimitExceeded, result);
+    }
+}
+
+test "admission history: Osaka declared gas cap over the u64 domain" {
+    try byte_input.fuzz({}, checkDeclaredGasLimit, .{ .corpus = &.{
+        (&@as([8]u8, @splat("\x00"[0]))),
+        "\xff\xff\xff\x00\x00\x00\x00\x00",
+        "\x00\x00\x00\x01\x00\x00\x00\x00",
+        "\x01\x00\x00\x01\x00\x00\x00\x00",
+        (&@as([8]u8, @splat("\xff"[0]))),
+    } });
 }

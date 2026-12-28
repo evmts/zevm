@@ -129,3 +129,28 @@ test "fsync on a read-only descriptor of a regular file still succeeds" {
     defer file.close(native_io.handle());
     try std.testing.expectEqual(Outcome.synced, try fsyncDescriptor(file.handle));
 }
+
+test "sync survives repeated renames through lookup-only directory handles" {
+    if (comptime !has_posix_fsync) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var prng = std.Random.DefaultPrng.init(0x9eb7fa5);
+    for (0..16) |iteration| {
+        var payload: [47]u8 = undefined;
+        prng.random().bytes(&payload);
+        var lookup = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = false });
+        defer lookup.close(native_io.handle());
+        const writer = try lookup.createFile("next", .{});
+        const stale = writer.handle;
+        {
+            defer writer.close();
+            try writer.writeAll(&payload);
+            try syncFile(writer, iteration % 2 == 0);
+        }
+        try std.testing.expectError(error.BadSyncHandle, fsyncDescriptor(stale));
+        try lookup.rename("next", "current");
+        try syncDir(lookup);
+        var stored: [payload.len]u8 = undefined;
+        try std.testing.expectEqualSlices(u8, &payload, try tmp.dir.readFile(std.testing.io, "current", &stored));
+    }
+}

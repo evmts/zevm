@@ -55,6 +55,7 @@ test {
     _ = @import("snap_parallel_trie.zig");
     _ = @import("snap_disk_heal.zig");
     _ = @import("snap_stream_sync.zig");
+    _ = @import("snap_storage_sync.zig");
     _ = @import("snap_stream_sync_test.zig");
     _ = @import("node_identity.zig");
 }

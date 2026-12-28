@@ -22,6 +22,13 @@ pub const HostAdapter = struct {
         after: u256,
     };
 
+    pub const LoadedAccount = struct {
+        balance: u256,
+        nonce: u64,
+        code: []const u8,
+        code_hash: [32]u8,
+    };
+
     pub const HostError = enum {
         state_read_failed,
         state_write_failed,
@@ -248,6 +255,67 @@ pub const HostAdapter = struct {
         if (account.balance != 0 or account.nonce != 0) return false;
         const code = self.state.getCode(address) catch |err| return hostErrorToError(mapStateReadError(err));
         return code.len == 0;
+    }
+
+    /// Fetch existence, balance, nonce, bytecode, and cached `code_hash` in a single
+    /// `JournaledState` pass instead of four separate `HostInterface` vtable lookups
+    /// and a redundant full-bytecode Keccak-256 hash on every transaction.
+    pub fn loadAccount(self: *HostAdapter, address: primitives.Address) Error!?LoadedAccount {
+        const prof = telemetry.currentBlockProfile();
+        const t0 = if (prof != null) telemetry.nowNs() else 0;
+        defer if (prof) |p| {
+            p.host_account_reads += 1;
+            p.host_state_ns +|= telemetry.elapsedNs(t0);
+        };
+
+        const journal = &self.state.journaled_state;
+        const overlay_code = journal.contract_cache.get(address);
+        const account = journal.getAccount(address) catch |err|
+            return hostErrorToError(mapStateReadError(err));
+
+        if (overlay_code) |code| {
+            if (account.balance == 0 and account.nonce == 0 and code.len == 0) return null;
+            if (prof) |p| p.host_code_reads += 1;
+            const hash = if (code.len > 0)
+                (journal.contract_cache.getCodeHash(address) orelse primitives.Hash.ZERO)
+            else
+                primitives.Hash.ZERO;
+            return .{ .balance = account.balance, .nonce = account.nonce, .code = code, .code_hash = hash };
+        }
+
+        const has_hash = !std.mem.eql(u8, &account.code_hash, &primitives.Hash.ZERO) and
+            !std.mem.eql(u8, &account.code_hash, &primitives.State.EMPTY_CODE_HASH);
+        if (account.balance == 0 and account.nonce == 0 and !has_hash) return null;
+
+        const has_backend = !zevm_build_options.light_only_wasm and self.state.hasBackend();
+        const has_backing = has_backend or journal.fork_backend != null;
+        const may_have_code = has_hash or (has_backing and journal.account_cache.get(address) != null);
+        var code: []const u8 = &.{};
+        var code_hash: [32]u8 = primitives.Hash.ZERO;
+        if (may_have_code and has_backing) {
+            if (prof) |p| p.host_code_reads += 1;
+            code = journal.getCode(address) catch |err| return hostErrorToError(mapStateReadError(err));
+            if (code.len > 0) {
+                code_hash = self.resolveCachedCodeHash(address, account.code_hash, has_hash);
+            }
+        }
+        return .{ .balance = account.balance, .nonce = account.nonce, .code = code, .code_hash = code_hash };
+    }
+
+    fn resolveCachedCodeHash(
+        self: *HostAdapter,
+        address: primitives.Address,
+        account_hash: [32]u8,
+        has_hash: bool,
+    ) [32]u8 {
+        if (has_hash) return account_hash;
+        if (self.state.journaled_state.contract_cache.getCodeHash(address)) |h| return h;
+        if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
+            if (self.state.journaled_state.read_account_cache.get(address)) |maybe_acc| {
+                if (maybe_acc) |acc| return acc.code_hash;
+            }
+        }
+        return primitives.Hash.ZERO;
     }
 
     fn getBalanceVTable(ptr: *anyopaque, address: primitives.Address) u256 {

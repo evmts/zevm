@@ -12,16 +12,16 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/sstable.zig:78 (open)
-;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.Io.Dir, column: u8, id: u64) !*Table {
+;; --- src/lsm/sstable.zig:89 (open)
+;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
 ;;   |         var name: NameBuffer = undefined;
-;;   |         const file = dir.openFile(native_io.handle(), fileName(&name, id), .{}) catch |err|
+;;   |         const file = dir.openFile(fileName(&name, id), .{}) catch |err|
 ;;   |             return if (err == error.FileNotFound) error.Corrupt else err;
-;;   |         errdefer file.close(native_io.handle());
-;;   |         const size = try file.length(native_io.handle());
+;;   |         errdefer file.close();
+;;   |         const size = try file.getEndPos();
 ;;   |         const footer_at = std.math.sub(u64, size, Footer.disk_len) catch return error.Corrupt;
 ;;   |         var footer: Footer = undefined;
-;;   |         if (try file.readPositionalAll(native_io.handle(), std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
+;;   |         if (try file.preadAll(std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
 ;;   |         if (!std.mem.eql(u8, &footer.magic, &magic)) return error.Corrupt;
 ;;   |         const tail_at = std.math.sub(u64, footer_at, footer.bounds_len) catch return error.Corrupt;
 ;;   |         const tail_len = std.math.cast(u32, size - tail_at - block.crc_len) orelse return error.Corrupt;
@@ -34,6 +34,10 @@
 ;;   |         const top_block = try readBlock(allocator, file, size, footer.top);
 ;;   |         errdefer top_block.release();
 ;;   |         const top = try block.View.init(top_block.payload());
+;;   |         const index_slots = try parseTopSlots(allocator, top);
+;;   |         errdefer allocator.free(index_slots);
+;;   |         const min_key = bounds.key;
+;;   |         const max_key = bounds.value orelse "";
 ;;   |         const self = try allocator.create(Table);
 ;;   |         self.* = .{
 ;;   |             .allocator = allocator,
@@ -44,16 +48,20 @@
 ;;   |             .size = size,
 ;;   |             .footer = footer,
 ;;   |             .tail = tail,
-;;   |             .min = bounds.key,
-;;   |             .max = bounds.value orelse "",
+;;   |             .min_prefix = block.prefix8(min_key),
+;;   |             .max_prefix = block.prefix8(max_key),
+;;   |             .min = min_key,
+;;   |             .max = max_key,
 ;;   |             .filter = filter,
+;;   |             .filter_blocked_count = bloom.blockedBlockCount(filter.payload()),
 ;;   |             .top_block = top_block,
 ;;   |             .top = top,
+;;   |             .index_slots = index_slots,
 ;;   |         };
 ;;   |         std.debug.assert(block.order(self.min, self.max) != .gt);
 ;;   |         return self;
 ;;   |     }
-;; --- src/lsm/sstable.zig:168 (blockInFile)
+;; --- src/lsm/sstable.zig:263 (blockInFile)
 ;;   | pub fn blockInFile(size: u64, offset: u64, len: u32) bool {
 ;;   |     const total = @as(u64, len) + block.crc_len;
 ;;   |     return total <= size and offset <= size - total;

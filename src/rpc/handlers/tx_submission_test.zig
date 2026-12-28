@@ -1410,6 +1410,35 @@ fn submitSignedLegacy(
     return tx_submission.handleSendRawTransaction(allocator, rt, makeRawTxParams(hex));
 }
 
+test "submission distinguishes the block gas limit from intrinsic gas on both paths" {
+    for ([_]bool{ false, true }) |raw| {
+        var rt = try makeRuntime();
+        defer rt.deinit();
+        try rt.setMiningConfig(.manual);
+        const sender = runtime.DEFAULT_DEV_ACCOUNTS[0];
+        const balance = try rt.state.getBalance(sender);
+
+        // The same 21,000-gas transfer covers its intrinsic cost in both blocks.
+        rt.dev_runtime.config.block_gas_limit = 20_999;
+        if (raw) {
+            try std.testing.expectError(error.BlockGasLimitExceeded, submitSignedLegacy(&rt, 0, runtime.DEFAULT_GAS_PRICE));
+        } else {
+            try std.testing.expectError(error.BlockGasLimitExceeded, sendLegacyRequest(&rt, "0x77359400", "0x1"));
+        }
+        try std.testing.expectEqual(@as(usize, 0), rt.pool.items().len);
+        try std.testing.expectEqual(@as(u64, 0), try rt.state.getNonce(sender));
+        try std.testing.expectEqual(balance, try rt.state.getBalance(sender));
+
+        rt.dev_runtime.config.block_gas_limit = 21_000;
+        if (raw) {
+            _ = try submitSignedLegacy(&rt, 0, runtime.DEFAULT_GAS_PRICE);
+        } else {
+            _ = try sendLegacyRequest(&rt, "0x77359400", "0x1");
+        }
+        try std.testing.expectEqual(@as(usize, 1), rt.pool.items().len);
+    }
+}
+
 test "eth_sendRawTransaction rejects a fee cap below the pending base fee" {
     var rt = try makeRuntime();
     defer rt.deinit();

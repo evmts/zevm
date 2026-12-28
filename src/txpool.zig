@@ -420,10 +420,23 @@ pub const TransactionPool = struct {
         return next_nonce;
     }
 
-    /// Returns the pending (ready-to-execute) transactions ordered by effective
-    /// priority fee / max fee per gas descending while strictly preserving
-    /// ascending nonce order within each sender.
+    /// Unpriced compatibility wrapper for `getReadyAtBaseFee` with a zero base
+    /// fee: orders by `min(max_priority_fee_per_gas, max_fee_per_gas)`. Block
+    /// builders must call `getReadyAtBaseFee` with the child block's base fee.
     pub fn getReady(self: *const TransactionPool, allocator: std.mem.Allocator) ![]PooledTransaction {
+        return self.getReadyAtBaseFee(allocator, 0);
+    }
+
+    /// Returns the pending (ready-to-execute) transactions ordered by the
+    /// effective tip at `base_fee` (the child block's base fee),
+    /// `min(max_priority_fee_per_gas, max_fee_per_gas -| base_fee)`, then by
+    /// max fee per gas, descending, while strictly preserving ascending nonce
+    /// order within each sender.
+    pub fn getReadyAtBaseFee(
+        self: *const TransactionPool,
+        allocator: std.mem.Allocator,
+        base_fee: u256,
+    ) ![]PooledTransaction {
         if (self.transactions.items.len == 0) return try allocator.alloc(PooledTransaction, 0);
 
         var ready = std.ArrayList(PooledTransaction).empty;
@@ -437,7 +450,7 @@ pub const TransactionPool = struct {
         for (self.transactions.items, 0..) |tx, idx| {
             if (tx.nonce != self.baseNonce(tx.sender)) continue;
             try heap.append(allocator, idx);
-            readyHeapSiftUp(self.transactions.items, heap.items, heap.items.len - 1);
+            readyHeapSiftUp(self.transactions.items, heap.items, heap.items.len - 1, base_fee);
         }
 
         while (heap.items.len > 0) {
@@ -452,12 +465,12 @@ pub const TransactionPool = struct {
 
             if (next_idx) |n_idx| {
                 heap.items[0] = n_idx;
-                readyHeapSiftDown(self.transactions.items, heap.items, 0);
+                readyHeapSiftDown(self.transactions.items, heap.items, 0, base_fee);
             } else {
                 const last = heap.pop().?;
                 if (heap.items.len > 0) {
                     heap.items[0] = last;
-                    readyHeapSiftDown(self.transactions.items, heap.items, 0);
+                    readyHeapSiftDown(self.transactions.items, heap.items, 0, base_fee);
                 }
             }
         }
@@ -721,37 +734,42 @@ fn bumpedFee(fee: u256, percent: u256) u256 {
     return scaled / 100;
 }
 
-fn readyHigherPriority(txs: []const PooledTransaction, a_idx: usize, b_idx: usize) bool {
+/// EIP-1559 effective tip a transaction pays in a block with `base_fee`.
+fn effectiveTipAtBaseFee(tx: PooledTransaction, base_fee: u256) u256 {
+    return @min(tx.max_priority_fee_per_gas, tx.max_fee_per_gas -| base_fee);
+}
+
+fn readyHigherPriority(txs: []const PooledTransaction, a_idx: usize, b_idx: usize, base_fee: u256) bool {
     const a = txs[a_idx];
     const b = txs[b_idx];
-    const a_tip = @min(a.max_priority_fee_per_gas, a.max_fee_per_gas);
-    const b_tip = @min(b.max_priority_fee_per_gas, b.max_fee_per_gas);
+    const a_tip = effectiveTipAtBaseFee(a, base_fee);
+    const b_tip = effectiveTipAtBaseFee(b, base_fee);
     if (a_tip != b_tip) return a_tip > b_tip;
     if (a.max_fee_per_gas != b.max_fee_per_gas) return a.max_fee_per_gas > b.max_fee_per_gas;
     return a_idx < b_idx;
 }
 
-fn readyHeapSiftUp(txs: []const PooledTransaction, heap: []usize, start: usize) void {
+fn readyHeapSiftUp(txs: []const PooledTransaction, heap: []usize, start: usize, base_fee: u256) void {
     var pos = start;
     while (pos > 0) {
         const parent = (pos - 1) / 2;
-        if (!readyHigherPriority(txs, heap[pos], heap[parent])) break;
+        if (!readyHigherPriority(txs, heap[pos], heap[parent], base_fee)) break;
         std.mem.swap(usize, &heap[pos], &heap[parent]);
         pos = parent;
     }
 }
 
-fn readyHeapSiftDown(txs: []const PooledTransaction, heap: []usize, start: usize) void {
+fn readyHeapSiftDown(txs: []const PooledTransaction, heap: []usize, start: usize, base_fee: u256) void {
     var pos = start;
     while (true) {
         const left = pos * 2 + 1;
         if (left >= heap.len) break;
         const right = left + 1;
         var best = left;
-        if (right < heap.len and readyHigherPriority(txs, heap[right], heap[left])) {
+        if (right < heap.len and readyHigherPriority(txs, heap[right], heap[left], base_fee)) {
             best = right;
         }
-        if (!readyHigherPriority(txs, heap[best], heap[pos])) break;
+        if (!readyHigherPriority(txs, heap[best], heap[pos], base_fee)) break;
         std.mem.swap(usize, &heap[pos], &heap[best]);
         pos = best;
     }
@@ -1227,6 +1245,37 @@ test "txpool getReady orders high-fee senders ahead of low-fee senders while pre
     try testing.expectEqual(@as(u8, 0x02), ready[3].hash[0]);
 }
 
+test "txpool getReadyAtBaseFee ranks by child-block effective tip and keeps nonce order" {
+    const allocator = testing.allocator;
+    var pool = TransactionPool.init(allocator);
+    defer pool.deinit();
+
+    const capped = testSender(105);
+    const roomy = testSender(106);
+
+    // At base fee 100: capped pays min(100, 101 - 100) = 1, roomy pays
+    // min(10, 150 - 100) = 10. capped:1 has a huge tip but must stay after
+    // capped:0.
+    try pool.add(allocator, testTx(capped, 0, 0x21, 101, 100));
+    try pool.add(allocator, testTx(capped, 1, 0x22, 1000, 900));
+    try pool.add(allocator, testTx(roomy, 0, 0x23, 150, 10));
+
+    const priced = try pool.getReadyAtBaseFee(allocator, 100);
+    defer allocator.free(priced);
+    try testing.expectEqual(@as(usize, 3), priced.len);
+    try testing.expectEqual(@as(u8, 0x23), priced[0].hash[0]);
+    try testing.expectEqual(@as(u8, 0x21), priced[1].hash[0]);
+    try testing.expectEqual(@as(u8, 0x22), priced[2].hash[0]);
+
+    // Unpriced callers keep the base-fee-zero ordering: tip 100 beats tip 10.
+    const unpriced = try pool.getReady(allocator);
+    defer allocator.free(unpriced);
+    try testing.expectEqual(@as(usize, 3), unpriced.len);
+    try testing.expectEqual(@as(u8, 0x21), unpriced[0].hash[0]);
+    try testing.expectEqual(@as(u8, 0x22), unpriced[1].hash[0]);
+    try testing.expectEqual(@as(u8, 0x23), unpriced[2].hash[0]);
+}
+
 test "txpool allows 0-tip replacement when fee cap meets bump threshold" {
     const allocator = testing.allocator;
     var pool = TransactionPool.init(allocator);
@@ -1312,4 +1361,84 @@ test "txpool addWithBaseNonce rejects stale nonces and evicts stale queued txs o
     try pool.addWithBaseNonce(testTx(sender, 5, 0x22, 100, 10), 5);
     try testing.expectEqual(@as(usize, 1), pool.items().len);
     try testing.expectEqual(@as(u64, 5), pool.items()[0].nonce);
+}
+
+test "child fee history: effective tip equals price less burn at full width" {
+    const max = std.math.maxInt(u256);
+    const tx = testTx(testSender(1), 0, 1, max - 1, max - 2);
+    try testing.expectEqual(@as(u256, max - 2), effectiveTipAtBaseFee(tx, 0));
+    try testing.expectEqual(@as(u256, 1), effectiveTipAtBaseFee(tx, max - 2));
+    try testing.expectEqual(@as(u256, 0), effectiveTipAtBaseFee(tx, max - 1));
+    try testing.expectEqual(@as(u256, 0), effectiveTipAtBaseFee(tx, max));
+}
+
+test "child fee history: heap agrees with a scan of executable sender heads" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xc20f142);
+    const random = prng.random();
+    const senders = 8;
+    const depth = 4;
+
+    for (0..32) |_| {
+        var pool = TransactionPool.init(allocator);
+        defer pool.deinit();
+        var insertion: [senders * depth]u8 = undefined;
+        for (&insertion, 0..) |*id, i| id.* = @intCast(i);
+        random.shuffle(u8, &insertion);
+        for (insertion) |id| {
+            const cap = random.intRangeAtMost(u64, 1, 16);
+            const priority = random.intRangeAtMost(u64, 0, cap);
+            try pool.add(allocator, testTx(testSender(id / depth), id % depth, id, cap, priority));
+        }
+
+        // Independent model: scan insertion order to break ties. Compare
+        // prices after burning the base fee, without using heap operations.
+        for ([_]u256{ 0, 1, 7, 8, 15, 16 }) |base| {
+            var next = @as([senders]u64, @splat(0));
+            const ready = try pool.getReadyAtBaseFee(allocator, base);
+            defer allocator.free(ready);
+            try testing.expectEqual(insertion.len, ready.len);
+            for (ready) |actual| {
+                var best: ?u8 = null;
+                var best_tip: u256 = 0;
+                var best_cap: u256 = 0;
+                for (pool.items()) |tx| {
+                    const id = tx.hash[0];
+                    if (tx.nonce != next[id / depth]) continue;
+                    const price = @min(tx.max_fee_per_gas, base + tx.max_priority_fee_per_gas);
+                    const tip = if (price > base) price - base else 0;
+                    if (best == null or tip > best_tip or (tip == best_tip and tx.max_fee_per_gas > best_cap)) {
+                        best = id;
+                        best_tip = tip;
+                        best_cap = tx.max_fee_per_gas;
+                    }
+                }
+                try testing.expectEqual(best.?, actual.hash[0]);
+                next[best.? / depth] += 1;
+            }
+        }
+    }
+}
+
+fn checkChildTip(_: void, input: []const u8) !void {
+    // Interleave little-endian bytes so even a three-byte seed selects
+    // base, cap and priority independently. Widen before adding the tip.
+    var words = @as([3][32]u8, @splat(@as([32]u8, @splat(0))));
+    for (input[0..@min(input.len, 96)], 0..) |byte, i| words[i % 3][i / 3] = byte;
+    const base = std.mem.readInt(u256, &words[0], .little);
+    const cap = std.mem.readInt(u256, &words[1], .little);
+    const priority = std.mem.readInt(u256, &words[2], .little);
+    const price = @min(@as(u257, base) + priority, cap);
+    const tip: u256 = if (price > base) @intCast(price - base) else 0;
+    try testing.expectEqual(tip, effectiveTipAtBaseFee(testTx(testSender(1), 0, 1, cap, priority), base));
+}
+
+test "child fee history: fuzz effective tip against widened execution price" {
+    try testing.fuzz({}, checkChildTip, .{ .corpus = &.{
+        "\x64\x65\x64",
+        "\x64\x78\x0a",
+        "\x65\x64\x01",
+        (&@as([96]u8, @splat("\xff"[0]))),
+        "\xfe\xff\xff" ++ (&@as([93]u8, @splat("\xff"[0]))),
+    } });
 }

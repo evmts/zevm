@@ -32,10 +32,10 @@ pub const Options = struct {
 /// Owns every round in `arena`.
 pub const Stream = struct {
     arena: std.heap.ArenaAllocator,
-    rounds: std.ArrayListUnmanaged(Round) = .empty,
+    rounds: std.ArrayList(Round) = .empty,
     rng: std.Random.DefaultPrng,
-    live: std.ArrayListUnmanaged(primitives.Address) = .empty,
-    dead: std.ArrayListUnmanaged(primitives.Address) = .empty,
+    live: std.ArrayList(primitives.Address) = .empty,
+    dead: std.ArrayList(primitives.Address) = .empty,
     next_id: u64 = 0,
     options: Options,
 
@@ -94,7 +94,7 @@ pub const Stream = struct {
 
     fn genesis(self: *Stream) !Round {
         const a = self.arena.allocator();
-        var ops: std.ArrayListUnmanaged(Op) = .empty;
+        var ops: std.ArrayList(Op) = .empty;
         const r = self.rng.random();
         for (0..self.options.genesis_accounts) |i| {
             const addr = self.newAddress();
@@ -110,7 +110,7 @@ pub const Stream = struct {
 
     fn update(self: *Stream) !Round {
         const a = self.arena.allocator();
-        var ops: std.ArrayListUnmanaged(Op) = .empty;
+        var ops: std.ArrayList(Op) = .empty;
         const r = self.rng.random();
         for (0..self.options.ops_per_round) |_| {
             const pick = r.uintLessThan(u8, 100);
@@ -170,7 +170,7 @@ pub const Dirty = struct {
 pub const Model = struct {
     allocator: std.mem.Allocator,
     accounts: std.AutoHashMapUnmanaged(primitives.Address, ModelAccount) = .empty,
-    dirty: std.AutoArrayHashMapUnmanaged(primitives.Address, Dirty) = .empty,
+    dirty: std.array_hash_map.Auto(primitives.Address, Dirty) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) Model {
         return .{ .allocator = allocator };

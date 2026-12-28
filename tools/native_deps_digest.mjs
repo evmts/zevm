@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Writes a content digest of the native dependencies that build.zig.zon
-// resolves by path (.deps/voltaire and .deps/guillotine-mini).
+// resolves by path (.deps/voltaire, .deps/guillotine-mini and .deps/guillotine).
 //
 // Smithers cache keys only cover files inside this workspace, so every Zig
 // target declares the digest file as an input: editing a dependency checkout, or
@@ -12,8 +12,9 @@
 import { createHash } from "node:crypto"
 import { mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
 import { dirname, join, relative } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const root = join(dirname(new URL(import.meta.url).pathname), "..")
+const root = join(dirname(fileURLToPath(import.meta.url)), "..")
 const out = process.argv[2] ?? ".native-deps.digest"
 
 const dependencies = ["voltaire", "guillotine-mini", "guillotine"]

@@ -1,6 +1,6 @@
 {
   "name": "@evmts/zevm",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ZEVM execution bindings for Node.js and browsers",
   "license": "MIT",
   "author": "evmts",
@@ -34,6 +34,7 @@
         "types": "./src/browser.d.ts",
         "default": "./src/browser.js"
       },
+      "types": "./src/index.d.ts",
       "default": "./src/index.js"
     },
     "./package.json": "./package.json",
@@ -46,6 +47,8 @@
   },
   "files": [
     "src/index.js",
+    "src/index.d.ts",
+    "src/dev-state.js",
     "src/browser.js",
     "src/browser-fetch.js",
     "src/node-config.js",
@@ -60,27 +63,29 @@
     "registry": "https://registry.npmjs.org"
   },
   "scripts": {
-    "build": "node --check src/index.js && node --check src/browser.js && node --check src/browser-fetch.js && node --check src/node-config.js",
+    "build": "node --check src/index.js && node --check src/dev-state.js && node --check src/browser.js && node --check src/browser-fetch.js && node --check src/node-config.js",
     "publish:all": "node scripts/publish-all.cjs",
     "publish:all:dry": "node scripts/publish-all.cjs --dry-run",
     "stage:artifacts": "node scripts/stage-artifacts.cjs",
     "smoke:native": "node scripts/smoke.cjs ../../zig-out/npm/native/zevm.node",
     "verify:release": "node scripts/verify-release.cjs",
-    "test": "npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
+    "verify:browser-assets": "node scripts/browser-asset-smoke.mjs --prove",
+    "verify:full-client": "node scripts/full-client-consumer.mjs",
+    "test": "node --test ../../tools/node_config.test.mjs ../../tools/dev_state.test.mjs && node scripts/browser-asset-smoke.mjs && node scripts/index-smoke.mjs && npm run smoke:native && node scripts/execution-smoke.cjs ../../zig-out/npm/native/zevm.node && node scripts/browser-smoke.mjs && node scripts/browser-fork-smoke.mjs"
   },
   "dependencies": {},
   "optionalDependencies": {
-    "@evmts/zevm-darwin-arm64": "0.2.0",
-    "@evmts/zevm-darwin-x64": "0.2.0",
-    "@evmts/zevm-freebsd-arm64": "0.2.0",
-    "@evmts/zevm-freebsd-x64": "0.2.0",
-    "@evmts/zevm-linux-arm64-gnu": "0.2.0",
-    "@evmts/zevm-linux-arm64-musl": "0.2.0",
-    "@evmts/zevm-linux-x64-gnu": "0.2.0",
-    "@evmts/zevm-linux-x64-musl": "0.2.0",
-    "@evmts/zevm-win32-arm64-msvc": "0.2.0",
-    "@evmts/zevm-win32-ia32-msvc": "0.2.0",
-    "@evmts/zevm-win32-x64-msvc": "0.2.0"
+    "@evmts/zevm-darwin-arm64": "0.3.0",
+    "@evmts/zevm-darwin-x64": "0.3.0",
+    "@evmts/zevm-freebsd-arm64": "0.3.0",
+    "@evmts/zevm-freebsd-x64": "0.3.0",
+    "@evmts/zevm-linux-arm64-gnu": "0.3.0",
+    "@evmts/zevm-linux-arm64-musl": "0.3.0",
+    "@evmts/zevm-linux-x64-gnu": "0.3.0",
+    "@evmts/zevm-linux-x64-musl": "0.3.0",
+    "@evmts/zevm-win32-arm64-msvc": "0.3.0",
+    "@evmts/zevm-win32-ia32-msvc": "0.3.0",
+    "@evmts/zevm-win32-x64-msvc": "0.3.0"
   },
   "devDependencies": {}
 }

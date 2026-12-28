@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
+import checkHistory from "./rpc-history.cjs";
+import indexHistory from "./index-history.cjs";
+import simulationHistory from "./simulation-history.cjs";
+import runtimeHistory from "./runtime-history.cjs";
 import { readFile } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { createWasmBackend, createWasmLightClient } from "../src/browser.js";
 import { createTransaction, lightMethodTranscript, testLightClient } from "./browser-light-smoke.mjs";
+import { testUpstreamFailures } from "./browser-upstream-smoke.mjs";
 
 // ZEVM_WASM selects another build of the combined reactor, such as zig-out/npm/browser/zevm.opt.wasm.
 // ZEVM_LIGHT_WASM selects another build of the light-only reactor.
@@ -29,6 +34,30 @@ function checkImports(module) {
 }
 checkImports(wasm);
 await testBlobTransaction();
+const indexes = await createWasmBackend({ wasm });
+try {
+  indexHistory(json => indexes.rpc(json));
+} finally {
+  indexes.close();
+}
+const simulation = await createWasmBackend({ wasm });
+try {
+  simulationHistory(json => simulation.rpc(json));
+} finally {
+  simulation.close();
+}
+const runtimeNode = await createWasmBackend({ wasm });
+try {
+  runtimeHistory(json => runtimeNode.rpc(json));
+} finally {
+  runtimeNode.close();
+}
+const historical = await createWasmBackend({ wasm });
+try {
+  checkHistory(json => historical.rpc(json));
+} finally {
+  historical.close();
+}
 const node = await createWasmBackend({ wasm });
 const other = await createWasmBackend({ wasm, chainId: 1 });
 // Snake_case `chain_id` reaches the node; no camelCase default overwrites it.
@@ -81,6 +110,8 @@ assert.throws(() => node.rpc("{}"), /closed/);
 console.log("browser reactor execution smoke passed");
 await testLightClient(wasm);
 console.log("browser light-client sync, proof and mutation replay smoke passed");
+await testUpstreamFailures(wasm, (await createTransaction(wasm)).raw);
+console.log("browser upstream timeout, size limit and recovery smoke passed");
 await testLightOnlyReactor();
 
 // Sends the public execution-apis blob transaction (one blob with its KZG commitment and proof)

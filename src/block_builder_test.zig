@@ -1988,3 +1988,481 @@ test "EIP-161 collectEmptyAccounts and pruneEmptyAccounts treat storage-only acc
     try std.testing.expectEqual(@as(u256, 42), try sm.getStorage(untouched_storage_only, 1));
     try std.testing.expectEqual(@as(u256, 0), try sm.getStorage(touched_storage_only, 1));
 }
+
+test "block backend receives all four Prague system calls even with no transactions" {
+    const backend = @import("evm_backend.zig");
+    const Probe = struct {
+        targets: [4]primitives.Address = undefined,
+        count: usize = 0,
+        fail_at: ?usize = null,
+
+        fn execute(context: ?*anyopaque, alloc: std.mem.Allocator, req: backend.ExecutionRequest) backend.ExecuteError!backend.ExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            if (self.fail_at == self.count) return error.OutOfMemory;
+            if (self.count >= self.targets.len or req.to == null or req.code.len == 0 or
+                !std.meta.eql(req.caller, block_builder.SYSTEM_ADDRESS) or req.value != 0 or
+                req.gas != 30_000_000 or req.gas_price != 0 or req.reusable_evm == null or
+                req.input.len != @as(usize, if (self.count < 2) 32 else 0) or
+                req.capture_output != (self.count >= 2)) return error.EvmInitError;
+            self.targets[self.count] = req.to.?;
+            self.count += 1;
+            return backend.ExecutionResult.initOwned(alloc, .{
+                .success = true,
+                .gas_left = req.gas,
+                .output = if (req.capture_output) &.{0xaa} else &.{},
+            });
+        }
+    };
+    const allocator = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const targets = [_]primitives.Address{
+        block_builder.BEACON_ROOTS_ADDRESS,
+        block_builder.HISTORY_STORAGE_ADDRESS,
+        block_builder.WITHDRAWAL_REQUESTS_ADDRESS,
+        block_builder.CONSOLIDATION_REQUESTS_ADDRESS,
+    };
+    for (targets) |addr| try sm.setCode(addr, &.{0x00});
+    var ctx = blockContextWithGasLimit(30_000_000);
+    ctx.block_timestamp = hardfork_schedule.MAINNET_CHAIN_CONFIG.prague_timestamp;
+    ctx.block_number = 22_500_000;
+    var probe = Probe{};
+    const options = block_builder.BuildBlockOptions{
+        .fork = .prague,
+        .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
+        .withdrawals = &.{},
+        .parent_beacon_block_root = @as([32]u8, @splat(0xbe)),
+        .parent_hash = @as([32]u8, @splat(0x11)),
+        .require_system_contracts = true,
+        .backend = .{ .external = .{ .context = &probe, .execute = Probe.execute } },
+    };
+    for (0..4) |index| {
+        probe = .{ .fail_at = index };
+        try std.testing.expectError(error.OutOfMemory, block_builder.buildBlockWithOptions(
+            allocator,
+            &sm,
+            adapter.hostInterface(),
+            &.{},
+            ctx,
+            options,
+        ));
+        try std.testing.expectEqual(index, probe.count);
+    }
+    probe = .{};
+    var built = try block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &.{}, ctx, options);
+    defer built.deinit(allocator);
+    try std.testing.expectEqual(targets.len, probe.count);
+    try std.testing.expectEqualDeep(targets, probe.targets);
+    try std.testing.expectEqual(@as(usize, 2), built.execution_requests.len);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0xaa }, built.execution_requests[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0xaa }, built.execution_requests[1]);
+
+    // Empty transaction list, so only the system contracts can initialize
+    // the Mini slot. Exercise real bytecode in addition to the probe.
+    for ([_]backend.Backend{ .guillotine_mini, .guillotine }) |selected| {
+        if (selected == .guillotine and !backend.guillotine_supported) continue;
+        var reusable = backend.ReusableEvm.init(allocator);
+        defer reusable.deinit();
+        var actual_options = options;
+        actual_options.backend = selected;
+        actual_options.reusable_evm = &reusable;
+        var actual = try block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &.{}, ctx, actual_options);
+        defer actual.deinit(allocator);
+        try std.testing.expectEqual(selected == .guillotine_mini, reusable.initialized);
+        try std.testing.expectEqual(@as(usize, 0), actual.execution_requests.len);
+    }
+}
+
+test "ordered trie root matches Voltaire TrieHash across boundary counts and inline values" {
+    const allocator = std.testing.allocator;
+    const counts = [_]usize{ 0, 1, 2, 3, 15, 16, 17, 127, 128, 129, 255, 256, 257, 520 };
+    for (counts) |count| {
+        const txs = try allocator.alloc(primitives.BlockBody.TransactionData, count);
+        defer {
+            for (txs) |tx| allocator.free(tx.raw);
+            allocator.free(txs);
+        }
+        const keys = try allocator.alloc([]const u8, count);
+        defer {
+            for (keys) |k| allocator.free(k);
+            allocator.free(keys);
+        }
+        const vals = try allocator.alloc([]const u8, count);
+        defer allocator.free(vals);
+
+        for (0..count) |i| {
+            // Mix tiny values (<32B to exercise inline MPT nodes) and full-size values.
+            const len: usize = if (i % 3 == 0) 4 else 96;
+            const raw = try allocator.alloc(u8, len);
+            for (raw, 0..) |*b, j| b.* = @truncate((i * 31 + j * 17 + 5) & 0xff);
+            txs[i] = .{ .raw = raw };
+            keys[i] = try primitives.Rlp.encode(allocator, @as(u64, @intCast(i)));
+            vals[i] = raw;
+        }
+
+        const expected = if (count == 0)
+            primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT
+        else
+            try primitives.TrieHash.trie_root(allocator, keys, vals);
+        const got = try block_builder.computeRawTransactionsRoot(allocator, txs);
+        try std.testing.expectEqualSlices(u8, &expected, &got);
+
+        if (count >= 128 and !@import("builtin").single_threaded and !@import("builtin").target.cpu.arch.isWasm()) {
+            var pool: @import("platform/native/executor.zig").NativeExecutor = undefined;
+            try pool.init(allocator, 4);
+            defer pool.deinit();
+            const got_par = try block_builder.computeRawTransactionsRootParallel(allocator, pool.executor(), txs);
+            try std.testing.expectEqualSlices(u8, &expected, &got_par);
+        }
+    }
+
+    // Differential test for computeReceiptsRoot across empty, legacy, EIP-1559, and logged receipts.
+    var topics_buf = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
+    var log_data = @as([64]u8, @splat(0x11));
+    var sample_logs = [_]primitives.EventLog.EventLog{.{
+        .address = .{ .bytes = @as([20]u8, @splat(0x42)) },
+        .topics = &topics_buf,
+        .data = &log_data,
+        .block_number = 7,
+        .transaction_hash = @as([32]u8, @splat(0x01)),
+        .transaction_index = 0,
+        .log_index = 0,
+        .removed = false,
+    }};
+    for ([_]usize{ 0, 1, 2, 128, 129, 300 }) |count| {
+        const receipts = try allocator.alloc(primitives.Receipt.Receipt, count);
+        defer allocator.free(receipts);
+        const keys = try allocator.alloc([]const u8, count);
+        defer {
+            for (keys) |k| allocator.free(k);
+            allocator.free(keys);
+        }
+        const vals = try allocator.alloc([]const u8, count);
+        defer {
+            for (vals) |v| allocator.free(v);
+            allocator.free(vals);
+        }
+        for (0..count) |i| {
+            var bloom = @as([256]u8, @splat(0));
+            if (i % 5 == 0) bloom[i % 256] = 0x04;
+            receipts[i] = .{
+                .transaction_hash = @as([32]u8, @splat(@truncate(i))),
+                .transaction_index = @intCast(i),
+                .block_hash = @as([32]u8, @splat(0x02)),
+                .block_number = 7,
+                .sender = .{ .bytes = @as([20]u8, @splat(0x10)) },
+                .to = .{ .bytes = @as([20]u8, @splat(0x20)) },
+                .cumulative_gas_used = @as(u256, (i + 1) * 21_000),
+                .gas_used = 21_000,
+                .contract_address = null,
+                .logs = if (i % 5 == 0) &sample_logs else &.{},
+                .logs_bloom = bloom,
+                .status = .{ .success = (i % 7 != 0), .gas_used = 21_000 },
+                .root = null,
+                .effective_gas_price = 1_000_000_000,
+                .blob_gas_used = null,
+                .blob_gas_price = null,
+                .type = if (i % 2 == 0) .eip1559 else .legacy,
+            };
+            keys[i] = try primitives.Rlp.encode(allocator, @as(u64, @intCast(i)));
+            vals[i] = try block_builder.encodeReceiptEnvelope(allocator, receipts[i]);
+        }
+        const expected = if (count == 0)
+            primitives.BlockHeader.EMPTY_RECEIPTS_ROOT
+        else
+            try primitives.TrieHash.trie_root(allocator, keys, vals);
+        const got = try block_builder.computeReceiptsRoot(allocator, receipts);
+        try std.testing.expectEqualSlices(u8, &expected, &got);
+
+        if (count >= 128 and !@import("builtin").single_threaded and !@import("builtin").target.cpu.arch.isWasm()) {
+            var pool: @import("platform/native/executor.zig").NativeExecutor = undefined;
+            try pool.init(allocator, 4);
+            defer pool.deinit();
+            const got_par = try block_builder.computeReceiptsRootParallel(allocator, pool.executor(), receipts);
+            try std.testing.expectEqualSlices(u8, &expected, &got_par);
+        }
+    }
+}
+
+test "GPU shadow overlaps local blocks, preserves rollback and handles refusal" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const gpu = @import("gpu_shadow.zig");
+    var shadow: gpu.Shadow = .{};
+    defer shadow.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const recipient = primitives.Address{ .bytes = @splat(0x33) };
+    const contract = primitives.Address{ .bytes = @splat(0x44) };
+    try sm.setBalance(sender, 1_000_000_000);
+    // SLOAD, SSTORE, REVERT. The contract and slot have no balance entry.
+    try sm.setCode(contract, &.{ 0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0x5f, 0x5f, 0xfd });
+    try sm.setStorage(contract, 0, 17);
+    const ctx = blockContextWithGasLimit(1_000_000);
+    const opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = &shadow,
+        .fork = .cancun,
+        .hardfork_config = hardfork_schedule.ChainConfig{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+    };
+    var txs: [2]tx_processor.ExecutionTx = undefined;
+    for (&txs, 0..) |*item, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .to = if (i == 0) recipient else contract,
+                .value = 11,
+                .data = &.{},
+                .gas_limit = 100_000,
+                .gas_price = 1,
+                .nonce = i,
+            }),
+        };
+    }
+    txs[0].receipt_type = .eip2930;
+    txs[0].access_list = &.{.{ .address = recipient, .storage_keys = &.{@splat(1)} }};
+    txs[1].receipt_type = .eip1559;
+    txs[1].max_fee_per_gas = 1;
+    txs[1].max_priority_fee_per_gas = 1;
+    for (0..2) |i| {
+        var result = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), &txs, ctx, opts);
+        defer result.deinit(a);
+        try std.testing.expectEqual(2 * (i + 1), shadow.checked);
+        try std.testing.expect(result.receipts[0].status.?.success);
+        try std.testing.expect(!result.receipts[1].status.?.success);
+        try std.testing.expectEqual(17, try sm.getStorage(contract, 0));
+        try std.testing.expectEqual(11 * (i + 1), try sm.getBalance(recipient));
+        for (&txs) |*item| item.tx.nonce += 2;
+    }
+    try std.testing.expectEqual(0, shadow.mismatches);
+    const handle = shadow.handle;
+    txs[0].receipt_type = .eip7702;
+    try std.testing.expect(shadow.start(a, &sm, &txs, ctx, .CANCUN) == null);
+    try std.testing.expectEqual(1, shadow.skipped);
+    try std.testing.expectEqual(handle, shadow.handle);
+    txs[0].receipt_type = .eip2930;
+    // A late CPU rejection must discard the flight even when all transactions ran.
+    var rejected = opts;
+    rejected.state_root = @as([32]u8, @splat(0xff));
+    try std.testing.expectError(error.InvalidStateRoot, block_builder.buildBlockWithOptions(
+        a,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        ctx,
+        rejected,
+    ));
+    try std.testing.expect(shadow.handle == null);
+    try std.testing.expectEqual(4, shadow.checked);
+    try std.testing.expectEqual(1, shadow.skipped);
+    try std.testing.expectEqual(0, shadow.mismatches);
+    try std.testing.expectEqual(22, try sm.getBalance(recipient));
+    try std.testing.expectEqual(4, try sm.getNonce(sender));
+    txs[0].tx.nonce = 10;
+    try std.testing.expectError(error.InvalidIncludedTransaction, block_builder.buildBlockWithOptions(
+        a,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        ctx,
+        opts,
+    ));
+    try std.testing.expect(shadow.handle == null);
+    try std.testing.expectEqual(22, try sm.getBalance(recipient));
+}
+
+// 75ec7af: without a schedule the later of the configured fork and
+// mainnet timestamp governs the Osaka gas ceiling for supplied blocks.
+test "admission history: Osaka gas ceiling follows the block rules at activation" {
+    const allocator = std.testing.allocator;
+    const activation = 1_764_798_551;
+    const sender = primitives.Address.fromU256(0x1000);
+    const recipient = primitives.Address.fromU256(0x2000);
+    const Case = struct {
+        fork: block_builder.Hardfork,
+        timestamp: u64,
+        schedule: ?hardfork_schedule.ChainConfig = null,
+        capped: bool,
+    };
+    for ([_]Case{
+        .{ .fork = .prague, .timestamp = activation - 1, .capped = false },
+        .{ .fork = .prague, .timestamp = activation, .capped = true },
+        .{ .fork = .osaka, .timestamp = activation - 1, .capped = true },
+        .{ .fork = .osaka, .timestamp = activation, .schedule = hardfork_schedule.chainConfigForHardfork(.PRAGUE), .capped = false },
+        .{ .fork = .prague, .timestamp = activation - 1, .schedule = hardfork_schedule.chainConfigForHardfork(.OSAKA), .capped = true },
+    }) |case| {
+        for ([_]u64{ 16_777_215, 16_777_216, 16_777_217 }) |gas| {
+            var sm = try state_manager.StateManager.init(allocator, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try system_contracts.installGenesis(&sm);
+            try sm.setBalance(sender, 1_000_000_000);
+            var ctx = blockContextWithGasLimit(30_000_000);
+            ctx.block_timestamp = case.timestamp;
+            const txs = [_]tx_processor.ExecutionTx{.{
+                .caller = sender,
+                .tx = makeLegacyTx(.{ .to = recipient, .value = 1, .data = &.{}, .gas_limit = gas, .gas_price = 1, .nonce = 0 }),
+            }};
+            const built = block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &txs, ctx, .{
+                .fork = case.fork,
+                .hardfork_config = case.schedule,
+                .withdrawals = &.{},
+                .parent_hash = @as([32]u8, @splat(0x11)),
+                .parent_beacon_block_root = @as([32]u8, @splat(0)),
+            });
+            if (case.capped and gas > 16_777_216) {
+                try std.testing.expectError(error.InvalidIncludedTransaction, built);
+                try std.testing.expectEqual(@as(u64, 0), try sm.getNonce(sender));
+                try std.testing.expectEqual(@as(u256, 1_000_000_000), try sm.getBalance(sender));
+                continue;
+            }
+            var result = try built;
+            defer result.deinit(allocator);
+            try std.testing.expectEqualSlices(usize, &.{0}, result.included_tx_indexes);
+            try std.testing.expectEqual(@as(u64, 21_000), result.total_gas_used);
+            try std.testing.expectEqual(@as(u256, 1), try sm.getBalance(recipient));
+        }
+    }
+}
+
+test "GPU execution imports ordered writes, slot clears and LOG1, with revert and late block rollback" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = block_builder.MetalSession{ .mode = .execute };
+    defer session.deinit();
+    var cpu = try state_manager.StateManager.init(a, null);
+    defer cpu.deinit();
+    var gpu = try state_manager.StateManager.init(a, null);
+    defer gpu.deinit();
+    var left = host_adapter.HostAdapter{ .state = &cpu };
+    var right = host_adapter.HostAdapter{ .state = &gpu };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const contract = primitives.Address{ .bytes = @splat(0x44) };
+    const failed = primitives.Address{ .bytes = @splat(0x55) };
+    const clear = primitives.Address{ .bytes = @splat(0x66) };
+    for ([_]*state_manager.StateManager{ &cpu, &gpu }) |sm| {
+        try sm.setBalance(sender, 10_000_000);
+        // Increment slot 0, then emit its new value with topic 42.
+        try sm.setCode(contract, &.{
+            0x5f, 0x54, 0x60, 1, 0x01, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 42, 0x60, 32, 0x5f, 0xa1, 0,
+        });
+        try sm.setCode(failed, &.{ 0x60, 3, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd });
+        try sm.setCode(clear, &.{ 0x5f, 0x5f, 0x55, 0 });
+        try sm.setStorage(clear, 0, 11);
+    }
+    var txs: [4]tx_processor.ExecutionTx = undefined;
+    for (&txs, [_]primitives.Address{ contract, failed, clear, contract }, 0..) |*item, to, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .nonce = i,
+                .gas_limit = 80_000,
+                .gas_price = 2,
+                .to = to,
+                .value = 5,
+                .data = &.{},
+            }),
+        };
+    }
+    txs[0].receipt_type = .eip2930;
+    txs[0].access_list = &.{.{ .address = contract, .storage_keys = &.{@splat(0)} }};
+    txs[3].receipt_type = .eip1559;
+    txs[3].max_fee_per_gas = 2;
+    txs[3].max_priority_fee_per_gas = 1;
+    const ctx = blockContextWithGasLimit(400_000);
+    var opts = block_builder.BuildBlockOptions{
+        .fork = .cancun,
+        .hardfork_config = .{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+    };
+    var want = try block_builder.buildBlockWithOptions(a, &cpu, left.hostInterface(), &txs, ctx, opts);
+    defer want.deinit(a);
+    opts.gpu_shadow = &session;
+    opts.state_root = @splat(0xff);
+    try std.testing.expectError(error.InvalidStateRoot, block_builder.buildBlockWithOptions(
+        a,
+        &gpu,
+        right.hostInterface(),
+        &txs,
+        ctx,
+        opts,
+    ));
+    try std.testing.expectEqual(0, try gpu.getNonce(sender));
+    try std.testing.expectEqual(0, try gpu.getStorage(contract, 0));
+    try std.testing.expectEqual(11, try gpu.getStorage(clear, 0));
+    try std.testing.expectEqual(0, session.executed);
+    opts.state_root = null;
+    var got = try block_builder.buildBlockWithOptions(a, &gpu, right.hostInterface(), &txs, ctx, opts);
+    defer got.deinit(a);
+    try std.testing.expectEqual(4, session.executed);
+    try std.testing.expectEqual(0, session.fallbacks);
+    try std.testing.expectEqualDeep(want, got);
+    try std.testing.expectEqual(2, try gpu.getStorage(contract, 0));
+    try std.testing.expectEqual(0, try gpu.getStorage(clear, 0));
+    try std.testing.expectEqual(0, try gpu.getStorage(failed, 0));
+    try std.testing.expectEqual(0, try gpu.getBalance(failed));
+    try std.testing.expect(!got.receipts[1].status.?.success);
+    try std.testing.expectEqual(42, got.receipts[3].logs[0].topics[0][31]);
+    try std.testing.expectEqual(2, got.receipts[3].logs[0].data[31]);
+}
+
+test "GPU execution discards a filtered batch and reruns the original candidates on CPU" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = block_builder.MetalSession{ .mode = .execute };
+    defer session.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const to = primitives.Address{ .bytes = @splat(0x44) };
+    try sm.setBalance(sender, 1_000_000);
+    try sm.setCode(to, &.{ 0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0 });
+    var txs: [2]tx_processor.ExecutionTx = undefined;
+    for (&txs, 0..) |*item, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .nonce = i,
+                .gas_limit = 55_000,
+                .gas_price = 1,
+                .to = to,
+                .value = 1,
+                .data = &.{},
+            }),
+        };
+    }
+    const ctx = blockContextWithGasLimit(60_000);
+    const opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = &session,
+        .fork = .cancun,
+        .hardfork_config = .{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+        .skip_invalid_transactions = true,
+    };
+    var result = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), &txs, ctx, opts);
+    defer result.deinit(a);
+    try std.testing.expectEqual(1, result.receipts.len);
+    try std.testing.expectEqual(1, try sm.getNonce(sender));
+    try std.testing.expectEqual(1, try sm.getBalance(to));
+    try std.testing.expectEqual(1, try sm.getStorage(to, 0));
+    try std.testing.expectEqual(1, session.fallbacks);
+    try std.testing.expectEqual(0, session.executed);
+    // Next block has a sender gap. Metal must refuse, leaving CPU filtering intact.
+    txs[0].tx.nonce = 3;
+    var refused = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), txs[0..1], ctx, opts);
+    defer refused.deinit(a);
+    try std.testing.expectEqual(0, refused.receipts.len);
+    try std.testing.expectEqual(2, session.fallbacks);
+    try std.testing.expectEqual(1, try sm.getStorage(to, 0));
+    session.min_calls = 2;
+    txs[0].tx.nonce = 1;
+    var small = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), txs[0..1], ctx, opts);
+    defer small.deinit(a);
+    try std.testing.expectEqual(3, session.fallbacks);
+    try std.testing.expectEqual(0, session.executed);
+    try std.testing.expectEqual(2, try sm.getStorage(to, 0));
+}

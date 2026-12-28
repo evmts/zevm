@@ -2,9 +2,8 @@
 //!
 //! Allows each node instance to inject its own `LogSink` (stderr JSON on native
 //! CLI, JS console callback on browser/Workers, or `BufferLogSink` in tests)
-//! with zero process-global state or `native_io.getenv` calls.
+//! with zero process-global state or `getenv` calls.
 const std = @import("std");
-const native_io = @import("native/io.zig");
 const clock_mod = @import("clock.zig");
 
 pub const Level = std.log.Level;
@@ -114,7 +113,7 @@ pub const BufferLogSink = struct {
 
     allocator: std.mem.Allocator,
     min_level: Level = .debug,
-    records: std.ArrayListUnmanaged(OwnedRecord) = .empty,
+    records: std.ArrayList(OwnedRecord) = .empty,
 
     const vtable = LogSink.VTable{
         .emit = emitVTable,

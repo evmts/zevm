@@ -2,6 +2,8 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
+import { exportDevState, openDevState } from "./dev-state.js";
 import { nodeConfigJson } from "./node-config.js";
 export const ZEVM_NETWORK_MAINNET = 0;
 export const ZEVM_NETWORK_SEPOLIA = 1;
@@ -94,7 +96,7 @@ function checkpointToHex(checkpoint) {
         }
         hex = checkpoint;
     }
-    else if (checkpoint instanceof Uint8Array) {
+    else if (types.isUint8Array(checkpoint)) {
         if (checkpoint.length !== 32) {
             throw new TypeError("checkpoint must be 32 bytes");
         }
@@ -172,18 +174,44 @@ export class LightClient {
     }
 }
 
+function devVersion() {
+    const current = version();
+    if (current !== require("../package.json").version) {
+        throw new Error("ZEVM dev state requires matching SDK and native addon versions");
+    }
+    return current;
+}
+
+const devOptions = new Set(["chain_id", "hardfork", "enable_eip8141", "enable_pq_precompiles"]);
+
 /**
  * An isolated native execution node. Call close to release native memory.
  * `config` takes `chainId`, `hardfork`, `postQuantum: { enableEip8141,
- * enablePqPrecompiles }`, `fork: { url, blockNumber }`, and full-client
+ * enablePqPrecompiles }`, `fork: { url, blockNumber, blockHash, cacheDir }`, and full-client
  * persistence options (`datadir`, `storageEngine: 'flat_lsm' | 'legacy_disk'`,
  * `cacheMb`, `historyRetention`, `era1Dir`, `genesisAllocPath`,
  * `allowEngineMethods`); snake_case `zevm_node_create` keys pass through unchanged.
  */
 export class NativeNode {
     #handle;
+    #localDev;
     constructor(config = {}) {
-        this.#handle = native.nodeCreate(nodeConfigJson(config));
+        const json = nodeConfigJson(config);
+        this.#localDev = Object.keys(JSON.parse(json)).every(key => devOptions.has(key));
+        this.#handle = native.nodeCreate(json);
+    }
+    /** Return a UTF-8 account fixture for this version of ZEVM. Omits history. */
+    exportDevState() {
+        if (!this.#localDev) throw new Error("ZEVM dev state requires a local in-memory node");
+        return exportDevState(this, devVersion(), abiVersion());
+    }
+    /** Start a fresh, independent chain at block zero using a saved fixture. */
+    static fromDevState(text) {
+        return openDevState(text, devVersion(), abiVersion(), config => new NativeNode(config));
+    }
+    /** Copy the current dev accounts to a fresh node without changing this node. */
+    branch() {
+        return NativeNode.fromDevState(this.exportDevState());
     }
     /** Dispatch a JSON-RPC string once; notifications return null. */
     rpc(request) {
@@ -219,17 +247,33 @@ export class NativeNode {
 }
 
 /**
- * Convenience factory creating a persistent Nethermind-style `flat_lsm` full
- * client node backed by FlatDB, PathTrie, and NativeFlatKv LSM storage.
- * Requires `options.datadir`.
+ * Creates a persistent node in the required `options.datadir` directory.
+ * Defaults to `flat_lsm` storage with Engine methods enabled. Override either
+ * option in camelCase or snake_case.
  */
 export function createFullClient(options) {
-    if (options === null || typeof options !== "object" || typeof options.datadir !== "string" || options.datadir.length === 0) {
+    if (options === null || typeof options !== "object") {
         throw new TypeError("createFullClient requires a non-empty datadir path");
     }
-    return new NativeNode({
-        storageEngine: "flat_lsm",
-        allowEngineMethods: true,
-        ...options,
-    });
+    // Spread preserves unknown own keys for native validation, but drops class
+    // getters. Snapshot only documented settings from the prototype, once.
+    const config = { ...options };
+    for (const key of [
+        "datadir", "chainId", "hardfork", "postQuantum", "fork", "storageEngine", "cacheMb",
+        "historyRetention", "era1Dir", "genesisAllocPath", "allowEngineMethods",
+        "chain_id", "enable_eip8141", "enable_pq_precompiles", "fork_url", "fork_block_number",
+        "storage_engine", "cache_mb", "history_retention", "era1_dir", "genesis_alloc_path", "allow_engine_methods",
+    ]) {
+        if (!Object.hasOwn(config, key) && key in options) config[key] = options[key];
+    }
+    if (typeof config.datadir !== "string" || config.datadir.length === 0) {
+        throw new TypeError("createFullClient requires a non-empty datadir path");
+    }
+    if (config.storageEngine === undefined && config.storage_engine === undefined) {
+        config.storageEngine = "flat_lsm";
+    }
+    if (config.allowEngineMethods === undefined && config.allow_engine_methods === undefined) {
+        config.allowEngineMethods = true;
+    }
+    return new NativeNode(config);
 }

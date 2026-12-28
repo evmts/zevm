@@ -885,6 +885,47 @@ test "property: EIP-7825 cap boundary is exact on Osaka and absent on Prague" {
 // Part A.4: EIP-7623 calldata floor versus refund ordering
 // ============================================================================
 
+const refund_seed: u64 = 0x7a65_766d_f100_3529;
+
+fn checkBillableRefund(gas: u64, floor: u64, counter: u64, fork: guillotine_mini.Hardfork, divisor: u64) !void {
+    // Measure savings from the zero-refund bill. The floor limits savings
+    // independently of the fork cap, including when it exceeds execution gas.
+    const baseline = @max(gas, floor);
+    const billed = tx_processor.effectiveGasUsed(gas, floor, counter, fork);
+    errdefer std.debug.print("seed=0x{x} fork={s} gas={d} floor={d} counter={d} billed={d}\n", .{
+        refund_seed, @tagName(fork), gas, floor, counter, billed,
+    });
+    try std.testing.expect(billed <= baseline);
+    try std.testing.expectEqual(@min(counter, gas / divisor, gas -| floor), baseline - billed);
+}
+
+test "property: effectiveGasUsed exact billable refund across u64" {
+    var prng = std.Random.DefaultPrng.init(refund_seed);
+    const random = prng.random();
+    const limit = std.math.maxInt(u64);
+    const forks = [_]guillotine_mini.Hardfork{ .BERLIN, .LONDON, .CANCUN, .PRAGUE, .OSAKA };
+    for (forks) |fork| {
+        // Explicit fork expectations keep the oracle independent of isAtLeast.
+        const divisor: u64 = if (fork == .BERLIN) 2 else 5;
+        for ([_]u64{ 0, 1, 2, 4, 5, 6, 21_000, limit - 1, limit }) |gas| {
+            const cap = gas / divisor;
+            const crossover = gas - cap;
+            for ([_]u64{ 0, crossover -| 1, crossover, crossover +| 1, gas, limit }) |floor| {
+                const room = gas -| floor;
+                for ([_]u64{ 0, cap -| 1, cap, cap +| 1, room -| 1, room, room +| 1, limit }) |counter| {
+                    try checkBillableRefund(gas, floor, counter, fork, divisor);
+                }
+            }
+        }
+        for (0..1024) |_| {
+            const gas = random.int(u64);
+            const floor = random.int(u64);
+            const counter = random.int(u64);
+            try checkBillableRefund(gas, floor, counter, fork, divisor);
+        }
+    }
+}
+
 test "property: effectiveGasUsed caps the refund before applying the calldata floor" {
     var prng = std.Random.DefaultPrng.init(0x7a65_766d_c0de_0006);
     const random = prng.random();

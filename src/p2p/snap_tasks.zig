@@ -60,7 +60,7 @@ pub fn collectEmptyStorage(
     store: *const snap_store.Store,
     from: usize,
     max: usize,
-    batch: *std.ArrayListUnmanaged([32]u8),
+    batch: *std.ArrayList([32]u8),
 ) !void {
     const accounts = store.accounts.slice();
     var index = from;
@@ -81,7 +81,7 @@ pub fn collectMissingCodes(
     store: *const snap_store.Store,
     from: usize,
     max: usize,
-    wanted: *std.ArrayListUnmanaged([32]u8),
+    wanted: *std.ArrayList([32]u8),
 ) !void {
     const accounts = store.accounts.slice();
     var index = from;

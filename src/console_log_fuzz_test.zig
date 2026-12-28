@@ -7,7 +7,7 @@
 //! - `runProperty`: a seeded PRNG loop (deterministic, 1,000+ iterations) with a
 //!   zero-dependency shrinker that prints the smallest failing input.
 //! - `std.testing.fuzz`: the same function as a coverage-guided fuzz target
-//!   (`zig build test --fuzz`, Linux only on Zig 0.15.2); without `--fuzz` it
+//!   (`zig build test --fuzz`, Linux only on Zig 0.17.1); without `--fuzz` it
 //!   replays the seed corpus.
 //!
 //! Ported from the fuzz-fable-3-zevm-fusaka suite. Its blob fee and BPO

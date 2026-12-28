@@ -21,7 +21,7 @@ const StorageUndo = struct {
 pub const Logger = struct {
     tracer: guillotine_mini.trace.Tracer,
     steps: std.ArrayList(PendingStep) = .empty,
-    storage: std.AutoArrayHashMapUnmanaged(StorageKey, u256) = .{},
+    storage: std.array_hash_map.Auto(StorageKey, u256) = .empty,
     frame_marks: std.ArrayList(usize) = .empty,
     storage_undo: std.ArrayList(StorageUndo) = .empty,
     failed: ?std.mem.Allocator.Error = null,

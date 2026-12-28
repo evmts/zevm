@@ -60,34 +60,29 @@ pub const ConsoleLogBuffer = struct {
             return;
         }
 
-        // Handle dynamic capacity shrinkage if caller lowered `capacity` after recording.
-        while (self.count > cap) {
-            self.allocator.free(self.slots.items[self.head]);
-            self.head = (self.head + 1) % self.slots.items.len;
-            self.count -= 1;
-        }
-
-        if (self.count == 0) {
+        // Keep exactly one physical slot per live item. On shrink, rotate
+        // the newest cap entries to the front before freeing the old prefix.
+        // A full-ring overwrite below can then advance modulo the new length.
+        std.debug.assert(self.slots.items.len == self.count);
+        if (self.count > cap) {
+            const start = if (self.head >= cap) self.head - cap else self.count - (cap - self.head);
+            std.mem.rotate([]u8, self.slots.items, start);
+            for (self.slots.items[cap..]) |entry| self.allocator.free(entry);
+            self.slots.items.len = cap;
+            self.count = cap;
             self.head = 0;
-            self.slots.items.len = 0;
         }
 
         if (self.count < cap) {
-            if (self.slots.items.len < cap) {
-                // If capacity grew after wrap-around, linearize in-place before appending.
-                if (self.head != 0) {
-                    std.mem.rotate([]u8, self.slots.items, self.head);
-                    self.slots.items.len = self.count;
-                    self.head = 0;
-                }
-                self.slots.append(self.allocator, copy) catch {
-                    self.allocator.free(copy);
-                    return;
-                };
-            } else {
-                const tail = (self.head + self.count) % self.slots.items.len;
-                self.slots.items[tail] = copy;
+            // If capacity grew after wrap-around, linearize before appending.
+            if (self.head != 0) {
+                std.mem.rotate([]u8, self.slots.items, self.head);
+                self.head = 0;
             }
+            self.slots.append(self.allocator, copy) catch {
+                self.allocator.free(copy);
+                return;
+            };
             self.count += 1;
         } else {
             // Ring is full: O(1) overwrite of the oldest slot.
@@ -223,4 +218,60 @@ test "ConsoleLogBuffer precompile override succeeds with empty output and record
     try std.testing.expectEqual(@as(usize, 0), output.output.len);
     try std.testing.expectEqual(@as(u64, 0), output.gas_used);
     try std.testing.expectEqual(@as(usize, 1), buffer.len());
+}
+
+test "history: console FIFO retains exactly the newest entries after shrink and regrowth" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xd16e2f6);
+    for (0..64) |_| {
+        var ring = ConsoleLogBuffer.init(allocator);
+        defer ring.deinit();
+        var model = std.ArrayList(u8).empty;
+        defer model.deinit(allocator);
+        for (0..48) |step| {
+            const capacity = switch (step) {
+                0...5 => @as(usize, 4),
+                6 => @as(usize, 2),
+                7 => @as(usize, 7),
+                else => 1 + prng.random().uintLessThan(usize, 16),
+            };
+            ring.capacity = capacity;
+            const payload = [_]u8{@intCast(step)};
+            ring.record(&payload);
+            try model.append(allocator, payload[0]);
+            while (model.items.len > capacity) _ = model.orderedRemove(0);
+            try std.testing.expectEqual(model.items.len, ring.len());
+            // Only live entries participate in modulo indexing.
+            try std.testing.expectEqual(ring.count, ring.slots.items.len);
+            for (model.items, 0..) |expected, index| {
+                const slot = (ring.head + index) % ring.slots.items.len;
+                try std.testing.expectEqualSlices(u8, &.{expected}, ring.slots.items[slot]);
+            }
+        }
+        var drained = ring.drain();
+        defer drained.deinit();
+        try std.testing.expectEqual(model.items.len, drained.entries.items.len);
+        for (model.items, drained.entries.items) |expected, actual| {
+            try std.testing.expectEqualSlices(u8, &.{expected}, actual);
+        }
+        try std.testing.expectEqual(@as(usize, 0), ring.len());
+    }
+}
+
+test "history: full-ring overwrite allocates only the payload and drain allocates nothing" {
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ring = ConsoleLogBuffer.init(counting.allocator());
+    defer ring.deinit();
+    ring.capacity = 17;
+    for (0..ring.capacity) |_| ring.record("warm");
+    const slots = ring.slots.items.ptr;
+    const before = counting.alloc_index;
+    for (0..1024) |_| ring.record("entry");
+    try std.testing.expectEqual(before + 1024, counting.alloc_index);
+    try std.testing.expect(ring.slots.items.ptr == slots);
+    var drained = ring.drain();
+    defer drained.deinit();
+    try std.testing.expectEqual(before + 1024, counting.alloc_index);
+    try std.testing.expectEqual(ring.capacity, drained.entries.items.len);
+    for (drained.entries.items) |entry| try std.testing.expectEqualStrings("entry", entry);
 }

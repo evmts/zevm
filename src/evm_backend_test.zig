@@ -70,6 +70,7 @@ test "every built-in backend delivers inspector events and the same result" {
         defer result.deinit(std.testing.allocator);
 
         try std.testing.expect(result.success);
+        try std.testing.expectEqual(evm_backend.Evaluator.guillotine_mini, result.evaluator);
         try std.testing.expectEqualSlices(u8, &[_]u8{0x42}, result.output);
         // Six opcodes execute: PUSH1 PUSH1 MSTORE8 PUSH1 PUSH1 RETURN.
         try std.testing.expectEqual(@as(usize, 6), counter.opcodes);
@@ -103,10 +104,60 @@ test "built-in backends agree on gas and output without an inspector" {
         });
         defer result.deinit(std.testing.allocator);
         try std.testing.expect(result.success);
+        const expected: evm_backend.Evaluator = if (kind == .guillotine and evm_backend.guillotine_supported)
+            .guillotine
+        else
+            .guillotine_mini;
+        try std.testing.expectEqual(expected, result.evaluator);
         try std.testing.expectEqualSlices(u8, &[_]u8{0x42}, result.output);
         gas_left[index] = result.gas_left;
     }
     try std.testing.expectEqual(gas_left[0], gas_left[1]);
+}
+
+test "simulation records the actual evaluator and exact-budget revert across transfer tracing" {
+    const a = std.testing.allocator;
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    const target = primitives.Address.fromU256(0x1002);
+    const code = [_]u8{ 0x60, 0, 0x60, 0, 0xfd };
+    try sm.setCode(target, &code);
+    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
+    defer changes.deinit(a);
+    var reusable = evm_backend.ReusableEvm.init(a);
+    defer reusable.deinit();
+    for ([_]primitives.Hardfork{ .BERLIN, .OSAKA, .AMSTERDAM }) |fork| {
+        for ([_]bool{ false, true }) |trace| {
+            var adapter = host_adapter.HostAdapter{
+                .state = &sm,
+                .balance_changes = if (trace) &changes else null,
+                .balance_change_allocator = if (trace) a else null,
+            };
+            var result = try evm_backend.Backend.execute(.guillotine, a, .{
+                .host = adapter.hostInterface(),
+                .hardfork = fork,
+                .block_context = block_context,
+                .caller = primitives.Address.fromU256(0x1001),
+                .to = target,
+                .value = 0,
+                .input = &.{},
+                .gas = 6,
+                .gas_price = 0,
+                .code = &code,
+                .reusable_evm = &reusable,
+                .borrow_reusable_result = true,
+                .capture_output = false,
+            });
+            defer result.deinit(a);
+            const full = evm_backend.guillotine_supported and !trace and fork == .OSAKA;
+            const expected: evm_backend.Evaluator = if (full) .guillotine else .guillotine_mini;
+            try std.testing.expectEqual(expected, result.evaluator);
+            try std.testing.expect(!result.success);
+            try std.testing.expect(result.failure == .revert);
+            try std.testing.expectEqual(@as(u64, 0), result.gas_left);
+            try std.testing.expectEqual(@as(usize, 0), result.output.len);
+        }
+    }
 }
 
 test "ReusableEvm.init pins its bound allocator across transient per-call arenas" {

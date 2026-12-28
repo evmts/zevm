@@ -106,15 +106,16 @@ const evidenceSources = [
   S.file("cross-client/results/mainnet-live-blocks.jsonl.gz"),
 ]
 
-/** Unit tests for the release-evidence tooling (proof verifier, execution records, soak plateau rule). */
+/** Unit tests for the release-evidence tooling (proof verifier, execution records, soak plateau rule, replay timing). */
 const evidenceToolsTest = S.Shell.Test({
-  summary: "Test the Mainnet proof verifier, execution-record checks, and memory plateau criteria",
+  summary: "Test the Mainnet proof verifier, execution records, memory plateau criteria, and replay timing",
   bin: node,
   args: [
     "--test",
     "bench/cross-client/mainnet_proof_verify.test.mjs",
     "bench/cross-client/mainnet_proof_execution.test.mjs",
     "bench/cross-client/soak_stats.test.mjs",
+    "bench/cross-client/arrival_schedule.test.mjs",
   ],
   data: evidenceSources,
   sandbox: "none",

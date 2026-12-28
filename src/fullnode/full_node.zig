@@ -89,6 +89,22 @@ pub const FullNode = struct {
         sm.attachBackend(self.state_adapter.backend());
     }
 
+    /// A crash must leave either the resumable snap cursor or a complete head.
+    pub fn adoptPivot(self: *FullNode, bundle: chain_store.BlockBundle, root: [32]u8, built: bool) !void {
+        if (!bundle.canonical) return error.NonCanonicalPivot;
+        const marker = @import("../flat/codec.zig").PersistedMarker{
+            .number = bundle.number,
+            .hash = bundle.hash,
+            .state_root = root,
+        };
+        var commit = try self.snap_sink.preparePivot(marker, built);
+        try self.chain.putBlockWithOps(bundle, &commit.ops(), true);
+        self.flat.applyPersisted(marker, bundle.number);
+        self.head_number = bundle.number;
+        self.head_hash = bundle.hash;
+        self.state_adapter.setTip(bundle.hash);
+    }
+
     /// Commits one executed block's overlay into `FlatDb.layers`, updates
     /// `DiskChainStore`, resets `sm` overlay to 0 RAM, and flushes when the
     /// layer window is exceeded.
@@ -99,17 +115,8 @@ pub const FullNode = struct {
         bundle: chain_store.BlockBundle,
         durable: bool,
     ) ![32]u8 {
-        const root = try block_commit.commitBlock(self.allocator, &self.flat, self.exec, sm, commit_input);
-        try self.chain.putBlock(bundle, durable);
-        if (bundle.canonical) {
-            self.head_hash = commit_input.block_hash;
-            self.head_number = commit_input.block_number;
-            self.state_adapter.setTip(self.head_hash);
-        }
-        if (self.flat.layers.count() >= self.options.max_unpersisted_layers) {
-            try self.flushRetainingWindow(durable);
-        }
-        return root;
+        const layer = try block_commit.buildBlockLayer(self.allocator, &self.flat, self.exec, sm, commit_input);
+        return self.commitPreparedLayer(sm, layer, null, bundle, durable);
     }
 
     /// Commits a pre-built `BlockLayer` (eliminating duplicate PathTrie work on
@@ -124,8 +131,15 @@ pub const FullNode = struct {
     ) ![32]u8 {
         const block_hash = layer.block_hash;
         const block_number = layer.block_number;
-        const root = try block_commit.commitPreparedLayer(&self.flat, sm, layer, expected_state_root);
-        try self.chain.putBlock(bundle, durable);
+        const root = layer.state_root;
+        const inserted = try block_commit.stageLayer(&self.flat, layer, expected_state_root);
+        // A layer signals a completed newPayload on retry. Undo only our insertion
+        // if the bundle write fails and leave the caller's overlay intact.
+        self.chain.putBlock(bundle, durable) catch |err| {
+            if (inserted) self.flat.layers.removeLayer(block_hash);
+            return err;
+        };
+        sm.resetOverlay();
         if (bundle.canonical) {
             self.head_hash = block_hash;
             self.head_number = block_number;
@@ -141,6 +155,9 @@ pub const FullNode = struct {
     /// recent `min(reorg_window, max_unpersisted_layers / 2)` blocks in RAM so
     /// unfinalized L1 reorgs execute in O(diff) without touching disk.
     pub fn flushRetainingWindow(self: *FullNode, durable: bool) !void {
+        if (self.finalizedRetentionTarget()) |target| {
+            return self.flat.flushTo(target, durable);
+        }
         const keep = @min(self.options.reorg_window, self.options.max_unpersisted_layers / 2);
         if (keep == 0) {
             try self.flat.flushTo(self.head_hash, durable);
@@ -155,6 +172,25 @@ pub const FullNode = struct {
         }
         if (std.mem.eql(u8, &cursor, &self.flat.layers.persisted.hash)) return;
         try self.flat.flushTo(cursor, durable);
+    }
+
+    /// A burst of staged payloads can fill the window between forkchoices.
+    /// Prefer the pending finalized prefix if it frees enough space by itself.
+    /// Flushing past it could evict a valid competing child before promotion.
+    fn finalizedRetentionTarget(self: *const FullNode) ?[32]u8 {
+        const count = self.flat.layers.count();
+        const limit = self.options.max_unpersisted_layers;
+        if (count < limit) return null;
+        const fin = self.chain.finalized orelse return null;
+        const prefix = self.flat.layers.layers.get(fin.hash) orelse return null;
+        if (count -| prefix.layer_depth >= limit) return null;
+
+        // The target must be an ancestor of the current head, even during a head switch.
+        var ancestor = self.flat.layers.layers.get(self.head_hash) orelse return null;
+        while (ancestor.layer_depth > prefix.layer_depth) {
+            ancestor = ancestor.parent_ptr orelse return null;
+        }
+        return if (ancestor == prefix) fin.hash else null;
     }
 
     pub fn flushHead(self: *FullNode, durable: bool) !void {
@@ -352,4 +388,104 @@ fn computeReferenceRoot(
     const a_keys = [_][]const u8{&addr.bytes};
     const a_vals = [_][]const u8{acct_rlp};
     return primitives.TrieHash.secure_trie_root(allocator, &a_keys, &a_vals);
+}
+
+test "failed block write preserves overlay and retry persists staged receipts" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var vtable = mem.backend().vtable.*;
+    vtable.write = struct {
+        fn fail(_: *anyopaque, _: []const kv_mod.Op, _: bool) kv_mod.Error!void {
+            return error.Io;
+        }
+    }.fail;
+    const backend = kv_mod.KvBackend{ .ptr = &mem, .vtable = &vtable };
+    var node = try FullNode.open(allocator, backend, executor_mod.InlineExecutor.executor(), .{});
+    defer node.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    node.attachStateManager(&sm, node.head_hash);
+    const alice = primitives.Address.fromU256(300);
+    try sm.setBalance(alice, 100);
+    const hash = @as([32]u8, @splat(1));
+    const input = block_commit.CommitInput{ .block_number = 1, .block_hash = hash, .parent_hash = node.head_hash };
+    var bundle = chain_store.BlockBundle{
+        .number = 1,
+        .hash = hash,
+        .header_rlp = "header",
+        .body_rlp = "body",
+        .receipts_bytes = "receipts",
+    };
+    try std.testing.expectError(error.Io, node.commitBlock(&sm, input, bundle, true));
+    try std.testing.expectEqual(@as(u64, 0), node.head_number);
+    bundle.canonical = false;
+    const layer = try block_commit.buildBlockLayer(allocator, &node.flat, node.exec, &sm, input);
+    try std.testing.expectError(error.Io, node.commitPreparedLayer(&sm, layer, layer.state_root, bundle, false));
+    try std.testing.expect(!node.flat.layers.contains(hash));
+    try std.testing.expectEqual(@as(usize, 0), node.flat.layers.total_bytes);
+    try std.testing.expectEqual(@as(u256, 100), try sm.getBalance(alice));
+    try std.testing.expect(try node.chain.getBlockNumberByHash(hash) == null);
+
+    vtable.write = mem.backend().vtable.write;
+    _ = try node.commitBlock(&sm, input, bundle, false);
+    try std.testing.expect(node.flat.layers.contains(hash));
+    const head = chain_store.BlockPointer{ .number = 1, .hash = hash };
+    try node.chain.promoteCanonicalChain(&.{.{ .number = 1, .hash = hash }}, &.{}, 0, head, null, null, true);
+    try node.flat.flushTo(hash, true);
+    var reopened = try FullNode.open(allocator, backend, executor_mod.InlineExecutor.executor(), .{});
+    defer reopened.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try std.testing.expect(try reopened.chain.getReceipts(1, hash, &out, allocator));
+    try std.testing.expectEqualStrings("receipts", out.items);
+    reopened.attachStateManager(&sm, hash);
+    try std.testing.expectEqual(@as(u256, 100), try sm.getBalance(alice));
+}
+
+test "pivot adoption publishes block and cursor deletion together across restart" {
+    const a = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var vt = mem.backend().vtable.*;
+    var node = try FullNode.open(a, .{ .ptr = &mem, .vtable = &vt }, executor_mod.InlineExecutor.executor(), .{});
+    defer node.deinit();
+    const hash = @as([32]u8, @splat(7));
+    const root = @import("../flat/codec.zig").empty_trie_root;
+    const block = chain_store.BlockBundle{
+        .number = 10,
+        .hash = hash,
+        .header_rlp = "header",
+        .body_rlp = "body",
+        .receipts_bytes = "receipts",
+    };
+    try node.snap_sink.writeAccountRange(&.{}, .{
+        .pivot_number = 10,
+        .pivot_hash = hash,
+        .pivot_state_root = root,
+        .accounts_complete = true,
+    }, true);
+    vt.write = struct {
+        fn fail(_: *anyopaque, ops: []const kv_mod.Op, _: bool) kv_mod.Error!void {
+            for (ops) |op| if (op.column == .bodies) return error.Io;
+            return error.Corrupt;
+        }
+    }.fail;
+    try std.testing.expectError(error.Io, node.adoptPivot(block, root, true));
+    var resumed = try FullNode.open(a, mem.backend(), executor_mod.InlineExecutor.executor(), .{});
+    defer resumed.deinit();
+    try std.testing.expectEqual(@as(u64, 0), resumed.head_number);
+    try std.testing.expectEqual(hash, (try resumed.snap_sink.loadCursor()).?.pivot_hash);
+    try std.testing.expect(try resumed.chain.getBlockNumberByHash(hash) == null);
+
+    try resumed.adoptPivot(block, root, true);
+    var after = try FullNode.open(a, mem.backend(), executor_mod.InlineExecutor.executor(), .{});
+    defer after.deinit();
+    try std.testing.expectEqual(@as(u64, 10), after.head_number);
+    try std.testing.expectEqual(hash, (try after.chain.getCanonicalHash(10)).?);
+    try std.testing.expect(try after.snap_sink.loadCursor() == null);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try std.testing.expect(try after.chain.getBody(10, hash, &out, a));
+    try std.testing.expectEqualStrings("body", out.items);
 }

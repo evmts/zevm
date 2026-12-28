@@ -24,7 +24,7 @@ pub fn runE2Store(allocator: std.mem.Allocator, input: []const u8) !void {
 
     // Round-trip synthetic sequence of entries derived from input.
     if (input.len < 4) return;
-    var buf = std.ArrayListUnmanaged(u8).empty;
+    var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
 
     const n: usize = 1 + (input[0] % 6);
@@ -114,7 +114,7 @@ pub fn runEra1SyntheticRoundTrip(allocator: std.mem.Allocator, input: []const u8
     const start_block: u64 = if (input.len > 0) input[0] else 0;
     const count: usize = 1 + (if (input.len > 1) input[1] % 5 else 0);
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
+    var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
     try era.e2store.appendEntry(allocator, &buf, era.EntryType.version, &.{});
 
@@ -143,7 +143,7 @@ pub fn runEra1SyntheticRoundTrip(allocator: std.mem.Allocator, input: []const u8
     // Append accumulator and BlockIndex footer.
     try era.e2store.appendEntry(allocator, &buf, era.EntryType.accumulator, &(@as([32]u8, @splat(0xab))));
     const idx_entry_off = buf.items.len;
-    var idx_data = std.ArrayListUnmanaged(u8).empty;
+    var idx_data = std.ArrayList(u8).empty;
     defer idx_data.deinit(allocator);
     var sb_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &sb_le, start_block, .little);

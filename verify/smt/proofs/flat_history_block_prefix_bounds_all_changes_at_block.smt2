@@ -7,14 +7,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/keys.zig:118 (historyBlockPrefix)
+;; --- src/flat/keys.zig:117 (historyBlockPrefix)
 ;;   | pub fn historyBlockPrefix(block_number: u64) [9]u8 {
 ;;   |     var out: [9]u8 = undefined;
 ;;   |     out[0] = 'd';
 ;;   |     std.mem.writeInt(u64, out[1..9], block_number, .big);
 ;;   |     return out;
 ;;   | }
-;; --- src/flat/keys.zig:81 (historyAccountChange)
+;; --- src/flat/keys.zig:80 (historyAccountChange)
 ;;   | pub fn historyAccountChange(block_number: u64, account_hash: [32]u8) HistoryKey {
 ;;   |     var out = HistoryKey{ .len = 1 + 8 + 1 + 32 };
 ;;   |     out.buf[0] = 'd';

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-a5JHzi3x+uIaED+3dpGu70bmwfjeWZlCPVz3g/tjy08='; style-src 'sha256-aVizYh4VB1qGhDkFpHkf9uTtN19RnsGXQn7gygHieJ4='; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-wYcTBQD1pxRT66JFYBTX1yaCu+mbc7U+0ah3qSGM5vc='; style-src 'sha256-aVizYh4VB1qGhDkFpHkf9uTtN19RnsGXQn7gygHieJ4='; base-uri 'none'; form-action 'none'; connect-src 'none'">
 <title>ZEVM Execution Workbench</title>
 <style>
 :root {
@@ -131,22 +131,24 @@ const presets = {
   add: { method: "debug_traceCall", bytecode: "0x600260030160005260206000f3", calldata: "0x", gas: 100000 },
   keccak: { method: "debug_traceCall", bytecode: "0x600060002060005260206000f3", calldata: "0x", gas: 100000 },
   revert: { method: "debug_traceCall", bytecode: "0x60006000fd", calldata: "0x", gas: 100000 },
-  chainId: { method: "eth_chainId", bytecode: "0x", calldata: "0x", gas: 100000 }
+  chainId: { method: "eth_chainId" }
 }
 let port
 let pending
 let nextId = 0
 
 const presetButtons = [...document.querySelectorAll(".preset")]
-const bytecodeLabel = document.querySelector("#bytecodeLabel")
-const calldataLabel = document.querySelector("#calldataLabel")
+
+function needsTransaction(method) {
+  return method === "debug_traceCall" || method === "eth_call"
+}
 
 function syncMethodFields() {
-  const needsCode = form.elements.method.value === "debug_traceCall" || form.elements.method.value === "eth_call"
-  form.elements.bytecode.disabled = !needsCode
-  form.elements.calldata.disabled = !needsCode
-  bytecodeLabel.classList.toggle("dimmed", !needsCode)
-  calldataLabel.classList.toggle("dimmed", !needsCode)
+  const disabled = !needsTransaction(form.elements.method.value)
+  for (const field of [form.elements.bytecode, form.elements.calldata, form.elements.gas]) {
+    field.disabled = disabled
+    field.closest("label").classList.toggle("dimmed", disabled)
+  }
 }
 
 function setActivePreset(activeEl) {
@@ -162,9 +164,11 @@ for (const el of presetButtons) {
     const p = presets[el.dataset.preset]
     if (!p) return
     form.elements.method.value = p.method
-    form.elements.bytecode.value = p.bytecode
-    form.elements.calldata.value = p.calldata
-    form.elements.gas.value = String(p.gas)
+    if (needsTransaction(p.method)) {
+      form.elements.bytecode.value = p.bytecode
+      form.elements.calldata.value = p.calldata
+      form.elements.gas.value = String(p.gas)
+    }
     setActivePreset(el)
     syncMethodFields()
   })
@@ -256,17 +260,17 @@ button.addEventListener("click", (event) => {
   event.preventDefault()
   if (!event.isTrusted || !port || pending) return
   const method = form.elements.method.value
-  const needsCode = method === "debug_traceCall" || method === "eth_call"
-  const params = {
-    method,
-    bytecode: needsCode ? form.elements.bytecode.value.trim() : "0x",
-    calldata: needsCode ? form.elements.calldata.value.trim() : "0x",
-    gas: Number(form.elements.gas.value)
-  }
-  for (const hex of [params.bytecode, params.calldata]) {
-    if (!/^0x(?:[0-9a-f]{2})*$/i.test(hex)) {
-      status.textContent = "Enter even-length hex starting with 0x"
-      return
+  const params = { method }
+  if (needsTransaction(method)) {
+    if (!form.elements.gas.reportValidity()) return
+    params.gas = Number(form.elements.gas.value)
+    params.bytecode = form.elements.bytecode.value.trim()
+    params.calldata = form.elements.calldata.value.trim()
+    for (const hex of [params.bytecode, params.calldata]) {
+      if (!/^0x(?:[0-9a-f]{2})*$/i.test(hex)) {
+        status.textContent = "Enter even-length hex starting with 0x"
+        return
+      }
     }
   }
   const id = ++nextId

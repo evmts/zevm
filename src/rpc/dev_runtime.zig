@@ -27,7 +27,7 @@ pub const SnapshotRecord = struct {
 };
 
 pub const DevRuntime = struct {
-    snapshots: std.ArrayListUnmanaged(SnapshotRecord),
+    snapshots: std.ArrayList(SnapshotRecord),
     next_snapshot_id: u64,
     default_block_gas_limit: u64,
     config: NodeDevConfig,

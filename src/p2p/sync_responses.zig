@@ -19,7 +19,7 @@ pub fn onHeaders(
     request_id: u64,
     headers: []const []const u8,
     now_ms: i64,
-    out: *std.ArrayListUnmanaged(sync_scheduler.Action),
+    out: *std.ArrayList(sync_scheduler.Action),
 ) !void {
     const request = self.takeRequest(peer_id, request_id) orelse return;
     switch (request.kind) {
@@ -110,7 +110,7 @@ fn onChunk(
     chunk_index: usize,
     headers: []const []const u8,
     now_ms: i64,
-    out: *std.ArrayListUnmanaged(sync_scheduler.Action),
+    out: *std.ArrayList(sync_scheduler.Action),
 ) !void {
     const session = &(self.session orelse return);
     switch (try session.storeChunk(self.allocator, chunk_index, peer_id, headers)) {
@@ -126,7 +126,7 @@ fn onChunk(
         .stored => {},
     }
     // Only headers that verified against the anchor earn a reward.
-    var verified_by = std.ArrayListUnmanaged(sync_peers.PeerId).empty;
+    var verified_by = std.ArrayList(sync_peers.PeerId).empty;
     defer verified_by.deinit(self.allocator);
     const verdict = try session.verify(self.allocator, &verified_by);
     for (verified_by.items) |deliverer| self.table.reward(deliverer);
@@ -151,7 +151,7 @@ pub fn onBodies(
     request_id: u64,
     bodies: []const []const u8,
     now_ms: i64,
-    out: *std.ArrayListUnmanaged(sync_scheduler.Action),
+    out: *std.ArrayList(sync_scheduler.Action),
 ) !void {
     const request = self.takeRequest(peer_id, request_id) orelse return;
     const run = switch (request.kind) {

@@ -76,7 +76,7 @@ pub fn serveHeaders(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var headers = std.ArrayListUnmanaged([]const u8).empty;
+    var headers = std.ArrayList([]const u8).empty;
     if (originNumber(rt, req.origin)) |start| {
         const step_opt: ?u64 = std.math.add(u64, req.skip, 1) catch null;
         var number = start;
@@ -121,7 +121,7 @@ pub fn serveBodies(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, r
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var bodies = std.ArrayListUnmanaged([]const u8).empty;
+    var bodies = std.ArrayList([]const u8).empty;
     for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
         if (rt.blockchain.getBlockLocal(hash)) |block| {
             try bodies.append(scratch, try bodyRlp(scratch, &block));
@@ -146,7 +146,7 @@ pub fn serveReceipts(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime,
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var blocks = std.ArrayListUnmanaged([]const []const u8).empty;
+    var blocks = std.ArrayList([]const []const u8).empty;
     for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
         const receipts: []const primitives.Receipt.Receipt = if (rt.receipt_index.getByBlockHash(hash)) |mem|
             mem
@@ -202,7 +202,7 @@ pub fn serveReceipts69(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntim
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var blocks = std.ArrayListUnmanaged([]const []const u8).empty;
+    var blocks = std.ArrayList([]const []const u8).empty;
     for (req.hashes[0..@min(req.hashes.len, max_bodies_served)]) |hash| {
         const receipts: []const primitives.Receipt.Receipt = if (rt.receipt_index.getByBlockHash(hash)) |mem|
             mem
@@ -229,7 +229,7 @@ const max_pooled_served: usize = 256;
 const max_pooled_response_bytes: usize = 2 * 1024 * 1024;
 
 pub fn servePooled(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, req: eth68.GetPooledTransactions) ![]u8 {
-    var found = std.ArrayListUnmanaged([]const u8).empty;
+    var found = std.ArrayList([]const u8).empty;
     defer found.deinit(allocator);
     var total_bytes: usize = 0;
     const cap = @min(req.hashes.len, max_pooled_served);

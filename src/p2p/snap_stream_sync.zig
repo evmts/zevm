@@ -392,13 +392,13 @@ const StreamSyncer = struct {
         self.setPhase(.trie_build);
         const local_root: [32]u8 = blk: {
             if (try snap_disk_heal.loadTrieBuiltRoot(self.allocator, self.host.node.kv)) |saved_root| {
-                log.info(.p2p, "snap_trie_resumed source=meta_checkpoint_v2", .{});
+                log.info(.p2p, "snap_trie_resumed source=meta_checkpoint_v3", .{});
                 break :blk saved_root;
             }
             var build_res = if (self.options.parallel_workers > 1)
                 try snap_parallel_trie.buildParallelNative(self.allocator, self.host.node.kv, self.host.kv)
             else
-                snap_parallel_trie.BuildResult{ .root = try self.host.node.snap_sink.buildLocalTries() };
+                try self.host.node.snap_sink.buildForHealing();
             defer build_res.deinit(self.allocator);
             log.info(.p2p, "snap_trie_built missing_storage={} missing_codes={}", .{
                 build_res.missing_storage.len,
@@ -499,7 +499,6 @@ pub fn syncIntoFullNode(allocator: std.mem.Allocator, svc: *service_mod.Service,
     syncer.setPhase(.adopting);
     const final_p = syncer.currentPivot();
     try stream_client.adoptPivotWithAncestors(allocator, &syncer.client, svc, host, final_p, options.ancestor_headers);
-    try snap_disk_heal.clearPersistedHealState(host.node.kv);
     syncer.setPhase(.synced);
 
     const rep = Report{

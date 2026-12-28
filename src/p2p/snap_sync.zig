@@ -261,7 +261,7 @@ pub const Syncer = struct {
     }
 
     fn downloadStorage(self: *Syncer, pivot: snap_fetch.Pivot, account_hash: [32]u8, continuing: bool) !Step {
-        var batch = std.ArrayListUnmanaged([32]u8).empty;
+        var batch = std.ArrayList([32]u8).empty;
         defer batch.deinit(self.allocator);
         try batch.append(self.allocator, account_hash);
         const origin: ?[32]u8 = if (continuing) self.storage_cursor.?.next else null;
@@ -299,7 +299,7 @@ pub const Syncer = struct {
     }
 
     fn fetchCodes(self: *Syncer, from: usize) !Step {
-        var wanted = std.ArrayListUnmanaged([32]u8).empty;
+        var wanted = std.ArrayList([32]u8).empty;
         defer wanted.deinit(self.allocator);
         try snap_tasks.collectMissingCodes(self.allocator, &self.store, from, self.options.code_batch, &wanted);
         std.debug.assert(wanted.items.len > 0);

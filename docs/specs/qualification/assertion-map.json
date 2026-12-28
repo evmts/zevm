@@ -1,6 +1,6 @@
 {
   "schemaVersion": "zevm-release-qualification-map.v1",
-  "updated": "2026-05-03",
+  "updated": "2026-12-27",
   "prdSource": "docs/specs/prd.md#35-release-qualification-and-verification-acceptance-criteria",
   "records": [
     {
@@ -17,7 +17,7 @@
       "surfaceSection": "PRD 3.4",
       "surfaceCategory": "release-asset",
       "assertionType": "release-asset-validation",
-      "assertionIdentifier": "src/release_metadata.zig:release tuple generator emits valid json",
+      "assertionIdentifier": "src/release_metadata.zig:release tuple generator emits valid json; generated release metadata rejects individually valid but mismatched pins and checkpoints",
       "expectedContractOutcome": "release-tuple.json has the required URL-bound identifier, schema version, exact field set, pin tuple values, and commit identifier equality.",
       "coverageStatus": "covered"
     },
@@ -26,8 +26,8 @@
       "surfaceSection": "PRD 3.4, 5.5",
       "surfaceCategory": "release-asset",
       "assertionType": "release-asset-validation",
-      "assertionIdentifier": "src/release_metadata.zig:light default checkpoints generator emits valid json",
-      "expectedContractOutcome": "light-default-checkpoints.json has the required URL-bound identifier, schema version, exact field set, and 32-byte checkpoint defaults for mainnet, sepolia, and holesky.",
+      "assertionIdentifier": "src/release_metadata.zig:light default checkpoints generator emits valid json; generated release metadata rejects individually valid but mismatched pins and checkpoints",
+      "expectedContractOutcome": "light-default-checkpoints.json has the required URL-bound identifier, schema version, exact field set, and 32-byte checkpoint defaults for mainnet, sepolia, holesky, and hoodi.",
       "coverageStatus": "covered"
     },
     {
@@ -35,7 +35,7 @@
       "surfaceSection": "PRD 3.4",
       "surfaceCategory": "release-asset",
       "assertionType": "release-asset-validation",
-      "assertionIdentifier": "src/release_metadata.zig:asset name validator catches missing and duplicate required assets",
+      "assertionIdentifier": "src/release_metadata.zig:asset name validator catches missing and duplicate required assets; asset validation counts exact names in every order including near misses",
       "expectedContractOutcome": "A metadata-backed release identifier is valid only when release-tuple.json and light-default-checkpoints.json are both present exactly once.",
       "coverageStatus": "covered"
     },

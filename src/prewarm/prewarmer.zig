@@ -11,6 +11,9 @@ const primitives = @import("primitives");
 const tx_encoding = @import("../transaction_encoding.zig");
 const kv_mod = @import("../platform/kv.zig");
 const executor_mod = @import("../platform/executor.zig");
+const flat_codec = @import("../flat/codec.zig");
+const path_key = @import("../pathtrie/path_key.zig");
+const node_codec = @import("../pathtrie/node_codec.zig");
 
 pub const SlotHint = struct {
     address: [20]u8,
@@ -51,9 +54,9 @@ pub fn extractBlockHints(
     var seen_slots = std.AutoHashMapUnmanaged(SlotHint, void).empty;
     defer seen_slots.deinit(allocator);
 
-    var addrs = std.ArrayListUnmanaged([20]u8).empty;
+    var addrs = std.ArrayList([20]u8).empty;
     errdefer addrs.deinit(allocator);
-    var slots = std.ArrayListUnmanaged(SlotHint).empty;
+    var slots = std.ArrayList(SlotHint).empty;
     errdefer slots.deinit(allocator);
 
     try addUniqueAddr(allocator, &seen_addrs, &addrs, block.header.beneficiary.bytes);
@@ -94,9 +97,9 @@ pub fn extractPreparedHints(
     var seen_slots = std.AutoHashMapUnmanaged(SlotHint, void).empty;
     defer seen_slots.deinit(allocator);
 
-    var addrs = std.ArrayListUnmanaged([20]u8).empty;
+    var addrs = std.ArrayList([20]u8).empty;
     errdefer addrs.deinit(allocator);
-    var slots = std.ArrayListUnmanaged(SlotHint).empty;
+    var slots = std.ArrayList(SlotHint).empty;
     errdefer slots.deinit(allocator);
 
     try addUniqueAddr(allocator, &seen_addrs, &addrs, block.header.beneficiary.bytes);
@@ -121,9 +124,9 @@ pub fn extractPreparedHints(
 fn addEnvelopeHints(
     allocator: std.mem.Allocator,
     seen_addrs: *std.AutoHashMapUnmanaged([20]u8, void),
-    addrs: *std.ArrayListUnmanaged([20]u8),
+    addrs: *std.ArrayList([20]u8),
     seen_slots: *std.AutoHashMapUnmanaged(SlotHint, void),
-    slots: *std.ArrayListUnmanaged(SlotHint),
+    slots: *std.ArrayList(SlotHint),
     decoded: tx_encoding.DecodedEnvelope,
 ) !void {
     switch (decoded) {
@@ -155,7 +158,7 @@ fn addEnvelopeHints(
 fn addUniqueAddr(
     allocator: std.mem.Allocator,
     seen: *std.AutoHashMapUnmanaged([20]u8, void),
-    out: *std.ArrayListUnmanaged([20]u8),
+    out: *std.ArrayList([20]u8),
     addr: [20]u8,
 ) !void {
     const gop = try seen.getOrPut(allocator, addr);
@@ -165,9 +168,9 @@ fn addUniqueAddr(
 fn addAccessListHints(
     allocator: std.mem.Allocator,
     seen_addrs: *std.AutoHashMapUnmanaged([20]u8, void),
-    addrs: *std.ArrayListUnmanaged([20]u8),
+    addrs: *std.ArrayList([20]u8),
     seen_slots: *std.AutoHashMapUnmanaged(SlotHint, void),
-    slots: *std.ArrayListUnmanaged(SlotHint),
+    slots: *std.ArrayList(SlotHint),
     access_list: []const primitives.Transaction.AccessListItem,
 ) !void {
     for (access_list) |item| {
@@ -195,23 +198,132 @@ const PrefetchJob = struct {
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.allocator);
 
+        var acct_hashes = std.ArrayList([32]u8).empty;
+        defer acct_hashes.deinit(self.allocator);
+        acct_hashes.ensureTotalCapacity(self.allocator, self.addresses.len) catch {};
+
+        // Phase 1: Prefetch accounts, contract bytecodes, and access-list storage slots
+        // for the sequential EVM execution thread.
         for (self.addresses) |addr| {
             if (self.cancelled.load(.acquire)) return;
-            var ah: [32]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(&addr, &ah, .{});
-            _ = self.kv.get(.accounts, &ah, &scratch, self.allocator) catch return;
+            const ah = primitives.Hash.keccak256(&addr);
+            acct_hashes.append(self.allocator, ah) catch {};
+            scratch.clearRetainingCapacity();
+            const found = self.kv.get(.accounts, &ah, &scratch, self.allocator) catch return;
+            if (found) {
+                if (flat_codec.decodeAccount(scratch.items)) |acct| {
+                    if (!std.mem.eql(u8, &acct.code_hash, &flat_codec.empty_code_hash)) {
+                        if (self.cancelled.load(.acquire)) return;
+                        scratch.clearRetainingCapacity();
+                        _ = self.kv.get(.code, &acct.code_hash, &scratch, self.allocator) catch return;
+                    }
+                } else |_| {}
+            }
         }
+
+        var slot_keys = std.ArrayList([64]u8).empty;
+        defer slot_keys.deinit(self.allocator);
+        slot_keys.ensureTotalCapacity(self.allocator, self.slots.len) catch {};
         for (self.slots) |s| {
             if (self.cancelled.load(.acquire)) return;
             var sk: [64]u8 = undefined;
-            std.crypto.hash.sha3.Keccak256.hash(&s.address, sk[0..32], .{});
+            sk[0..32].* = primitives.Hash.keccak256(&s.address);
             var be: [32]u8 = undefined;
             std.mem.writeInt(u256, &be, s.slot, .big);
-            std.crypto.hash.sha3.Keccak256.hash(&be, sk[32..64], .{});
+            sk[32..64].* = primitives.Hash.keccak256(&be);
+            slot_keys.append(self.allocator, sk) catch {};
+            scratch.clearRetainingCapacity();
             _ = self.kv.get(.storage, &sk, &scratch, self.allocator) catch return;
+        }
+
+        // Phase 2: While sequential EVM execution runs on the main thread, walk
+        // read-only HalfPath `.trie_accounts` and `.trie_storage` paths so cold
+        // deep SSTable blocks are resident in `BlockCache` before merkleization.
+        if (acct_hashes.items.len > 0) {
+            if (self.cancelled.load(.acquire)) return;
+            var root_buf = std.ArrayList(u8).empty;
+            defer root_buf.deinit(self.allocator);
+            const root_pk = path_key.encodePath(&.{});
+            const has_root = self.kv.get(.trie_accounts, root_pk.slice(), &root_buf, self.allocator) catch false;
+            if (has_root) {
+                for (acct_hashes.items) |ah| {
+                    if (self.cancelled.load(.acquire)) return;
+                    prefetchAccountTriePath(
+                        self.allocator,
+                        self.kv,
+                        root_buf.items,
+                        ah,
+                        &scratch,
+                        self.cancelled,
+                    );
+                }
+            }
+        }
+        for (slot_keys.items) |sk| {
+            if (self.cancelled.load(.acquire)) return;
+            prefetchStorageTriePath(
+                self.allocator,
+                self.kv,
+                sk[0..32].*,
+                sk[32..64].*,
+                &scratch,
+                self.cancelled,
+            );
         }
     }
 };
+
+fn prefetchAccountTriePath(
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    root_rlp: []const u8,
+    account_hash: [32]u8,
+    scratch: *std.ArrayList(u8),
+    cancelled: *const std.atomic.Value(bool),
+) void {
+    const nibs = path_key.Nibbles.fromHash(account_hash);
+    const first_step = node_codec.nextChildOnPath(root_rlp, &nibs.buf, 0) catch return;
+    var depth: usize = switch (first_step) {
+        .done => return,
+        .descend => |next_depth| next_depth,
+    };
+    while (depth < path_key.max_nibbles) {
+        if (cancelled.load(.acquire)) return;
+        const pk = path_key.encodePath(nibs.buf[0..depth]);
+        scratch.clearRetainingCapacity();
+        const found = kv.get(.trie_accounts, pk.slice(), scratch, allocator) catch return;
+        if (!found) return;
+        const step = node_codec.nextChildOnPath(scratch.items, &nibs.buf, depth) catch return;
+        switch (step) {
+            .done => return,
+            .descend => |next_depth| depth = next_depth,
+        }
+    }
+}
+
+fn prefetchStorageTriePath(
+    allocator: std.mem.Allocator,
+    kv: kv_mod.KvBackend,
+    account_hash: [32]u8,
+    slot_hash: [32]u8,
+    scratch: *std.ArrayList(u8),
+    cancelled: *const std.atomic.Value(bool),
+) void {
+    const nibs = path_key.Nibbles.fromHash(slot_hash);
+    var depth: usize = 0;
+    while (depth < path_key.max_nibbles) {
+        if (cancelled.load(.acquire)) return;
+        const sk = path_key.encodeStoragePath(account_hash, nibs.buf[0..depth]);
+        scratch.clearRetainingCapacity();
+        const found = kv.get(.trie_storage, sk.slice(), scratch, allocator) catch return;
+        if (!found) return;
+        const step = node_codec.nextChildOnPath(scratch.items, &nibs.buf, depth) catch return;
+        switch (step) {
+            .done => return,
+            .descend => |next_depth| depth = next_depth,
+        }
+    }
+}
 
 /// Coordinates advisory prewarming jobs for one block execution.
 pub const Prewarmer = struct {
@@ -219,7 +331,7 @@ pub const Prewarmer = struct {
     kv: kv_mod.KvBackend,
     exec: executor_mod.Executor,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    jobs: std.ArrayListUnmanaged(PrefetchJob) = .empty,
+    jobs: std.ArrayList(PrefetchJob) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, exec: executor_mod.Executor) Prewarmer {
         return .{ .allocator = allocator, .kv = kv, .exec = exec };
@@ -370,4 +482,174 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
     try std.testing.expectEqual(@as(usize, 1), hints.slots.len);
     try std.testing.expectEqualSlices(u8, &al_addr.bytes, &hints.slots[0].address);
     try std.testing.expectEqual(@as(u256, 0x2a), hints.slots[0].slot);
+}
+
+test "Prewarmer prefetches contract bytecode and walks HalfPath account and storage tries" {
+    const allocator = std.testing.allocator;
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+
+    const CountingKv = struct {
+        inner: kv_mod.KvBackend,
+        reads: [kv_mod.Column.count]usize = @as([kv_mod.Column.count]usize, @splat(0)),
+
+        const vtable = kv_mod.KvBackend.VTable{
+            .get = getFn,
+            .write = writeFn,
+            .iterate = iterateFn,
+            .deleteRange = deleteRangeFn,
+            .setCacheBudget = setCacheBudgetFn,
+        };
+
+        fn backend(self: *@This()) kv_mod.KvBackend {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        fn getFn(
+            ptr: *anyopaque,
+            col: kv_mod.Column,
+            key: []const u8,
+            out: *std.ArrayList(u8),
+            alloc: std.mem.Allocator,
+        ) kv_mod.Error!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads[@backingInt(col)] += 1;
+            return self.inner.get(col, key, out, alloc);
+        }
+
+        fn writeFn(ptr: *anyopaque, ops: []const kv_mod.Op, durable: bool) kv_mod.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.write(ops, durable);
+        }
+
+        fn iterateFn(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            col: kv_mod.Column,
+            start: []const u8,
+        ) kv_mod.Error!kv_mod.Iterator {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.iterate(alloc, col, start);
+        }
+
+        fn deleteRangeFn(
+            ptr: *anyopaque,
+            col: kv_mod.Column,
+            start: []const u8,
+            end: []const u8,
+        ) kv_mod.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.deleteRange(col, start, end);
+        }
+
+        fn setCacheBudgetFn(ptr: *anyopaque, col: kv_mod.Column, bytes: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.inner.setCacheBudget(col, bytes);
+        }
+    };
+
+    const RunNowExec = struct {
+        const vtable = executor_mod.Executor.VTable{
+            .parallelism = parallelismFn,
+            .runBatch = runBatchFn,
+            .spawnAdvisory = spawnAdvisoryFn,
+            .drain = drainFn,
+        };
+        fn executor() executor_mod.Executor {
+            return .{ .ptr = undefined, .vtable = &vtable };
+        }
+        fn parallelismFn(_: *anyopaque) u32 {
+            return 2;
+        }
+        fn runBatchFn(_: *anyopaque, tasks: []const executor_mod.Task) void {
+            for (tasks) |t| t.run(t.ctx);
+        }
+        fn spawnAdvisoryFn(_: *anyopaque, task: executor_mod.Task) bool {
+            task.run(task.ctx);
+            return true;
+        }
+        fn drainFn(_: *anyopaque) void {}
+    };
+
+    const addr = @as([20]u8, @splat(0xaa));
+    var ah: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&addr, &ah, .{});
+    const code_bytes = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xf3 };
+    var code_hash: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&code_bytes, &code_hash, .{});
+
+    var acct_buf: [flat_codec.max_account_rlp_len]u8 = undefined;
+    const acct_rlp = flat_codec.encodeSlimAccount(&acct_buf, .{
+        .nonce = 3,
+        .balance = 1000,
+        .code_hash = code_hash,
+    });
+
+    // Build a 2-level branch -> leaf account trie and storage trie along `ah` and `sh`.
+    const acct_nibs = path_key.Nibbles.fromHash(ah);
+    var leaf_val = @as([40]u8, @splat(0x42));
+    const acct_leaf = node_codec.Node{ .leaf = .{
+        .suffix = path_key.Nibbles.fromSlice(acct_nibs.buf[1..]),
+        .value = &leaf_val,
+    } };
+    const acct_leaf_rlp = try node_codec.encodeNode(allocator, &acct_leaf);
+    defer allocator.free(acct_leaf_rlp);
+
+    var acct_root = node_codec.Node{ .branch = .{} };
+    acct_root.branch.children[acct_nibs.buf[0]] = node_codec.ChildRef.fromNodeRlp(acct_leaf_rlp);
+    acct_root.branch.children[(acct_nibs.buf[0] + 1) % 16] = .{ .hash = @as([32]u8, @splat(0x11)) };
+    const acct_root_rlp = try node_codec.encodeNode(allocator, &acct_root);
+    defer allocator.free(acct_root_rlp);
+
+    var slot_be: [32]u8 = @as([32]u8, @splat(0));
+    slot_be[31] = 7;
+    var sh: [32]u8 = undefined;
+    std.crypto.hash.sha3.Keccak256.hash(&slot_be, &sh, .{});
+    const slot_nibs = path_key.Nibbles.fromHash(sh);
+    const stor_leaf = node_codec.Node{ .leaf = .{
+        .suffix = path_key.Nibbles.fromSlice(slot_nibs.buf[1..]),
+        .value = &leaf_val,
+    } };
+    const stor_leaf_rlp = try node_codec.encodeNode(allocator, &stor_leaf);
+    defer allocator.free(stor_leaf_rlp);
+
+    var stor_root = node_codec.Node{ .branch = .{} };
+    stor_root.branch.children[slot_nibs.buf[0]] = node_codec.ChildRef.fromNodeRlp(stor_leaf_rlp);
+    stor_root.branch.children[(slot_nibs.buf[0] + 1) % 16] = .{ .hash = @as([32]u8, @splat(0x22)) };
+    const stor_root_rlp = try node_codec.encodeNode(allocator, &stor_root);
+    defer allocator.free(stor_root_rlp);
+
+    const root_pk = path_key.encodePath(&.{});
+    const child_pk = path_key.encodePath(acct_nibs.buf[0..1]);
+    const stor_root_sk = path_key.encodeStoragePath(ah, &.{});
+    const stor_child_sk = path_key.encodeStoragePath(ah, slot_nibs.buf[0..1]);
+
+    const ops = [_]kv_mod.Op{
+        .{ .column = .accounts, .key = &ah, .value = acct_rlp },
+        .{ .column = .code, .key = &code_hash, .value = &code_bytes },
+        .{ .column = .trie_accounts, .key = root_pk.slice(), .value = acct_root_rlp },
+        .{ .column = .trie_accounts, .key = child_pk.slice(), .value = acct_leaf_rlp },
+        .{ .column = .trie_storage, .key = stor_root_sk.slice(), .value = stor_root_rlp },
+        .{ .column = .trie_storage, .key = stor_child_sk.slice(), .value = stor_leaf_rlp },
+    };
+    try mem.backend().write(&ops, false);
+
+    var counting = CountingKv{ .inner = mem.backend() };
+    var pw = Prewarmer.init(allocator, counting.backend(), RunNowExec.executor());
+    defer pw.deinit();
+
+    const spawned = try pw.start(.{
+        .addresses = &.{addr},
+        .slots = &.{.{ .address = addr, .slot = 7 }},
+    });
+    try std.testing.expectEqual(@as(usize, 1), spawned);
+    pw.cancelAndDrain();
+
+    try std.testing.expectEqual(@as(usize, 1), counting.reads[@backingInt(kv_mod.Column.accounts)]);
+    try std.testing.expectEqual(@as(usize, 1), counting.reads[@backingInt(kv_mod.Column.code)]);
+    try std.testing.expectEqual(@as(usize, 1), counting.reads[@backingInt(kv_mod.Column.storage)]);
+    // root + depth-1 child leaf
+    try std.testing.expectEqual(@as(usize, 2), counting.reads[@backingInt(kv_mod.Column.trie_accounts)]);
+    // storage root + depth-1 child leaf
+    try std.testing.expectEqual(@as(usize, 2), counting.reads[@backingInt(kv_mod.Column.trie_storage)]);
 }

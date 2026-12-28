@@ -181,11 +181,11 @@ pub fn runReadCache(allocator: std.mem.Allocator, input: []const u8) !void {
             4 => _ = code_cache.get(h),
             5 => {
                 cache.clear();
-                try std.testing.expectEqual(@as(usize, 0), cache.accounts.map.count());
+                try std.testing.expectEqual(@as(usize, 0), cache.accounts.count());
             },
             else => unreachable,
         }
-        try std.testing.expect(cache.accounts.map.count() <= cache.accounts.max_entries);
+        try std.testing.expect(cache.accounts.count() <= cache.accounts.max_entries);
     }
 }
 
@@ -257,7 +257,7 @@ pub fn runLayerTreeAndHistoryModel(allocator: std.mem.Allocator, input: []const 
     });
     defer db.deinit();
 
-    var nodes = std.ArrayListUnmanaged(ForkNode).empty;
+    var nodes = std.ArrayList(ForkNode).empty;
     defer nodes.deinit(allocator);
     try nodes.append(allocator, .{
         .parent_idx = null,

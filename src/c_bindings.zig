@@ -25,7 +25,7 @@ const consensus_verifier = @import("consensus_verifier.zig");
 const light_proof = @import("light_proof.zig");
 
 // Must equal `.version` in build.zig.zon and npm/zevm/package.json; verify-release.cjs and npm-smoke enforce it.
-const ZEVM_VERSION: [:0]const u8 = "0.2.0";
+const ZEVM_VERSION: [:0]const u8 = "0.3.0";
 const ZEVM_ABI_VERSION: u32 = 1;
 
 const ZEVM_OK: c_int = 0;

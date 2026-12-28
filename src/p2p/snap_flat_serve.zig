@@ -121,7 +121,7 @@ fn provePath(
     kv: kv_mod.KvBackend,
     account: ?[32]u8,
     key: [32]u8,
-    out: *std.ArrayListUnmanaged([]const u8),
+    out: *std.ArrayList([]const u8),
 ) !void {
     const nibbles = path_key.Nibbles.fromHash(key);
     var buf: std.ArrayList(u8) = .empty;
@@ -157,7 +157,7 @@ fn boundaryProof(
     origin: [32]u8,
     last: ?[32]u8,
 ) ![]const []const u8 {
-    var proof = std.ArrayListUnmanaged([]const u8).empty;
+    var proof = std.ArrayList([]const u8).empty;
     try provePath(arena, kv, account, origin, &proof);
     if (last) |key| try provePath(arena, kv, account, key, &proof);
     return proof.items;
@@ -167,7 +167,7 @@ fn accountRange(allocator: std.mem.Allocator, source: ?Source, req: snap_message
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var entries = std.ArrayListUnmanaged(snap_messages.AccountEntry).empty;
+    var entries = std.ArrayList(snap_messages.AccountEntry).empty;
     var proof: []const []const u8 = &.{};
     const live: ?Source = if (source) |candidate| candidate.at(req.root) else null;
     if (live) |src| {
@@ -208,7 +208,7 @@ fn collectSlots(
     kv: kv_mod.KvBackend,
     window: SlotWindow,
     size: *u64,
-    slots: *std.ArrayListUnmanaged(snap_messages.SlotEntry),
+    slots: *std.ArrayList(snap_messages.SlotEntry),
 ) !bool {
     const start = flat_keys.storageKey(window.account_hash, window.origin);
     const it = try kv.iterate(allocator, .storage, &start);
@@ -233,7 +233,7 @@ fn storageRanges(allocator: std.mem.Allocator, source: ?Source, req: snap_messag
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var lists = std.ArrayListUnmanaged([]const snap_messages.SlotEntry).empty;
+    var lists = std.ArrayList([]const snap_messages.SlotEntry).empty;
     var proof: []const []const u8 = &.{};
     var size: u64 = 0;
     const budget = budgetOf(req.response_bytes);
@@ -247,7 +247,7 @@ fn storageRanges(allocator: std.mem.Allocator, source: ?Source, req: snap_messag
         // Origin and limit apply to the first account only.
         const origin = if (position == 0) req.origin orelse zero_hash else zero_hash;
         const limit = if (position == 0) req.limit orelse max_hash else max_hash;
-        var slots = std.ArrayListUnmanaged(snap_messages.SlotEntry).empty;
+        var slots = std.ArrayList(snap_messages.SlotEntry).empty;
         const window = SlotWindow{ .account_hash = account_hash, .origin = origin, .limit = limit, .budget = budget };
         const exhausted = try collectSlots(allocator, arena, kv, window, &size, &slots);
         try lists.append(arena, slots.items);
@@ -266,7 +266,7 @@ fn byteCodes(allocator: std.mem.Allocator, source: ?Source, req: snap_messages.G
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var codes = std.ArrayListUnmanaged([]const u8).empty;
+    var codes = std.ArrayList([]const u8).empty;
     var buf: std.ArrayList(u8) = .empty;
     var size: u64 = 0;
     const hashes = if (source != null) req.hashes else &.{};
@@ -288,7 +288,7 @@ fn trieNodes(allocator: std.mem.Allocator, source: ?Source, req: snap_messages.G
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var nodes = std.ArrayListUnmanaged([]const u8).empty;
+    var nodes = std.ArrayList([]const u8).empty;
     var buf: std.ArrayList(u8) = .empty;
     var size: u64 = 0;
     const budget = budgetOf(req.response_bytes);

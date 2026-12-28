@@ -11,7 +11,7 @@
 
 FROM alpine:3.23 AS builder
 ARG TARGETARCH
-ARG ZIG_VERSION=0.15.2
+ARG ZIG_VERSION=0.17.1
 
 RUN apk add --no-cache bash build-base ca-certificates cargo curl git linux-headers perl rust xz
 RUN set -eu; \

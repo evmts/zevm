@@ -91,7 +91,7 @@ zevm --host 127.0.0.1 --port 8545 \
 ```
 - Supports `--chain-id`, `--genesis <path>`, `--chain-rlp <path>`, `--mining <auto|manual|interval>`, `--block-time <sec>`, `--fork-follow`, and `--execution-apis` (loopback only).
 - Loopback dev servers **without** `--engine-port` expose `anvil_*`, `hardhat_*`, `evm_*`, `tevm_*`, and mutating `zevm_*` (`zevm_setTelemetry`, `zevm_resetTelemetry`). Loopback listeners always expose the 6 read-only `zevm_*` observability RPCs (`zevm_telemetry`, `zevm_chromeTrace`, `zevm_otelTrace`, `zevm_storageStats`, `zevm_syncStatus`, `zevm_shadowDiffStatus`), while non-loopback listeners (`--host 0.0.0.0`) strictly disable both dev mutators and telemetry RPCs (use `--metrics-port` on loopback instead).
-- **Post-launch verification**: `eth_chainId` + `web3_clientVersion` (`zevm/0.2.0`).
+- **Post-launch verification**: `eth_chainId` + `web3_clientVersion` (`zevm/0.3.0`).
 
 ### Trustless Light Client (Helios-style Beacon Sync + MPT Proofs)
 ```bash

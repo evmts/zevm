@@ -100,7 +100,7 @@ pub const Chain = struct {
 pub const Workload = struct {
     arena: std.heap.ArenaAllocator,
     seed: u64,
-    codes: [@typeInfo(Contract).@"enum".fields.len][]const u8,
+    codes: [std.enums.values(Contract).len][]const u8,
     chains: []const Chain,
     tx_count: usize,
 
@@ -245,7 +245,7 @@ fn generateBlock(gen: *Generator, number: u64, first: bool, ts0: u64, txs_per_bl
     const meta = try gen.arena.alloc(TxMeta, txs_per_block);
     var gas_used: u64 = 0;
     var blob_txs: usize = 0;
-    const all_kinds = @typeInfo(Kind).@"enum".fields.len;
+    const all_kinds = std.enums.values(Kind).len;
     for (0..txs_per_block) |ti| {
         var kind: Kind = if (first and ti < all_kinds)
             @fromBackingInt(ti)

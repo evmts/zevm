@@ -37,7 +37,7 @@ flowchart TD
 
 `src/evm_backend.zig` abstracts EVM execution behind a typed backend interface, defaulting to the full **Guillotine** performance EVM (`.deps/guillotine`) on 64-bit native targets and `guillotine_mini` on WASM/32-bit targets. This seam enables differential verification against reference interpreters and keeps `src/tx_processor.zig` decoupled from interpreter internals. See [[Execution-Engine]] and [[Formal-Verification-and-Fuzzing]].
 
-## Zig 0.15.2 Ownership Rules
+## Zig 0.17.1 Ownership Rules
 
 - Explicit `std.mem.Allocator` parameters on every allocating function (`CLAUDE.md`).
 - Owning structs release all resources in `deinit` and guard partial initialization with `errdefer`.

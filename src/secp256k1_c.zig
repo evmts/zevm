@@ -129,7 +129,9 @@ pub fn recoverAddress(
 /// Ethereum address of a 64-byte uncompressed public key.
 pub fn addressFromPubkey(pubkey: *const [64]u8) primitives.Address {
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha3.Keccak256.hash(pubkey, &digest, .{});
+    crypto.keccak_asm.keccak256(pubkey, &digest) catch {
+        std.crypto.hash.sha3.Keccak256.hash(pubkey, &digest, .{});
+    };
     var address: primitives.Address = undefined;
     @memcpy(&address.bytes, digest[12..32]);
     return address;

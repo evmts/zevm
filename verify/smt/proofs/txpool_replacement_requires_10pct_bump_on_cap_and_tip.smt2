@@ -11,12 +11,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/txpool.zig:719 (bumpedFee)
+;; --- src/txpool.zig:732 (bumpedFee)
 ;;   | fn bumpedFee(fee: u256, percent: u256) u256 {
 ;;   |     const scaled = std.math.mul(u256, fee, 100 + percent) catch return std.math.maxInt(u256);
 ;;   |     return scaled / 100;
 ;;   | }
-;; --- src/txpool.zig:768 (isPriceReplacement)
+;; --- src/txpool.zig:786 (isPriceReplacement)
 ;;   | fn isPriceReplacement(existing: PooledTransaction, replacement: PooledTransaction) bool {
 ;;   |     const is_blob = isBlobTransaction(existing);
 ;;   |     if (is_blob != isBlobTransaction(replacement)) return false;

@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/flat/history.zig:133 (computeHistoryFloor)
+;; --- src/flat/history.zig:294 (computeHistoryFloor)
 ;;   | pub fn computeHistoryFloor(current_floor: u64, retention: ?u64, persisted_block: u64) u64 {
 ;;   |     const ret = retention orelse return current_floor;
 ;;   |     const candidate = if (ret == 0)
@@ -18,7 +18,7 @@
 ;;   |         current_floor;
 ;;   |     return @max(current_floor, candidate);
 ;;   | }
-;; --- src/flat/history.zig:367 (historyCovers)
+;; --- src/flat/history.zig:543 (historyCovers)
 ;;   | pub fn historyCovers(db: *const flat_db.FlatDb, block_number: u64) bool {
 ;;   |     return block_number >= db.history_floor;
 ;;   | }

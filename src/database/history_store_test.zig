@@ -60,7 +60,7 @@ const Harness = struct {
     allocator: std.mem.Allocator,
     store: *disk_store.DiskStore,
     /// `states.items[n]` is the state when the head was last `n`; null when unrecorded.
-    states: std.ArrayListUnmanaged(?Snapshot) = .empty,
+    states: std.ArrayList(?Snapshot) = .empty,
     live: Snapshot = .{},
     commits: u64 = 0,
 

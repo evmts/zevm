@@ -139,7 +139,7 @@ fn runAllParity(
 const Timing = struct {
     allocator: std.mem.Allocator,
     runner: *harness.Runner,
-    groups: std.ArrayListUnmanaged(report.TimingGroup) = .empty,
+    groups: std.ArrayList(report.TimingGroup) = .empty,
 
     fn add(
         self: *Timing,

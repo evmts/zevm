@@ -874,10 +874,18 @@ def run_solver(solver_cmd: List[str], smt2: str, timeout_s: int = 30) -> Tuple[s
     dt = time.monotonic() - t0
     out = proc.stdout.strip()
     err = proc.stderr.strip()
-    first = out.splitlines()[0].strip() if out else ""
-    if proc.returncode != 0 and first not in ("sat", "unsat", "unknown"):
-        raise RuntimeError(f"Solver {solver_cmd} failed (rc={proc.returncode}): {err or out}")
-    return first, dt, out
+    if proc.returncode != 0 or out not in ("sat", "unsat", "unknown"):
+        raise RuntimeError(f"Solver {solver_cmd} failed (rc={proc.returncode}): {err} {out}")
+    return out, dt, out
+
+
+def counterexample(solver_cmd: List[str], query: str) -> str:
+    """Diagnostics for a failed equivalence proof only. Never used to accept a pair."""
+    proc = subprocess.run(solver_cmd, input=query + "(get-model)\n", text=True,
+                          capture_output=True, timeout=30)
+    if proc.returncode != 0 or not proc.stdout.startswith("sat\n"):
+        return f"model unavailable (rc={proc.returncode}): {proc.stderr} {proc.stdout}"
+    return proc.stdout
 
 
 def verify_pair(
@@ -925,7 +933,6 @@ def verify_pair(
         *common_lines,
         f"(assert (not (= {ref_ret} {fast_ret})))",
         "(check-sat)",
-        "(get-model)",
     ]) + "\n"
 
     if dump_dir is not None:
@@ -934,6 +941,8 @@ def verify_pair(
 
     res, dt_eq, raw_out = run_solver(solver_cmd, equiv_smt)
     if res != "unsat":
+        if res == "sat":
+            raw_out = counterexample(solver_cmd, equiv_smt)
         return False, f"EQUIV FAILED ({res} in {dt_eq:.2f}s):\n{raw_out[:600]}"
 
     dt_ub = 0.0
