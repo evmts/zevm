@@ -2256,9 +2256,10 @@ fn expectTransferLog(log: primitives.EventLog.EventLog, to: primitives.Address, 
 }
 
 test "Amsterdam value transfers emit the EIP-7708 log on every built-in backend" {
-    const Case = struct { fork: primitives.Hardfork, to: primitives.Address, value: u256, logs: usize };
+    const Case = struct { fork: primitives.Hardfork, to: primitives.Address, value: u256, logs: usize, gas: u64 = 21_000 };
     const cases = [_]Case{
-        .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 500, .logs = 1 },
+        // Creating the recipient also pays for 120 bytes of state (EIP-8037).
+        .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 500, .logs = 1, .gas = 21_000 + 120 * 1_530 },
         .{ .fork = .AMSTERDAM, .to = r1_recipient, .value = 0, .logs = 0 },
         .{ .fork = .AMSTERDAM, .to = r1_sender, .value = 500, .logs = 0 },
         .{ .fork = .OSAKA, .to = r1_recipient, .value = 500, .logs = 0 },
@@ -2267,17 +2268,17 @@ test "Amsterdam value transfers emit the EIP-7708 log on every built-in backend"
         for (cases) |case| {
             var sm = try state_manager.StateManager.init(std.testing.allocator, null);
             defer sm.deinit();
-            const tx = makeLegacyTx(.{ .to = case.to, .value = case.value, .data = &.{}, .gas_limit = 21_000, .gas_price = 1, .nonce = 0 });
+            const tx = makeLegacyTx(.{ .to = case.to, .value = case.value, .data = &.{}, .gas_limit = case.gas, .gas_price = 1, .nonce = 0 });
             var receipt = try processOnBackend(&sm, backend, case.fork, tx, &.{});
             defer receipt.deinit(std.testing.allocator);
 
             try std.testing.expect(receipt.status.?.success);
-            try std.testing.expectEqual(@as(u256, 21_000), receipt.gas_used);
+            try std.testing.expectEqual(@as(u256, case.gas), receipt.gas_used);
             try std.testing.expectEqual(case.logs, receipt.logs.len);
             const bloom = tx_processor.computeLogsBloom(receipt.logs);
             try std.testing.expectEqualSlices(u8, &bloom, &receipt.logs_bloom);
             const sent = if (case.to.equals(r1_sender)) 0 else case.value;
-            try std.testing.expectEqual(r1_sender_balance - 21_000 - sent, try sm.getBalance(r1_sender));
+            try std.testing.expectEqual(r1_sender_balance - case.gas - sent, try sm.getBalance(r1_sender));
             if (sent > 0) try std.testing.expectEqual(sent, try sm.getBalance(case.to));
             if (case.logs == 1) {
                 try expectTransferLog(receipt.logs[0], case.to, case.value);
@@ -2297,7 +2298,7 @@ test "Amsterdam value sent to an overridden precompile logs only when the call s
         }
     };
     const target = primitives.Address.fromU256(0x0203);
-    const tx = makeLegacyTx(.{ .to = target, .value = 9, .data = &.{}, .gas_limit = 30_000, .gas_price = 1, .nonce = 0 });
+    const tx = makeLegacyTx(.{ .to = target, .value = 9, .data = &.{}, .gas_limit = 300_000, .gas_price = 1, .nonce = 0 });
     var probe = R1ExternalProbe{ .fail_with_oom = true };
     for ([_]evm_backend.Backend{
         .guillotine_mini,
@@ -2311,7 +2312,8 @@ test "Amsterdam value sent to an overridden precompile logs only when the call s
             var receipt = try processOnBackend(&sm, backend, .AMSTERDAM, tx, &overrides);
             defer receipt.deinit(std.testing.allocator);
             try std.testing.expect(receipt.status.?.success);
-            try std.testing.expectEqual(@as(u256, 21_007), receipt.gas_used);
+            // The transfer creates `target`, which costs 120 bytes of state (EIP-8037).
+            try std.testing.expectEqual(@as(u256, 21_007 + 120 * 1_530), receipt.gas_used);
             try std.testing.expectEqual(@as(u256, 9), try sm.getBalance(target));
             try std.testing.expectEqual(@as(usize, 1), receipt.logs.len);
             try expectTransferLog(receipt.logs[0], target, 9);

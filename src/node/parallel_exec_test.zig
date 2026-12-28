@@ -691,7 +691,7 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
     for (senders, 0..) |sender, i| {
         try appendSignedTx(allocator, &owned_raws, &inputs, sender, &nonces[i], contract, 0, &.{}, 200_000);
         const to = primitives.Address.fromU256(0xE0A00 + i);
-        try appendSignedTx(allocator, &owned_raws, &inputs, sender, &nonces[i], to, 700 + i, &.{}, 21_000);
+        try appendSignedTx(allocator, &owned_raws, &inputs, sender, &nonces[i], to, 700 + i, &.{}, 21_000 + 120 * 1_530);
     }
 
     const cfg = parallel_exec.ParallelConfig{
@@ -756,8 +756,8 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
         &par_receipts,
     )).?;
 
-    // 21000 + 5 (PUSH1, CALLER) + a cold new slot, then a 21000 transfer, per sender.
-    try std.testing.expectEqual(@as(u64, 8 * (21_005 + 12_100 + 64 * 1_530 + 21_000)), seq_gas);
+    // 21000 + 5 (PUSH1, CALLER) + a cold new slot, then a transfer that creates its recipient, per sender.
+    try std.testing.expectEqual(@as(u64, 8 * (21_005 + 12_100 + 64 * 1_530 + 21_000 + 120 * 1_530)), seq_gas);
     try std.testing.expectEqual(seq_gas, par_res.cumulative_gas_used);
     try std.testing.expectEqual(@as(u32, 8), par_res.next_log_index);
     for (seq_receipts.items, par_receipts.items, 0..) |seq, par, i| {

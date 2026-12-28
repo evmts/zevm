@@ -89,8 +89,9 @@ fn validateJwtToken(
         .integer => |n| n,
         else => return false,
     };
-    const drift = @abs(now_seconds - iat);
-    return drift <= @as(u64, @intCast(@max(max_drift_seconds, 0)));
+    // Widen to i128 so `now - iat` cannot overflow for any pair of i64 values.
+    const drift = @abs(@as(i128, now_seconds) - iat);
+    return drift <= @max(max_drift_seconds, 0);
 }
 
 /// Executes a single raw JSON-RPC 2.0 request (object or batch) against
@@ -292,9 +293,18 @@ test "validateJwtBearerWithClock verifies HS256 token against injected ManualClo
         "{\"iat\":1700000000}",
         "{\"iat\":1700000000,\"exp\":1700000060,\"id\":\"beacon-node-1\",\"clv\":\"Lighthouse/v8.0.0-abcdef12/x86_64-linux\"}",
     }) |payload| try expectJwtDrift(secret, header, payload);
+
+    // A signed token with an extreme time is refused; it must not overflow.
+    var clock = platform_clock.ManualClock{ .unix_seconds = 1_700_000_000 };
+    for ([_][]const u8{ "{\"iat\":-9223372036854775808}", "{\"iat\":9223372036854775807}" }) |payload| {
+        const auth = try signJwt(secret, header, payload);
+        defer std.testing.allocator.free(auth);
+        try std.testing.expect(!validateJwtBearerWithClock(auth, secret, clock.clock(), 60));
+    }
 }
 
-fn expectJwtDrift(secret: []const u8, header: []const u8, payload: []const u8) !void {
+/// Returns an `Authorization` header value the caller frees.
+fn signJwt(secret: []const u8, header: []const u8, payload: []const u8) ![]u8 {
     var h_buf: [128]u8 = undefined;
     var p_buf: [256]u8 = undefined;
     const h_b64 = std.base64.url_safe_no_pad.Encoder.encode(&h_buf, header);
@@ -308,7 +318,11 @@ fn expectJwtDrift(secret: []const u8, header: []const u8, payload: []const u8) !
     var s_buf: [64]u8 = undefined;
     const s_b64 = std.base64.url_safe_no_pad.Encoder.encode(&s_buf, &mac);
 
-    const auth = try std.fmt.allocPrint(std.testing.allocator, "Bearer {s}.{s}", .{ signing_input, s_b64 });
+    return std.fmt.allocPrint(std.testing.allocator, "Bearer {s}.{s}", .{ signing_input, s_b64 });
+}
+
+fn expectJwtDrift(secret: []const u8, header: []const u8, payload: []const u8) !void {
+    const auth = try signJwt(secret, header, payload);
     defer std.testing.allocator.free(auth);
 
     var clock = platform_clock.ManualClock{ .unix_seconds = 1_700_000_030 };

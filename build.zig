@@ -1062,7 +1062,12 @@ pub fn build(b: *std.Build) void {
         }
         bench_exe.root_module.addImport("ckzg", modules.ckzg_bindings);
         bench_exe.root_module.addImport("blst", modules.blst_bindings);
-        if (want_lto) bench_exe.lto = .full;
+        if (want_lto) {
+            bench_exe.lto = .full;
+            // A suite that calls no Rust code first needs the Rust archive after
+            // LTO, too late to add Zig's unwinder. Loading it early avoids that.
+            if (target.result.os.tag == .linux) bench_exe.forceUndefinedSymbol("rust_eh_personality");
+        }
         linkRustSupport(bench_exe, target, rust_crypto);
 
         const run_bench = b.addRunArtifact(bench_exe);
@@ -1640,12 +1645,17 @@ fn addSecp256k1Library(
 /// Drops AVX-512 when the build detects the host CPU. LLVM 22 packs Keccak's
 /// 64-bit rotates into AVX-512 vectors, which makes every hash take twice as
 /// long. ZEVM and its dependencies have no hand-written AVX-512 code to lose.
-/// An explicit `-Dcpu` keeps what it names.
+/// A CPU or feature named with `-Dcpu` is kept.
 fn withoutAvx512(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.ResolvedTarget {
     const x86 = std.Target.x86;
-    if (target.result.cpu.arch != .x86_64 or target.query.cpu_model == .explicit) return target;
-    if (!x86.featureSetHas(target.result.cpu.features, .avx512f)) return target;
     var query = target.query;
+    // `-Dcpu=native` counts as detected: a parent build passes its own host target that way.
+    const detected = query.cpu_model == .native or
+        (query.cpu_model == .determined_by_arch_os and query.cpu_arch == null);
+    if (target.result.cpu.arch != .x86_64 or !detected or !query.cpu_features_add.isEmpty()) return target;
+    if (!x86.featureSetHas(target.result.cpu.features, .avx512f)) return target;
+    // Name the model: with a feature removed, Zig writes an unnamed one as `baseline`.
+    query.cpu_model = .native;
     query.cpu_features_sub.addFeature(@backingInt(x86.Feature.avx512f));
     return b.resolveTargetQuery(query);
 }
