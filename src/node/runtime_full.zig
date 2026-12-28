@@ -632,6 +632,9 @@ pub fn commitMinedBlock(
         .total_difficulty = parent_td +| block.header.difficulty,
         .tx_hashes = tx_hashes,
     }, true);
+    // A consensus client sends its blocks again after a crash. Nothing does
+    // that for a mined block, so its state cannot wait in a RAM layer.
+    try host.node.flushHead(true);
     rt.head_block_number = block.header.number;
 }
 

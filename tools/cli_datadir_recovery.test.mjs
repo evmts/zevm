@@ -38,7 +38,7 @@ async function freePort() {
 }
 
 function launch(sandbox, port, chainId) {
-  const args = ["--host", "127.0.0.1", "--port", String(port), "--chain-id", String(chainId), "--datadir", sandbox.datadir];
+  const args = ["--host", "127.0.0.1", "--port", String(port), "--chain-id", String(chainId), "--datadir", sandbox.datadir, "--storage-engine", sandbox.engine];
   // A private HOME and cwd keep default datadirs and secrets out of the developer's files.
   const env = { PATH: process.env.PATH, HOME: sandbox.home };
   const child = spawn(binary, args, { cwd: sandbox.home, env, stdio: ["ignore", "ignore", "pipe"] });
@@ -126,9 +126,9 @@ async function observe(node, hashes) {
 
 const send = (node, tx) => rpc(node, "eth_sendTransaction", { from: SENDER, gas: "0x30000", ...tx });
 
-test("zevm --datadir keeps acknowledged blocks across crashes and a refused start", { skip }, async (t) => {
+for (const engine of ["legacy_disk", "flat_lsm"]) test(`zevm --storage-engine ${engine} keeps acknowledged blocks across crashes and a refused start`, { skip }, async (t) => {
   const base = await mkdtemp(join(tmpdir(), "zevm-cli-recovery-"));
-  const sandbox = { home: join(base, "home"), datadir: join(base, "data"), children: [] };
+  const sandbox = { home: join(base, "home"), datadir: join(base, "data"), engine, children: [] };
   t.after(async () => {
     for (const child of sandbox.children) child.kill("SIGKILL");
     await rm(base, { recursive: true, force: true, maxRetries: 5 });
