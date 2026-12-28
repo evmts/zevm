@@ -184,7 +184,7 @@
   "src/rpc/handlers/simulation.zig::SelectedState.leave": "38b2e2bbbb7a1049",
   "src/rpc/handlers/simulation.zig::TraceResponse.jsonStringify": "031502ea502aa7f7",
   "src/rpc/handlers/simulation.zig::accessListProbe": "c0574c91239fe93e",
-  "src/rpc/handlers/simulation.zig::estimateGasWithOptions": "28df454348ba4518",
+  "src/rpc/handlers/simulation.zig::estimateGasWithOptions": "d28488877a0bad36",
   "src/rpc/handlers/simulation.zig::handleDebugTraceCall": "078e13c29a0aaa94",
   "src/rpc/handlers/tx_submission.zig::automine": "407b0841e4fcd2d2",
   "src/rpc/handlers/tx_submission.zig::checkedTotalCost": "674f6ee0801210a5",
