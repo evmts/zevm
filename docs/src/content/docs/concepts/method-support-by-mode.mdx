@@ -34,8 +34,8 @@ Use JSON-RPC reference pages for exact method signatures, params, payloads, and 
 - deferred-surface promotion and phase-1 boundary/graduation criteria are canonicalized in [Specs And Process](../reference/specs-and-process#deferred-surface-promotion-and-phase-1-boundary-and-graduation-criteria)
 - in light mode, `eth_chainId` is always callable
 - in light mode, while `ready = false`, head-dependent calls fail with `-32011`
-- in light mode, numeric selectors are limited to block `0` plus the retained verified-history window
-- in light mode, numeric selectors outside that retained window fail with `-32602`
+- in light mode, numeric selectors are limited to block `0` plus the retained verified-history window, except that `eth_getBlockByNumber` also accepts an older block whose hash is verified by an EIP-2935 history proof
+- in light mode, all other numeric selectors outside that retained window fail with `-32602`
 - in light mode, execution queries require a verified commitment for each requested block
 - trusted-mode `pending`, `safe`, and `finalized` are aliases of `latest`
 - light-mode `safe` and `finalized` are consensus-anchored heads

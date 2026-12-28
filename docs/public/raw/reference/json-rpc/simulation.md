@@ -6,7 +6,7 @@ These methods execute on a checkpoint-and-revert path and do not mutate canonica
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
-| `eth_call` | `[tx, block]` or `[tx, block, stateOverrides]` | `HexData` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas |
+| `eth_call` | `[tx]`, `[tx, block]`, or `[tx, block, stateOverrides]` | `HexData` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas |
 | `eth_estimateGas` | `[tx]`, `[tx, block]`, or `[tx, block, stateOverrides]` | `QuantityHex` | `-32602` malformed tx, selector, or overrides; `3` revert with revert data; `-32000` out of gas |
 | `eth_createAccessList` | `[tx]` or `[tx, block]` | object with `accessList` and `gasUsed` | `-32602` malformed tx or selector; `-32603` unrecoverable execution failure |
 | `eth_simulateV1` | `[payload]` or `[payload, block]` | array of simulated block result objects | `-32602` malformed payload or selector; per-call execution failures are returned inside call results; `-32010` in light mode |
@@ -36,7 +36,7 @@ Execution outcome semantics:
   - created code and the temporary sender nonce increment are reverted before the response
 - gas estimation:
   - computes intrinsic gas for the runtime-owned active hardfork and whether the request is create or call
-  - uses the explicit `gas` value as the upper bound when present; otherwise uses the selected simulation block gas limit
+  - uses the explicit `gas` value as the upper bound when present; otherwise uses the selected simulation block gas limit; on Osaka, both are limited by the EIP-7825 transaction gas cap
   - rejects upper bounds below intrinsic gas or above the selected block gas limit with `-32603`
   - requires the upper bound to execute successfully, then binary-searches for the lowest successful gas limit in `[intrinsic, upperBound]`
 - block environment:
@@ -181,9 +181,9 @@ Trusted mode traces one call with Guillotine Mini's tracer on the same checkpoin
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |
-| `debug_traceCall` | `[transaction, blockSelector, options?]` | `{gas, failed, returnValue, structLogs, truncated}` | `-32602` malformed or unsupported options |
+| `debug_traceCall` | `[transaction, blockSelector, options?]` | `{gas, failed, returnValue, structLogs, truncated}` by default; a call frame for `callTracer`; an account map, or `{post, pre}` with `diffMode`, for `prestateTracer` | `-32602` malformed or unsupported options |
 
-- options are boolean `disableStack`, `enableMemory`, `enableReturnData`, and `disableStorage: true`; custom tracer programs and storage capture return `-32602`
+- options are boolean `disableStack`, `enableMemory`, `enableReturnData`, and `disableStorage`, plus `tracer` (`callTracer` or `prestateTracer`) and its `tracerConfig`; custom tracer programs return `-32602`
 - each `structLogs` entry records the opcode name, gas, depth, and the stack before the opcode, plus memory and return data when enabled
 - capture stops at 100,000 entries and sets `truncated`; execution still completes
 - only the current local state is traceable, and a trace never commits state

@@ -64,7 +64,7 @@ Public docs should name `zevm_*` first, with aliases treated as compatibility in
 Resolved unions:
 
 - `mode.trusted.mining`: `{ "type": "auto" }`, `{ "type": "manual" }`, or `{ "type": "interval", "blockTime": <seconds> }`
-- `mode.trusted.fork`: `null`, `{ "url": "https://..." }`, or `{ "url": "https://...", "blockNumber": <u64> }`
+- `mode.trusted.fork`: `null` or `{ "url": "https://...", "blockNumber"?: <u64>, "follow"?: <bool> }`
 
 ## Trusted Block Tags
 

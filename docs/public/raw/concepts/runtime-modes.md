@@ -16,7 +16,7 @@ Forking and full-node operation are configurations inside `--mode trusted`, not 
 
 The CLI `--mode` selector is resolved from startup inputs in this order:
 
-1. Explicit CLI selector: `--mode trusted` or `--mode light`
+1. Explicit CLI selector: `--mode trusted` or `--mode light` (must match the config file branch when one is supplied; a mismatch is rejected as invalid config)
 2. Otherwise, the config file branch (`mode.trusted` or `mode.light`)
 3. Otherwise, the `trusted` default
 
