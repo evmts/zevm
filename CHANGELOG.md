@@ -6,6 +6,7 @@
 - Keep dev state overrides such as `anvil_setBalance` when a `flat_lsm` data directory is reopened.
 - Trace blocks that ran on dev state overrides correctly. `flat_lsm` returned `NonceMismatch`. `legacy_disk` lost the overrides after a restart.
 - Run the KZG point evaluation precompile (`0x0A`) in the browser WASM build. Every valid proof previously failed there and used up the call's gas. The light-client build still lacks it.
+- Accept EIP-7702 transactions whose authorization list holds an unusable signature. ZEVM rejected the whole transaction instead of skipping that authorization.
 - Return the correct point from BN254 multiplication (`0x07`) for scalars whose second GLV half is negative.
 - Deploy contracts of any allowed size on Amsterdam. A 24,576-byte contract needs 37.8 million gas there, but ZEVM rejected every gas limit above 2^24. Gas above that cap now pays for new state (EIP-8037), in native and WASM builds.
 - Price Amsterdam transactions with their own base charge, calldata floor, access list costs and authorization costs. Transactions, `eth_call` and `eth_estimateGas` previously paid Osaka intrinsic gas.
