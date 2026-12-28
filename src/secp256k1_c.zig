@@ -2,6 +2,8 @@
 //!
 //! `build.zig` compiles the copy vendored in Voltaire's libwally-core and
 //! links it into the `zevm` module on every target, including wasm32-wasi.
+//! `native/secp256k1_batch.c` adds eight-lane recovery for CPUs with AVX-512
+//! IFMA; `recoverAddresses` uses it and falls back to the library per signature.
 //! Every call uses `secp256k1_context_static`: recovery needs no signing
 //! tables or randomization, and the static context is read-only, so callers
 //! may recover on any number of threads at once.
@@ -73,6 +75,18 @@ extern fn secp256k1_ec_pubkey_serialize(
     flags: c_uint,
 ) c_int;
 
+extern fn zevm_secp256k1_recover8_supported() c_int;
+
+/// Recovers up to eight keys. The result says which lanes hold a key; a missing
+/// lane still has to go through `secp256k1_ecdsa_recover`.
+extern fn zevm_secp256k1_recover8(
+    pubkeys: *[batch_lanes][64]u8,
+    hashes: *const [batch_lanes][32]u8,
+    signatures: *const [batch_lanes][64]u8,
+    recovery_ids: *const [batch_lanes]u8,
+    lanes: c_uint,
+) c_uint;
+
 /// Recover the 64-byte uncompressed public key (`x || y`, no `0x04` prefix)
 /// that signed `hash`. `recovery_id` is the raw id in `0..3`, not Ethereum's
 /// `v`. Both `r` and `s` must lie in `[1, n - 1]`; when `allow_high_s` is
@@ -124,6 +138,71 @@ pub fn recoverAddress(
 ) RecoverError!primitives.Address {
     const pubkey = try recoverPubkey64(hash, r, s, recovery_id, allow_high_s);
     return addressFromPubkey(&pubkey);
+}
+
+/// Arguments of one `recoverAddress` call.
+pub const Signature = struct {
+    hash: [32]u8,
+    r: [32]u8,
+    s: [32]u8,
+    recovery_id: u8,
+    allow_high_s: bool,
+};
+
+/// Signatures that one call of the batch kernel recovers.
+pub const batch_lanes = 8;
+/// The kernel costs about as much as two single recoveries for any number of lanes.
+const min_batch = 3;
+
+/// Whether this CPU recovers `batch_lanes` signatures together. Callers may use
+/// it to size their work units; `recoverAddresses` checks it itself.
+pub fn hasBatchRecovery() bool {
+    const State = struct {
+        var supported: std.atomic.Value(u8) = .init(unknown);
+        const unknown = 2;
+    };
+    const known = State.supported.load(.monotonic);
+    if (known != State.unknown) return known == 1;
+    const supported = zevm_secp256k1_recover8_supported() != 0;
+    State.supported.store(@intFromBool(supported), .monotonic);
+    return supported;
+}
+
+/// Sets every `out[i]` to exactly what `recoverAddress` returns for `signatures[i]`.
+pub fn recoverAddresses(signatures: []const Signature, out: []RecoverError!primitives.Address) void {
+    std.debug.assert(signatures.len == out.len);
+    const batched = hasBatchRecovery();
+    var start: usize = 0;
+    while (start < signatures.len) : (start += batch_lanes) {
+        const end = @min(signatures.len, start + batch_lanes);
+        const group = signatures[start..end];
+        const results = out[start..end];
+        var pubkeys: [batch_lanes][64]u8 = undefined;
+        const recovered = if (batched and group.len >= min_batch) recoverLanes(group, &pubkeys) else 0;
+        for (group, results, 0..) |*sig, *result, lane| {
+            result.* = if (recovered >> @intCast(lane) & 1 != 0)
+                addressFromPubkey(&pubkeys[lane])
+            else
+                recoverAddress(&sig.hash, &sig.r, &sig.s, sig.recovery_id, sig.allow_high_s);
+        }
+    }
+}
+
+fn recoverLanes(group: []const Signature, pubkeys: *[batch_lanes][64]u8) c_uint {
+    // Lanes past the group keep these values and are not read.
+    var hashes: [batch_lanes][32]u8 = undefined;
+    var signatures: [batch_lanes][64]u8 = undefined;
+    var recovery_ids: [batch_lanes]u8 = undefined;
+    var lanes: c_uint = 0;
+    for (group, 0..) |*sig, lane| {
+        // The kernel checks the ranges of r and s, but it does not know EIP-2.
+        if (!sig.allow_high_s and std.mem.readInt(u256, &sig.s, .big) > SECP256K1_HALF_N) continue;
+        hashes[lane] = sig.hash;
+        signatures[lane] = sig.r ++ sig.s;
+        recovery_ids[lane] = sig.recovery_id;
+        lanes |= @as(c_uint, 1) << @intCast(lane);
+    }
+    return zevm_secp256k1_recover8(pubkeys, &hashes, &signatures, &recovery_ids, lanes);
 }
 
 /// Ethereum address of a 64-byte uncompressed public key.
@@ -233,4 +312,93 @@ test "secp256k1_c agrees with the Zig implementation on small r values" {
             }
         }
     }
+}
+
+test "recoverAddresses equals recoverAddress for every group size and rejects the same signatures" {
+    var signatures: [27]Signature = undefined;
+    for (&signatures, 0..) |*signature, i| {
+        const sig = try testSignature(@intCast(i + 1));
+        signature.* = .{ .hash = sig.hash, .r = sig.r, .s = sig.s, .recovery_id = sig.recovery_id, .allow_high_s = false };
+    }
+    // One bad signature must not disturb its neighbours.
+    signatures[2].s = u256Bytes(SECP256K1_N - std.mem.readInt(u256, &signatures[2].s, .big)); // high s
+    signatures[4].recovery_id = 4;
+    signatures[5].r = u256Bytes(SECP256K1_N);
+    signatures[9].s = u256Bytes(0);
+    signatures[10].r = u256Bytes(5); // no curve point has x = 5
+    signatures[12].recovery_id ^= 2; // x = r + n overflows the field
+    signatures[13].hash = @splat(0);
+    signatures[14].hash = @splat(0xff);
+    signatures[16].recovery_id ^= 1;
+    signatures[17] = signatures[2];
+    signatures[17].allow_high_s = true;
+
+    for (0..signatures.len + 1) |len| {
+        var out: [signatures.len]RecoverError!primitives.Address = undefined;
+        recoverAddresses(signatures[0..len], out[0..len]);
+        for (signatures[0..len], out[0..len]) |*sig, actual| {
+            const expected = recoverAddress(&sig.hash, &sig.r, &sig.s, sig.recovery_id, sig.allow_high_s);
+            try std.testing.expectEqualDeep(expected, actual);
+        }
+    }
+}
+
+test "batch recovery matches the library when R and the key are small multiples of G" {
+    // With R = G or -G and s = (hash + r * t) / k, the recovered key is t * G. t = 0 gives
+    // infinity, which has no address.
+    const field = std.crypto.ecc.Secp256k1.scalar;
+    const generator = std.crypto.ecc.Secp256k1.basePoint.affineCoordinates();
+    const r = generator.x.toBytes(.big);
+    var signatures: [64]Signature = undefined;
+    for (&signatures, 0..) |*signature, i| {
+        const hash = u256Bytes(i / 16);
+        const s = try field.add(try field.mul(r, u256Bytes(i % 8), .big), hash, .big);
+        signature.* = .{
+            .hash = hash,
+            .r = r,
+            .s = if (i & 8 == 0) s else try field.neg(s, .big),
+            .recovery_id = @intFromBool(generator.y.isOdd() != (i & 8 != 0)),
+            .allow_high_s = true,
+        };
+    }
+    var out: [signatures.len]RecoverError!primitives.Address = undefined;
+    recoverAddresses(&signatures, &out);
+    for (&signatures, out, 0..) |*sig, actual, i| {
+        const expected = recoverAddress(&sig.hash, &sig.r, &sig.s, sig.recovery_id, true);
+        try std.testing.expectEqualDeep(expected, actual);
+        if (i % 8 == 0) try std.testing.expectError(error.InvalidSignature, actual);
+    }
+}
+
+test "the batch kernel gives up on a lane whose last addition doubles a point" {
+    if (!hasBatchRecovery()) return error.SkipZigTest;
+    // The kernel adds the lowest generator digit last. u1 = 2^14 + 1 makes that digit 1.
+    // With R = G and u2 = 2 - u1, the sum before it is also G, so the incomplete addition
+    // formula fails. The key is 2G.
+    const field = std.crypto.ecc.Secp256k1.scalar;
+    const generator = std.crypto.ecc.Secp256k1.basePoint.affineCoordinates();
+    const r = generator.x.toBytes(.big);
+    const u1_scalar = u256Bytes((1 << 14) + 1);
+    const u2_scalar = try field.sub(u256Bytes(2), u1_scalar, .big);
+    const exceptional = Signature{
+        .hash = try field.neg(try field.mul(u1_scalar, r, .big), .big),
+        .r = r,
+        .s = try field.mul(u2_scalar, r, .big),
+        .recovery_id = @intFromBool(generator.y.isOdd()),
+        .allow_high_s = true,
+    };
+    var group: [batch_lanes]Signature = undefined;
+    for (&group, 0..) |*signature, i| {
+        const sig = try testSignature(@intCast(i + 40));
+        signature.* = .{ .hash = sig.hash, .r = sig.r, .s = sig.s, .recovery_id = sig.recovery_id, .allow_high_s = false };
+    }
+    group[3] = exceptional;
+    var pubkeys: [batch_lanes][64]u8 = undefined;
+    try std.testing.expectEqual(@as(c_uint, 0b1111_0111), recoverLanes(&group, &pubkeys));
+
+    var out: [batch_lanes]RecoverError!primitives.Address = undefined;
+    recoverAddresses(&group, &out);
+    const doubled = std.crypto.ecc.Secp256k1.basePoint.dbl().affineCoordinates();
+    const key = doubled.x.toBytes(.big) ++ doubled.y.toBytes(.big);
+    try std.testing.expectEqualDeep(addressFromPubkey(&key), try out[3]);
 }

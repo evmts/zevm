@@ -12,6 +12,7 @@
 - Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
 - Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.
 - Parse JSON-RPC and Engine API requests without copying unescaped strings. `engine_newPayload` handled full synthetic blocks 3.5% faster in 24 paired runs.
+- Recover eight transaction senders at once on x86-64 CPUs with AVX-512 IFMA. Other CPUs and every signature the batch kernel cannot finish use libsecp256k1 as before.
 
 ## 0.3.0
 

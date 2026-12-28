@@ -11,14 +11,14 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 219 |
-| Audited `(file, scope)` entries | 1743 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4791 |
+| Audited `(file, scope)` entries | 1740 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4781 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 72 / 1743 (4%) |
-| Scopes with `[FUZZ]` evidence | 1074 / 1743 (61%) |
-| Scopes with `[TEST]` evidence | 1743 / 1743 (100%) |
-| Scopes with an `[ARG]` safety argument | 1743 / 1743 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 239 |
+| Scopes with `[FV]` evidence | 72 / 1740 (4%) |
+| Scopes with `[FUZZ]` evidence | 1074 / 1740 (61%) |
+| Scopes with `[TEST]` evidence | 1740 / 1740 (100%) |
+| Scopes with an `[ARG]` safety argument | 1740 / 1740 (100%) |
+| Scopes whose argument a reviewer wrote by hand | 237 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -1274,16 +1274,13 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/node/runtime_full_rewind.zig` | `pruneRamBlocks` | `deinit:2` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/runtime_full_rewind.zig` | `recoverFinalizedLayers` | `append:1, deinit:1` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/node/runtime_full_rewind.zig` | `rewindFlatTo` | `ArenaAllocator:1, deinit:1` | [TEST] `src/node/runtime_full_rewind_test.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `defer` statement releases scope-local resources on every exit path. |
-| `src/node/sender_recovery.zig` | `Chunk.run` | `ArenaAllocator:1, deinit:1, smp_allocator:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | The arena is backed by thread-safe `std.heap.smp_allocator`, reset after every transaction (`retain_capacity`) and freed by `defer arena.deinit()` on both the success and first-failure return; the recovered `Address` values are copied out by value, so nothing from the arena escapes. |
 | `src/node/sender_recovery.zig` | `StreamingRecovery.deinit` | `free:3` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (3 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/sender_recovery.zig` | `StreamingRecovery.init` | `alloc:3, free:3` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 3 `errdefer` statements undo partial work when a later step fails. |
-| `src/node/sender_recovery.zig` | `StreamingRecovery.waitForTx` | `ArenaAllocator:1, deinit:1, page_allocator:1, smp_allocator:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | The caller uses stack scratch first. A private spill arena uses the SMP allocator on threaded native targets and the platform page allocator on single-threaded targets, including WASM. Deferred deinit releases the arena before returning. |
 | `src/node/sender_recovery.zig` | `StreamingRecovery.warmBatch` | `smp_allocator:2` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. |
 | `src/node/sender_recovery.zig` | `StreamingRecovery.warmRemaining` | `deinit:1, smp_allocator:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. 1 `defer` statement releases scope-local resources on every exit path. |
-| `src/node/sender_recovery.zig` | `StreamingRecovery.workerLoop` | `ArenaAllocator:1, deinit:1, smp_allocator:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/node/sender_recovery.zig` | `TestBlock.deinit` | `free:2` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/sender_recovery.zig` | `makeTestBlock` | `alloc:2, free:2` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `errdefer` statements undo partial work when a later step fails. |
-| `src/node/sender_recovery.zig` | `recoverParallel` | `spawn:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Worker threads borrow `chunks[i]` (a stack array) and disjoint sub-slices of `inputs` and `out`; every spawned thread is joined in the second loop before the function returns, and a chunk whose spawn failed is run inline instead. Workers allocate only from a private `smp_allocator` arena freed in `Chunk.run`, so the caller's allocator is never shared across threads. |
+| `src/node/sender_recovery.zig` | `recoverParallel` | `spawn:1` | [TEST] `src/node/sender_recovery.zig`; [ARG] | Worker threads borrow `chunks[i]` (a stack array) and disjoint sub-slices of `inputs` and `out`; every spawned thread is joined in the second loop before the function returns, and a chunk whose spawn failed is run inline instead. Recovery allocates nothing. |
 | `src/rebase_fork.zig` | `LocalTxEntry.deinit` | `deinit:3, free:2` | [TEST] `src/rebase_fork.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (5 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/rebase_fork.zig` | `RebaseTracker.clearLocalTxs` | `deinit:1` | [TEST] `src/rebase_fork.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/rebase_fork.zig` | `RebaseTracker.computeUpstreamDiff` | `append:2, deinit:3, dupe:1, free:1` | [TEST] `src/rebase_fork.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. 4 `defer` statements release scope-local resources on every exit path. |

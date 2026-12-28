@@ -6771,7 +6771,7 @@ fn materializeImportedBlock(
         }
     }
     if (streaming_opt == null) {
-        try prepared.recoverAll(allocator, hardfork, recovery_exec);
+        prepared.recoverAll(hardfork, recovery_exec);
     }
 
     const original_receipts = if (options.source_receipts) |source| source.getByBlockHash(block.hash) else null;
@@ -7367,22 +7367,18 @@ const PreparedTransactions = struct {
 
     fn recoverAll(
         self: *PreparedTransactions,
-        allocator: std.mem.Allocator,
         hardfork: primitives.Hardfork,
         recovery_exec: ?@import("../platform/executor.zig").Executor,
-    ) !void {
+    ) void {
         const prof = telemetry.currentBlockProfile();
         const t_sig = if (prof != null) telemetry.nowNs() else 0;
-        const failure = sender_recovery.recoverSendersWithExecutor(
-            allocator,
+        self.recovery_failure = sender_recovery.recoverSendersWithExecutor(
             self.inputs,
             hardfork,
             self.senders[0..self.inputs.len],
             recovery_exec,
         );
         if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_sig);
-        if (failure) |f| if (f.err == error.OutOfMemory) return error.OutOfMemory;
-        self.recovery_failure = failure;
     }
 
     fn deinit(self: *PreparedTransactions, allocator: std.mem.Allocator) void {
