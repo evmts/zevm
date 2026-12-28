@@ -211,6 +211,15 @@ pub const Wal = struct {
         };
     }
 
+    /// Whether the log still holds the first batch of the store. It does until the
+    /// first manifest, because only a published flush lets the log drop records.
+    pub fn holdsFirstBatch(self: *const Wal) !bool {
+        var bytes: [@sizeOf(RecordHeader)]u8 = undefined;
+        if (try self.file.preadAll(&bytes, @sizeOf(FileHeader)) != bytes.len) return false;
+        const record = RecordHeader.decode(self.salt, &bytes) orelse return false;
+        return record.first_seq == 1;
+    }
+
     /// Syncs even when nothing is dropped, so that replayed records are durable.
     pub fn truncate(self: *Wal, len: u64, synced_seq: u64) !void {
         std.debug.assert(len >= @sizeOf(FileHeader) and len <= self.len);

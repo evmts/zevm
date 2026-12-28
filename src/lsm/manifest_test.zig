@@ -11,7 +11,8 @@ test "manifest roundtrips the tables of a store and rejects damage" {
     var store: native_flat_kv.NativeFlatKv = undefined;
     try store.init(allocator, path, .{ .full_sync = false });
     defer store.deinit();
-    try std.testing.expect(!try manifest.exists(store.dir));
+    // Opening a new store publishes its empty table set.
+    try std.testing.expect(try manifest.exists(store.dir));
     try std.testing.expectEqual(@as(u64, 1), (try manifest.read(allocator, store.dir)).header.next_table_id);
     try store.backend().write(&.{
         .{ .column = .meta, .key = "a", .value = "1" },
