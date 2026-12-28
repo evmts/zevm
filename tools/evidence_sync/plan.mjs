@@ -2,7 +2,7 @@
 // plan only when its digest was approved. Planning never writes to `root`.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { syncClaims } from "./claims.mjs";
@@ -92,7 +92,7 @@ function changedFiles(root, stage) {
   return { files, deleted: [...before.keys()].filter((path) => !after.has(path)) };
 }
 
-function filesUnder(root) {
+function filesUnder(root, wanted = (entry) => entry.isFile()) {
   const keep = copied(root);
   const files = [];
   function visit(dir) {
@@ -100,11 +100,38 @@ function filesUnder(root) {
       const path = join(dir, entry.name);
       if (!keep(path)) continue;
       if (entry.isDirectory()) visit(path);
-      else if (entry.isFile()) files.push(path);
+      else if (wanted(entry)) files.push(path);
     }
   }
   visit(root);
   return files.sort();
+}
+
+const linksUnder = (root) => filesUnder(root, (entry) => entry.isSymbolicLink());
+
+/** Fingerprints every file and link that planning can read, before any generator runs. */
+function inputDigest(stage) {
+  const files = filesUnder(stage).map((path) => [posix(stage, path), sha(readFileSync(path))]);
+  const links = linksUnder(stage).map((path) => [posix(stage, path), readlinkSync(path)]);
+  return sha(JSON.stringify({ files, links }));
+}
+
+/** A write through a link at an evidence path must land in the stage. */
+function refuseEscapingLinks(stage) {
+  const base = realpathSync(stage) + sep;
+  for (const link of linksUnder(stage)) {
+    const path = posix(stage, link);
+    const evidence = WRITABLE.some((allowed) =>
+      path === allowed || (allowed.endsWith("/") && path.startsWith(allowed)) || allowed.startsWith(`${path}/`));
+    if (!evidence) continue;
+    let target = "";
+    try {
+      target = realpathSync(link);
+    } catch {
+      // A dangling link has no target inside the stage either.
+    }
+    if (!target.startsWith(base)) throw new Error(`refusing a link that does not resolve inside the planning copy: ${path}`);
+  }
 }
 
 function unifiedDiff(root, stage, files) {
@@ -121,7 +148,9 @@ function unifiedDiff(root, stage, files) {
 function withStage(root, use) {
   const stage = mkdtempSync(join(tmpdir(), "evidence-sync-"));
   try {
-    cpSync(root, stage, { recursive: true, filter: copied(root) });
+    // Without verbatimSymlinks, relative links would point back into `root`.
+    cpSync(root, stage, { recursive: true, filter: copied(root), verbatimSymlinks: true });
+    refuseEscapingLinks(stage);
     return use(stage);
   } finally {
     if (process.env.EVIDENCE_SYNC_KEEP_STAGE !== "1") rmSync(stage, { recursive: true, force: true });
@@ -130,6 +159,7 @@ function withStage(root, use) {
 
 function planIn(root, stage) {
   const plan = { status: "clean", blockers: [], notes: [], facts: {}, claims: [], ledger: null, files: [], checks: [], digest: "", diff: "" };
+  const inputs = inputDigest(stage);
   const reviewedPath = join(stage, "scripts/memory-audit-reviewed.json");
   const ledgerPath = join(stage, "MEMORY.md");
   const before = readFileSync(ledgerPath, "utf8");
@@ -156,7 +186,7 @@ function planIn(root, stage) {
   for (const { command, output } of plan.checks.filter(({ ok }) => !ok)) plan.blockers.push(`${command}\n${output}`);
   if (files.length > 0) {
     plan.diff = unifiedDiff(root, stage, files);
-    plan.digest = sha(JSON.stringify({ files, holds: plan.ledger.holds }));
+    plan.digest = sha(JSON.stringify({ inputs, files, holds: plan.ledger.holds }));
   }
   if (!files.length && plan.claims.some(c => c.manual || c.bound)) {
     plan.blockers.push("Only manual evidence updates remain. Verify the published reports.");

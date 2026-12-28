@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/node/runtime.zig:3931 (takeProbeSnapshot)
+;; --- src/node/runtime.zig:3959 (takeProbeSnapshot)
 ;;   |     pub fn takeProbeSnapshot(self: *NodeRuntime) !ProbeSnapshot {
 ;;   |         if (self.snapshots.count() >= MAX_SNAPSHOTS) return error.TooManySnapshots;
 ;;   |         const next_snapshot_id = self.next_snapshot_id;
@@ -21,7 +21,7 @@
 ;;   |         std.debug.assert(id == next_snapshot_id);
 ;;   |         return .{ .id = id, .next_snapshot_id = next_snapshot_id };
 ;;   |     }
-;; --- src/node/runtime.zig:3944 (snapshot)
+;; --- src/node/runtime.zig:3972 (snapshot)
 ;;   |     pub fn snapshot(self: *NodeRuntime) !u64 {
 ;;   |         self.runtime_mutex.lock();
 ;;   |         defer self.runtime_mutex.unlock();

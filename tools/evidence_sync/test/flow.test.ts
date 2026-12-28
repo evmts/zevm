@@ -1,6 +1,11 @@
 // Runs the Smithers flow on its durable SQLite host. Needs `npm install` here.
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
+import { fileURLToPath } from "node:url"
 import * as Effect from "effect/Effect"
 import { APPROVE, APPROVE_AFTER_REREADING, REJECT } from "../flow.ts"
 import { answer, start } from "../host.ts"
@@ -16,6 +21,18 @@ const stale = () => {
   addFuzzTarget(root)
   return root
 }
+
+test("the host command runs through a symlinked directory", () => {
+  const parent = mkdtempSync(join(tmpdir(), "evidence-link-"))
+  try {
+    symlinkSync(fileURLToPath(new URL("..", import.meta.url)), join(parent, "tool"), "dir")
+    const result = spawnSync(process.execPath, [join(parent, "tool", "host.ts")], { encoding: "utf8" })
+    assert.equal(result.status, 2, result.stderr)
+    assert.match(result.stderr, /usage: node host\.ts/)
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
 
 test("dry run reports drift and never asks or writes", async () => {
   const root = stale()

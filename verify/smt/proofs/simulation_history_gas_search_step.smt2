@@ -15,7 +15,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:2360 (estimateGasWithOptions)
+;; --- src/rpc/handlers/simulation.zig:2363 (estimateGasWithOptions)
 ;;   | fn estimateGasWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,
@@ -26,14 +26,15 @@
 ;;   |     const fork = rt.hardforkForBlockContext(block_ctx);
 ;;   |     // EIP-7623: a transaction must declare at least the calldata floor, so an
 ;;   |     // estimate below it names a gas limit that admission rejects.
-;;   |     const calldata_floor = tx_processor.transactionGasFloorForFork(tx.data, fork) catch return error.ExecutionFailed;
-;;   |     const intrinsic = @max(intrinsicGas(rt, tx, block_ctx), calldata_floor);
+;;   |     const charges = transactionCharges(tx, fork) catch return error.ExecutionFailed;
+;;   |     const intrinsic = charges.minimum();
 ;;   |     var high = gasLimit(tx, block_ctx);
 ;;   |     if (high < intrinsic or high > block_ctx.block_gas_limit) return error.ExecutionFailed;
 ;;   |     // EIP-7825: an estimate above the Osaka transaction cap names a gas limit
 ;;   |     // no transaction may declare, so the search never looks past the cap. A
-;;   |     // call that needs more fails here instead of at submission.
-;;   |     if (fork.isAtLeast(.OSAKA)) {
+;;   |     // call that needs more fails here instead of at submission. From Amsterdam
+;;   |     // gas above the cap is valid and pays for new state (EIP-8037).
+;;   |     if (fork.isAtLeast(.OSAKA) and fork.isBefore(.AMSTERDAM)) {
 ;;   |         high = @min(high, tx_processor.MAX_TRANSACTION_GAS_LIMIT);
 ;;   |         if (high < intrinsic) return error.ExecutionFailed;
 ;;   |     }

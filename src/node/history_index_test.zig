@@ -9,6 +9,7 @@ const block_builder = @import("../block_builder.zig");
 const dispatcher = @import("../rpc/dispatcher.zig");
 const dispatch_wiring = @import("../rpc/dispatch_wiring.zig");
 const pipeline = @import("../rpc/pipeline.zig");
+const fixtures = @import("runtime_full_fixtures_test.zig");
 
 const sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
 const recipient = "0x00000000000000000000000000000000000000b0";
@@ -68,7 +69,14 @@ const watched = [_]primitives.Address{
 /// Compares history against a from-genesis replay of block `number`.
 fn expectMatchesReplay(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, number: u64) !void {
     const hash = rt.blockchain.getCanonicalHash(number) orelse return error.TestMissingBlock;
-    var replayed = try rt.replayStateToBlockHash(hash);
+    // Detach the datadir so that replay cannot start from the history under test.
+    const disk = rt.disk;
+    rt.disk = null;
+    var replayed = rt.replayStateToBlockHash(hash) catch |err| {
+        rt.disk = disk;
+        return err;
+    };
+    rt.disk = disk;
     defer replayed.deinit();
     var rebuilt = (try history_index.materialize(rt, number)) orelse return error.TestHistoryNotUsed;
     defer rebuilt.deinit();
@@ -313,4 +321,170 @@ test "historical eth_call reads past contract state from the history index witho
     var replayed = try rt.replayStateToBlockHash(hash);
     defer replayed.deinit();
     try std.testing.expectEqual(@as(u256, 0x100), try replayed.getStorage(addressOf(contract), 0));
+}
+
+const reopen_queries = [_][]const u8{
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getStorageAt\",\"params\":[\"" ++ contract ++ "\",\"0x0\",\"latest\"]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_getBalance\",\"params\":[\"" ++ recipient ++ "\",\"latest\"]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getCode\",\"params\":[\"" ++ contract ++ "\",\"latest\"]}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"eth_call\",\"params\":[{\"to\":\"" ++ contract ++ "\"},\"latest\"]}",
+};
+
+/// Runs the latest-state queries and traces every transaction in the chain.
+fn captureReopen(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    for (reopen_queries) |body| {
+        const response = try rpc(allocator, rt, body);
+        defer allocator.free(response);
+        try out.appendSlice(allocator, response);
+        try out.append(allocator, '\n');
+    }
+    var number: u64 = 1;
+    while (number <= rt.head_block_number) : (number += 1) {
+        for ([_][]const u8{ recipient, contract }) |who| {
+            var read_buf: [256]u8 = undefined;
+            const read = try std.fmt.bufPrint(&read_buf, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"eth_getBalance\"," ++
+                "\"params\":[\"{s}\",\"0x{x}\"]}}", .{ who, number });
+            const response = try rpc(allocator, rt, read);
+            defer allocator.free(response);
+            try out.appendSlice(allocator, response);
+            try out.append(allocator, '\n');
+        }
+        var buf: [256]u8 = undefined;
+        const trace = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"debug_traceBlockByNumber\"," ++
+            "\"params\":[\"0x{x}\",{{\"tracer\":\"callTracer\"}}]}}", .{number});
+        const response = try rpc(allocator, rt, trace);
+        defer allocator.free(response);
+        try std.testing.expect(std.mem.indexOf(u8, response, "\"error\":{\"code\"") == null);
+        try out.appendSlice(allocator, response);
+        try out.append(allocator, '\n');
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn copyDirectory(allocator: std.mem.Allocator, from: std.fs.Dir, to: std.fs.Dir) !void {
+    var source = try from.openDir(".", .{ .iterate = true });
+    defer source.close();
+    var walker = try source.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next()) |entry| switch (entry.kind) {
+        .directory => try to.makePath(entry.path),
+        else => try source.copyFile(entry.path, to, entry.path, .{}),
+    };
+}
+
+/// A dev override is not part of any transaction, so only the datadir can
+/// carry it across a restart.
+fn expectOverridesSurviveReopen(engine: runtime.StorageEngine, stop: enum { close, crash }) !void {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var crashed = std.testing.tmpDir(.{});
+    defer crashed.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    const crashed_path = try crashed.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(crashed_path);
+    var config = runtime.NodeConfig{ .datadir = path, .storage_engine = engine, .cache_mb = 16, .history_retention = null };
+
+    const set_code = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"anvil_setCode\",\"params\":[\"" ++ contract ++ "\",\"" ++ getter_code ++ "\"]}";
+    const set_balance = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"anvil_setBalance\",\"params\":[\"" ++ recipient ++ "\",\"0x4321\"]}";
+    const set_slot = "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"anvil_setStorageAt\",\"params\":[\"" ++ contract ++
+        "\",\"0x0\",\"0x00000000000000000000000000000000000000000000000000000000000000";
+    const before = blk: {
+        var rt = try runtime.NodeRuntime.init(allocator, config);
+        defer rt.deinit();
+        for ([_][]const u8{
+            deploy,
+            // Block 2 runs on two overrides and block 3 on a third.
+            set_code,
+            set_slot ++ "63\"]}",
+            poke,
+            set_slot ++ "64\"]}",
+            poke,
+            // Block 4 has no override of its own. Blocks 5 to 7 reach the disk
+            // in one commit, so history has no entry for the first two.
+            transfer,
+            set_balance,
+            mine_three,
+            // The last override stays at the head.
+            set_slot ++ "65\"]}",
+        }) |body| try send(allocator, &rt, body);
+        try std.testing.expectEqual(@as(u64, 7), rt.head_block_number);
+        // A crash leaves only what earlier requests wrote. Copy those files
+        // before `deinit` can add to them.
+        if (stop == .crash) try copyDirectory(allocator, tmp.dir, crashed.dir);
+        break :blk try captureReopen(allocator, &rt);
+    };
+    defer allocator.free(before);
+    // The traces must show each override, not only agree with each other.
+    for ([_][]const u8{ "0063\"", "0064\"", "0065\"" }) |value| {
+        try std.testing.expect(std.mem.indexOf(u8, before, value) != null);
+    }
+
+    if (stop == .crash) config.datadir = crashed_path;
+    // The second reopen proves that opening the datadir keeps the overrides.
+    for (0..2) |_| {
+        var rt = try runtime.NodeRuntime.init(allocator, config);
+        defer rt.deinit();
+        try std.testing.expectEqual(@as(u64, 7), rt.head_block_number);
+        const after = try captureReopen(allocator, &rt);
+        defer allocator.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+
+    // The next block runs on the overrides that waited at the head.
+    var rt = try runtime.NodeRuntime.init(allocator, config);
+    defer rt.deinit();
+    try send(allocator, &rt, poke);
+    const traced = try rpc(allocator, &rt, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"debug_traceBlockByNumber\"," ++
+        "\"params\":[\"0x8\",{\"tracer\":\"callTracer\"}]}");
+    defer allocator.free(traced);
+    try std.testing.expect(std.mem.indexOf(u8, traced, "0065\"") != null);
+}
+
+test "dev overrides survive reopening a legacy_disk datadir" {
+    try expectOverridesSurviveReopen(.legacy_disk, .close);
+}
+
+test "dev overrides survive reopening a flat_lsm datadir" {
+    if (comptime !@import("runtime_full.zig").enabled) return error.SkipZigTest;
+    try expectOverridesSurviveReopen(.flat_lsm, .close);
+}
+
+test "locally mined blocks and dev overrides survive a crash of a legacy_disk node" {
+    try expectOverridesSurviveReopen(.legacy_disk, .crash);
+}
+
+test "locally mined blocks and dev overrides survive a crash of a flat_lsm node" {
+    if (comptime !@import("runtime_full.zig").enabled) return error.SkipZigTest;
+    try expectOverridesSurviveReopen(.flat_lsm, .crash);
+}
+
+test "a forkchoice rewind discards dev overrides for good on flat_lsm" {
+    if (comptime !@import("runtime_full.zig").enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    const address = addressOf(recipient);
+    const set_balance = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"anvil_setBalance\",\"params\":[\"" ++ recipient ++ "\",\"0x4321\"]}";
+    {
+        var rt = try fixtures.openFull(allocator, datadir.path);
+        defer rt.deinit();
+        try send(allocator, &rt, mine_one);
+        const target = rt.blockchain.getCanonicalHash(1).?;
+        // Block 2 consumes the override. The saved record still names block 1.
+        try send(allocator, &rt, set_balance);
+        try send(allocator, &rt, mine_one);
+        try std.testing.expectEqual(@as(u256, 0x4321), try rt.state.getBalance(address));
+
+        try fixtures.EngineRpc.init(&rt).expectStatus(allocator, target, null, null, "\"VALID\"");
+        try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+        try std.testing.expectEqual(@as(u256, 0), try rt.state.getBalance(address));
+    }
+    var rt = try fixtures.openFull(allocator, datadir.path);
+    defer rt.deinit();
+    try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
+    try std.testing.expectEqual(@as(u256, 0), try rt.state.getBalance(address));
 }

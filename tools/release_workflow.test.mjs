@@ -105,14 +105,15 @@ function driver(t) {
     'require("node:child_process").execFileSync = (bin,args,options) => {',
     '  const env = options.env ?? process.env;',
     '  console.log(JSON.stringify({bin, args, lookups, config: env.NPM_CONFIG_USERCONFIG,',
-    '    stripped: !("NODE_AUTH_TOKEN" in env || "NPM_TOKEN" in env),',
-    '    synthetic: env["npm_config_//registry.npmjs.org/:_authToken"] === "synthetic-only"}));',
+    '    stripped: !("NODE_AUTH_TOKEN" in env || "NPM_TOKEN" in env ||',
+    '      "npm_config_//registry.npmjs.org/:_authToken" in env)}));',
     '};',
   ].join("\n"));
   return (responses, token = "") => {
     const result = spawnSync(process.execPath, ["--require", mock, script, "publish"], {
       cwd: dir, encoding: "utf8", timeout: 10_000,
       env: { PATH: dir, HOME: dir, GITHUB_ACTIONS: "true", NODE_AUTH_TOKEN: token,
+        NPM_TOKEN: token, "npm_config_//registry.npmjs.org/:_authToken": token,
         NPM_CONFIG_USERCONFIG: "blank-config", REPLIES: JSON.stringify(responses) },
     });
     const uploads = result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
@@ -121,17 +122,33 @@ function driver(t) {
     if (failed) assert.match(result.stderr, /already exists with different content|registry lookup returned 503/);
     const expected = failed ? [] : names.filter((_, i) => responses[i] === "missing").map(filename);
     assert.deepEqual(uploads.map(({ args }) => path.basename(args[1])), expected);
-    for (const { bin, args, lookups, config, stripped, synthetic } of uploads) {
+    for (const { bin, args, lookups, config, stripped } of uploads) {
       assert.equal(lookups, names.length);
       assert.equal(bin, "npm");
       assert.equal(args[0], "publish");
       assert.ok(args.includes("--provenance"));
       assert.equal(stripped, true);
-      assert.equal(synthetic, !!token.trim());
-      if (!token.trim()) assert.equal(config, process.platform === "win32" ? "NUL" : "/dev/null");
+      assert.equal(config, process.platform === "win32" ? "NUL" : "/dev/null");
     }
   };
 }
+
+test("npm publishing requires the trusted environment and OIDC without a token fallback", () => {
+  const job = workflow.split("\n  publish:\n")[1].split(/\n  [\w-]+:\n/)[0];
+  assert.match(job, /^    environment: npm$/m);
+  assert.match(job, /^      id-token: write$/m);
+  assert.match(job, /run: node npm\/zevm\/scripts\/release-tarballs\.cjs publish/);
+  assert.doesNotMatch(job, /NPM_TOKEN|NODE_AUTH_TOKEN|_authToken/i);
+});
+
+test("only the Windows x86 release uses the older Node distribution", () => {
+  const rows = workflow.split("\n").filter(line => line.includes("- { platform:"));
+  assert.equal(rows.length, 11);
+  assert.match(workflow, /node-version: \$\{\{ matrix\.node_version \|\| '26\.15\.1' \}\}/);
+  const overrides = rows.filter(line => line.includes("node_version:"));
+  assert.equal(overrides.length, 1);
+  assert.match(overrides[0], /platform: win32-ia32-msvc, .*node_arch: x86, node_version: "22\.24\.0"/);
+});
 
 test("offline publish retries validate the entire set before the first upload and use isolated auth", t => {
   const run = driver(t);

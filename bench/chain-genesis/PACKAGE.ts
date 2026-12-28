@@ -8,6 +8,7 @@ const suite = benchSuite({
     "src/blob_fee.zig",
     "src/block_builder.zig",
     "src/bn254_fast.zig",
+    "src/browser_kzg_setup.zig",
     "src/chain_import.zig",
     "src/console_log.zig",
     "src/database/accounts.zig",
@@ -45,6 +46,7 @@ const suite = benchSuite({
     "src/hardfork_schedule.zig",
     "src/host_adapter.zig",
     "src/incremental_trie.zig",
+    "src/kzg_verification.zig",
     "src/lean_sphincs.zig",
     "src/log.zig",
     "src/mining_coordinator.zig",
@@ -60,6 +62,7 @@ const suite = benchSuite({
     "src/system_contracts.zig",
     "src/telemetry.zig",
     "src/transaction_encoding.zig",
+    "src/transaction_gas.zig",
     "src/tx_processor.zig",
   ],
 })

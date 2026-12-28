@@ -46,6 +46,7 @@ PINS_FILE = HERE / "model_pins.json"
 BLOB_FEE = "src/blob_fee.zig"
 BLOCK_BUILDER = "src/block_builder.zig"
 TX_PROCESSOR = "src/tx_processor.zig"
+TRANSACTION_GAS = "src/transaction_gas.zig"
 DIFFICULTY = "src/difficulty.zig"
 FLAT_HISTORY = "src/flat/history.zig"
 FLAT_KEYS = "src/flat/keys.zig"
@@ -2220,19 +2221,21 @@ theorem(Theorem(
     name="gas_admission_osaka_strict_fork_selection",
     claim="""After resolving each fork to an ordered rank, an explicit schedule controls
   the transaction gas ceiling. Otherwise reaching Osaka by either configured fork or
-  mainnet timestamp suffices. Exactly 2^24 gas always passes this ceiling.""",
+  mainnet timestamp suffices. The ceiling is 2^24 on Osaka and 2^32 - 1 from
+  Amsterdam. Exactly 2^24 gas always passes it.""",
     notes="Strict included-block precheck only. Fork ranks and the schedule resolution are inputs.",
     logic="QF_BV",
     decls=f"""(declare-const configured U64) (declare-const mainnet U64)
 (declare-const scheduled U64) (declare-const explicitSchedule Bool)
-(declare-const osaka U64) (declare-const gas U64)
+(declare-const osaka U64) (declare-const amsterdam U64) (declare-const gas U64)
 (define-fun later () U64 (ite (bvuge configured mainnet) configured mainnet))
 (define-fun rules () U64 (ite explicitSchedule scheduled later))
-(define-fun rejected () Bool (and (bvuge rules osaka) (bvugt gas {w64(1 << 24)})))
+(define-fun cap () U64 (ite (bvuge rules amsterdam) {w64((1 << 32) - 1)} {w64(1 << 24)}))
+(define-fun rejected () Bool (and (bvuge rules osaka) (bvugt gas cap)))
 (define-fun active () Bool
   (ite explicitSchedule (bvuge scheduled osaka) (or (bvuge configured osaka) (bvuge mainnet osaka))))""",
-    hyps=[],
-    goal=f"""(and (= (not rejected) (or (not active) (bvule gas {w64(1 << 24)})))
+    hyps=[("Amsterdam follows Osaka", "(bvugt amsterdam osaka)")],
+    goal=f"""(and (= (not rejected) (or (not active) (bvule gas cap)))
              (=> (= gas {w64(1 << 24)}) (not rejected)))""",
     sources=src(BLOCK_BUILDER, "laterEvmFork") + src(TX_PROCESSOR, "validateTransactionGasLimit"),
 ))
@@ -2240,19 +2243,22 @@ theorem(Theorem(
 theorem(Theorem(
     name="rpc_tx_osaka_admission_cap_is_inclusive",
     claim="""Before Osaka only the block budget limits the declared gas here.
-From Osaka the largest permitted limit is the lesser of the block budget
-and 2^24. The first over-limit value is rejected even if the block is larger.""",
+On Osaka the largest permitted limit is the lesser of the block budget and
+2^24, and from Amsterdam the lesser of the block budget and 2^32 - 1. The first
+over-limit value is rejected even if the block is larger.""",
     notes="Upper bounds only, assuming intrinsic and calldata-floor checks pass.",
     logic="QF_BV",
     decls=f"""(declare-const gas U64)
 (declare-const budget U64)
 (declare-const active Bool)
-(define-fun rejected () Bool (or (and active (bvugt gas {w64(1 << 24)})) (bvugt gas budget)))
-(define-fun allowed () U64 (ite (and active (bvugt budget {w64(1 << 24)})) {w64(1 << 24)} budget))""",
+(declare-const amsterdam Bool)
+(define-fun cap () U64 (ite amsterdam {w64((1 << 32) - 1)} {w64(1 << 24)}))
+(define-fun rejected () Bool (or (and active (bvugt gas cap)) (bvugt gas budget)))
+(define-fun allowed () U64 (ite (and active (bvugt budget cap)) cap budget))""",
     hyps=[],
     goal=f"""(and (= (not rejected) (bvule gas allowed))
-               (=> (and active (bvugt gas {w64(1 << 24)})) rejected)
-               (=> (and (= gas {w64(1 << 24)}) (bvuge budget gas)) (not rejected)))""",
+               (=> (and active (bvugt gas cap)) rejected)
+               (=> (and (= gas cap) (bvuge budget gas)) (not rejected)))""",
     sources=src(TX_PROCESSOR, "validateTransactionGasLimit"),
 ))
 
@@ -3856,6 +3862,38 @@ theorem(Theorem(
     ],
     goal="(bvule (effectiveGasUsed exec_gas gas_floor refund_counter is_london) gas_limit)",
     sources=src(TX_PROCESSOR, "effectiveGasUsed", "processTransactionWithOptions"),
+))
+
+theorem(Theorem(
+    name="tx_amsterdam_budget_split_conserves_gas",
+    claim="""When Charges.budget accepts a gas limit, regular + state + intrinsic is
+  exactly the limit and regular + intrinsic never exceeds 2^24 on Amsterdam. Before
+  Amsterdam the state part is zero. For ANY leftovers, intrinsic + spent <= gas_limit,
+  so settlement never charges more than the sender prepaid.""",
+    notes="""Covers the split and Budget.spent. Intrinsic and floor are inputs. Mini may
+return more regular gas than it was given (an unused stipend); spent saturates.""",
+    logic="QF_BV",
+    decls=f"""(declare-const gas_limit U64) (declare-const intrinsic U64) (declare-const gas_floor U64)
+(declare-const regular_left U64) (declare-const state_left U64)
+(declare-const amsterdam Bool)
+(define-fun umin ((a U64) (b U64)) U64 (ite (bvult a b) a b))
+(define-fun umax ((a U64) (b U64)) U64 (ite (bvugt a b) a b))
+(define-fun satsub ((a U64) (b U64)) U64 (ite (bvugt a b) (bvsub a b) {w64(0)}))
+(define-fun regular_limit () U64 (ite amsterdam (umin gas_limit {w64(1 << 24)}) gas_limit))
+(define-fun accepted () Bool (bvule (umax intrinsic gas_floor) regular_limit))
+(define-fun regular () U64 (bvsub regular_limit intrinsic))
+(define-fun state () U64 (bvsub gas_limit regular_limit))
+(define-fun spent () U64 (satsub (satsub (bvadd regular state) regular_left) state_left))""",
+    hyps=[("budget accepted the limit", "accepted")],
+    goal=f"""(and (= (bvadd intrinsic (bvadd regular state)) gas_limit)
+             (bvule regular gas_limit) (bvule state gas_limit)
+             (bvuge (bvadd regular state) regular)
+             (=> amsterdam (bvule (bvadd regular intrinsic) {w64(1 << 24)}))
+             (=> (not amsterdam) (= state {w64(0)}))
+             (bvuge (bvadd intrinsic spent) intrinsic)
+             (bvule (bvadd intrinsic spent) gas_limit))""",
+    sources=src(TRANSACTION_GAS, "Charges.budget", "Budget.spent"),
+    solver="z3",
 ))
 
 INTRINSIC_DEFS = f"""(declare-const len U64) (declare-const z U64)

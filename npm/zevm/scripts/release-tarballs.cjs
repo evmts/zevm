@@ -43,7 +43,7 @@ function pack() {
   fs.mkdirSync(directory, { recursive: true });
   for (const pkg of packages) {
     if (pkg.name !== main.name) checkAddon(pkg);
-    const [result] = JSON.parse(execFileSync("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", directory], { cwd: pkg.dir }));
+    const [result] = Object.values(JSON.parse(execFileSync("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", directory], { cwd: pkg.dir })));
     assert.equal(result.name, pkg.name);
     assert.equal(result.version, main.version);
     assert.equal(result.filename, filename(pkg.name));
@@ -68,17 +68,11 @@ async function publish() {
       assert.equal((await response.json()).dist.integrity, integrity, pkg.name + " already exists with different content");
     }
   }
-  const token = (process.env.NODE_AUTH_TOKEN || process.env.NPM_TOKEN || "").trim();
   const publishEnv = { ...process.env };
   delete publishEnv.NODE_AUTH_TOKEN;
   delete publishEnv.NPM_TOKEN;
-  if (token) {
-    publishEnv["npm_config_//registry.npmjs.org/:_authToken"] = token;
-  } else {
-    // Pure OIDC Trusted Publishing: prevent any blank _authToken in .npmrc from
-    // short-circuiting npm's GitHub Actions OIDC token exchange.
-    publishEnv.NPM_CONFIG_USERCONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
-  }
+  delete publishEnv["npm_config_//registry.npmjs.org/:_authToken"];
+  publishEnv.NPM_CONFIG_USERCONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
   for (const file of pending) {
     execFileSync("npm", ["publish", file, "--registry=https://registry.npmjs.org", "--provenance", "--access", "public", "--tag", tag], { stdio: "inherit", env: publishEnv });
   }

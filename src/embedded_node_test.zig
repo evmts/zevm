@@ -564,10 +564,11 @@ test "an Amsterdam node executes Amsterdam rules in eth_call, receipts, logs, an
     const allocator = std.testing.allocator;
     const Case = struct { config: [:0]const u8, amsterdam: bool, sstore_gas: u64 };
     const cases = [_]Case{
-        // 21000 intrinsic + 6 for two PUSH1 + a cold new slot under each fork.
+        // Intrinsic gas + 6 for two PUSH1 + a cold new slot under each fork.
+        // An Amsterdam call without value pays 15,000 (EIP-2780).
         .{ .config = "{\"hardfork\":\"osaka\"}", .amsterdam = false, .sstore_gas = 21_006 + 22_100 },
-        .{ .config = "{\"hardfork\":\"amsterdam\"}", .amsterdam = true, .sstore_gas = 21_006 + 12_100 + 64 * 1_530 },
-        .{ .config = "{\"hardfork\":\"bogota\"}", .amsterdam = true, .sstore_gas = 21_006 + 12_100 + 64 * 1_530 },
+        .{ .config = "{\"hardfork\":\"amsterdam\"}", .amsterdam = true, .sstore_gas = 15_006 + 12_100 + 64 * 1_530 },
+        .{ .config = "{\"hardfork\":\"bogota\"}", .amsterdam = true, .sstore_gas = 15_006 + 12_100 + 64 * 1_530 },
     };
     for (cases) |case| {
         const node = embedded_node.zevm_node_create(case.config.ptr) orelse return error.TestUnexpectedResult;
@@ -586,6 +587,10 @@ test "an Amsterdam node executes Amsterdam rules in eth_call, receipts, logs, an
         defer accounts.deinit();
         const from = (try rpcOk(accounts)).array.items[0].string;
 
+        // From Amsterdam a transfer to a new account also pays for the account.
+        const fund = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"anvil_setBalance\",\"params\":[\"0x000000000000000000000000000000000000beef\",\"0x1\"]}");
+        defer fund.deinit();
+        _ = try rpcOk(fund);
         const transfer_receipt = try sendAndMine(node, from, "0x000000000000000000000000000000000000beef", "0x7b");
         defer transfer_receipt.deinit();
         const transfer = (try rpcOk(transfer_receipt)).object;
@@ -674,7 +679,7 @@ test "Amsterdam SLOTNUM uses the estimated gas when mined" {
     const estimate = try rpcResult(node, body);
     defer estimate.deinit();
     const gas = try std.fmt.parseInt(u64, (try rpcOk(estimate)).string, 0);
-    try std.testing.expectEqual(@as(u64, 21_004), gas);
+    try std.testing.expectEqual(@as(u64, 15_004), gas);
 
     const mined = try sendAndMine(node, from, to, "0x0");
     defer mined.deinit();

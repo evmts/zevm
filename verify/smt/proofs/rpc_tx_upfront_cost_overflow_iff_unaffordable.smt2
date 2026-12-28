@@ -8,7 +8,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/tx_submission.zig:620 (checkedTotalCost)
+;; --- src/rpc/handlers/tx_submission.zig:610 (checkedTotalCost)
 ;;   | fn checkedTotalCost(value: u256, max_gas_cost: u256, max_blob_gas_cost: u256) error{Overflow}!u256 {
 ;;   |     const fee_cost = try std.math.add(u256, max_gas_cost, max_blob_gas_cost);
 ;;   |     return std.math.add(u256, value, fee_cost);

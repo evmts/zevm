@@ -75,8 +75,11 @@ pub const ExecutionRequest = struct {
     value: u256,
     /// Calldata for calls, init code for creations.
     input: []const u8,
-    /// Execution gas: the gas limit minus intrinsic gas.
+    /// Execution gas: the gas limit minus intrinsic gas. From Amsterdam this is
+    /// the regular part only; see `state_gas`.
     gas: u64,
+    /// EIP-8037 state gas reservoir. Zero before Amsterdam.
+    state_gas: u64 = 0,
     /// Effective gas price reported by GASPRICE.
     gas_price: u256,
     /// Deployed code of `to`. Ignored for creations.
@@ -114,6 +117,8 @@ pub const ExecutionResult = struct {
     failure: ?ExecutionFailure = null,
     evaluator: Evaluator = .external,
     gas_left: u64,
+    /// Unspent part of `ExecutionRequest.state_gas`.
+    state_gas_left: u64 = 0,
     output: []const u8,
     refund_counter: u64 = 0,
     logs: []const guillotine_mini.Log = &.{},
@@ -125,6 +130,7 @@ pub const ExecutionResult = struct {
         failure: ?ExecutionFailure = null,
         evaluator: Evaluator = .external,
         gas_left: u64,
+        state_gas_left: u64 = 0,
         output: []const u8 = &.{},
         refund_counter: u64 = 0,
         logs: []const guillotine_mini.Log = &.{},
@@ -141,6 +147,7 @@ pub const ExecutionResult = struct {
             .failure = fields.failure,
             .evaluator = fields.evaluator,
             .gas_left = fields.gas_left,
+            .state_gas_left = fields.state_gas_left,
             .output = output,
             .refund_counter = fields.refund_counter,
             .logs = logs,
@@ -324,6 +331,7 @@ fn executeGuillotineMini(
     // bytecode: deployed code for calls, init code for creations.
     evm.setBytecode(if (request.to != null) request.code else request.input);
     evm.setAccessList(effective_access_list);
+    evm.setStateGasReservoir(request.state_gas);
 
     const call_params: GuillotineMiniEvm.CallParams = if (request.to) |to|
         .{ .call = .{
@@ -355,6 +363,7 @@ fn executeGuillotineMini(
             .failure = failure,
             .evaluator = .guillotine_mini,
             .gas_left = result.gas_left,
+            .state_gas_left = evm.getStateGasReservoir(),
             .output = result_output,
             .refund_counter = result.refund_counter,
             .logs = result.logs,
@@ -368,6 +377,7 @@ fn executeGuillotineMini(
         .failure = failure,
         .evaluator = .guillotine_mini,
         .gas_left = result.gas_left,
+        .state_gas_left = evm.getStateGasReservoir(),
         .output = result_output,
         .refund_counter = result.refund_counter,
         .logs = result.logs,
