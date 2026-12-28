@@ -4,7 +4,7 @@
   "type": "module",
   "engines": { "node": ">=22.19.0" },
   "scripts": {
-    "test": "node --test test/evidence_sync.test.mjs test/flow.test.ts"
+    "test": "node --test test/evidence_sync.test.mjs test/rollback.test.mjs test/flow.test.ts"
   },
   "dependencies": {
     "@smthrs/engine-store": "1.0.0-rc.29",

@@ -35,6 +35,7 @@ test {
     _ = @import("handlers/eth_read_test.zig");
     _ = @import("handlers/eth_config.zig");
     _ = @import("handlers/simulation_test.zig");
+    _ = @import("handlers/simulation_execution_test.zig");
     _ = @import("handlers/tx_submission_test.zig");
     _ = @import("handlers/txpool_test.zig");
     _ = @import("handlers/dev_erc20_test.zig");

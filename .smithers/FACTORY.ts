@@ -111,7 +111,7 @@ export const factory = S.Factory({
     },
     "change.updated": {
       flow: "checks/review",
-      description: "Re-review every updated Change before maintainer merge"
+      description: "Review each updated Change before merge through GitHub"
     },
     "change.landed": {
       flow: ["wiki-refresh", "docs-publish"],
@@ -163,14 +163,13 @@ export const factory = S.Factory({
       "Run bounded optimization hill-climb & microarch regression gate"
     )
   },
-  // Permanent Smithers Cloud switchover:
-  // Smithers Cloud lands reviewed Changes and pushes main to GitHub,
-  // which automatically triggers GitHub Actions CI, docs publishing (zevm.sh),
-  // Lighthouse backpressure audits, and tagged npm/GitHub releases.
+  // GitHub owns main. Send changes as PRs so an authorized maintainer or
+  // agent can merge after independent review and required checks. Native
+  // Smithers approval permissions do not grant GitHub write access.
   github: S.Github.Policy({
-    mirror: "push",
+    mirror: "pull",
     issues: "two-way",
-    changes: "land",
+    changes: "send-upstream",
     maintainers: ["roninjin10"],
     dailyTokens: 100_000_000,
     protectedPaths: [
@@ -192,8 +191,7 @@ export const factory = S.Factory({
     ]
   }),
   policy: {
-    lifecycle: { docs: "evergreen", tests: "evergreen" },
-    approvals: { approve: "person", merge: "person" }
+    lifecycle: { docs: "evergreen", tests: "evergreen" }
   },
   machine: {
     vcpus: 4,

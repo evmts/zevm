@@ -339,3 +339,68 @@ test "parseHexDataBytes checks every byte value in each vector lane and tail" {
         }
     }
 }
+
+test "quantity and data differ on padded bytes and agree on full words (#44, #48)" {
+    var text = [_]u8{'f'} ** 67;
+    text[0] = '0';
+    text[1] = 'x';
+    for (1..66) |digits| {
+        const value = text[0 .. digits + 2];
+        if (digits <= 64) {
+            const expected = @as(u256, std.math.maxInt(u256)) >> @as(u8, @intCast(4 * (64 - digits)));
+            try std.testing.expectEqual(expected, try parseQuantityString(u256, value));
+        } else {
+            try std.testing.expectError(error.InvalidParams, parseQuantityString(u256, value));
+        }
+        if (digits % 2 == 0) {
+            try validateHexData(value);
+        } else {
+            try std.testing.expectError(error.InvalidParams, validateHexData(value));
+        }
+    }
+    text[2] = '0';
+    try validateHexData(text[0..66]);
+    try std.testing.expectError(error.InvalidParams, parseQuantityString(u256, text[0..66]));
+}
+
+test "history: simulation selectors retain exact heights independently of the current head" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0xb9258d8);
+    for (0..1024) |_| {
+        const head = prng.random().int(u64);
+        const height = prng.random().int(u64);
+        var buf: [18]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "0x{x}", .{height});
+        // Admission of a future height belongs to readStateAtBlock. Never
+        // clamp the value during parsing, or the caller cannot reject it.
+        try t.expectEqual(height, try resolveTrustedBlockSelector(head, .{ .string = text }));
+        try t.expectEqual(head, try resolveTrustedBlockSelector(head, .{ .string = "latest" }));
+        try t.expectEqual(@as(u64, 0), try resolveTrustedBlockSelector(head, .{ .string = "earliest" }));
+    }
+    try t.expectError(error.InvalidParams, resolveTrustedBlockSelector(1, .{ .string = "0x10000000000000000" }));
+    try t.expectError(error.InvalidParams, resolveTrustedBlockSelector(1, .{ .integer = 1 }));
+}
+
+test "display history: mixed-case data decodes across vector and scalar boundaries" {
+    // 58bc33e and 93bd275: each chunk consumes 32 hex digits and emits
+    // 16 bytes. Exercise all byte values at every lane and in the tail.
+    const upper = "0123456789ABCDEF";
+    const lower = "0123456789abcdef";
+    var text: [2 + 2 * 65]u8 = undefined;
+    @memcpy(text[0..2], "0x");
+    var bytes: [65]u8 = undefined;
+    var out: [66]u8 = undefined;
+    for (0..256) |start| {
+        for (&bytes, 0..) |*byte, i| {
+            byte.* = @truncate(start + 37 * i);
+            text[2 + 2 * i] = upper[byte.* >> 4];
+            text[3 + 2 * i] = lower[byte.* & 15];
+        }
+        for ([_]usize{ 0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65 }) |len| {
+            const value = std.json.Value{ .string = text[0 .. 2 + 2 * len] };
+            try std.testing.expectEqual(len, try hexDataByteLen(value));
+            try decodeHexDataInto(value, out[1..][0..len]);
+            try std.testing.expectEqualSlices(u8, bytes[0..len], out[1..][0..len]);
+        }
+    }
+}

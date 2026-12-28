@@ -22,8 +22,10 @@ export interface WasmPostQuantumOptions {
 export interface WasmForkOptions {
   /** Upstream HTTP(S) JSON-RPC URL. Requests go through `fetch`. */
   url: string;
-  /** Pinned upstream block. Defaults to `latest`. */
+  /** Expected height. Defaults to latest when no hash is supplied. */
   blockNumber?: number | bigint;
+  /** Strict historical replay. Requires eth_getBlockByHash and EIP-1898 state reads. */
+  blockHash?: string;
 }
 
 export interface WasmBackendOptions {

@@ -3005,7 +3005,16 @@ test "engine newPayload stores a locally built payload until forkchoice applies 
 }
 
 test "engine forkchoice removes canonicalized payload transactions from txpool" {
-    var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, null);
+    try checkPayloadForkchoice(false);
+}
+
+test "GPU shadow checks both local previews without consuming the pooled transfer or shadowing import" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    try checkPayloadForkchoice(true);
+}
+
+fn checkPayloadForkchoice(shadow: bool) !void {
+    var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, .{ .gpu_shadow = shadow });
     defer rt.deinit();
 
     var handlers = dispatcher.HandlerRegistry{};
@@ -3054,6 +3063,7 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
         .s = signed.s,
     });
 
+    const balance = try rt.state.getBalance(recipient);
     const head = try rt.blockchain.getCanonicalHeadBlock();
     const head_text = try hashText(allocator, head.hash);
 
@@ -3078,6 +3088,30 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
 
     const payload = try getObjectField(build_response.result.?, "executionPayload");
     const imported_hash = try rpcHashFromValue(try getObjectField(payload, "blockHash"));
+
+    if (shadow) {
+        try std.testing.expectEqual(1, rt.gpu_shadow.?.checked);
+        const handle = rt.gpu_shadow.?.handle;
+        const job = try rt.createEnginePayloadJob(head.hash, .{
+            .timestamp = 1,
+            .fee_recipient = try parseTestAddress(validAddress().string),
+            .prev_randao = @splat(0),
+            .parent_beacon_block_root = [_]u8{0} ** 32,
+            .has_withdrawals = true,
+            .payload_version = 3,
+        });
+        const id = try std.fmt.allocPrint(allocator, "0x{x:0>16}", .{job});
+        var preview = try dispatchOneStringParam(&handlers, "engine_getPayloadV3", id);
+        defer preview.deinit(std.testing.allocator);
+        try std.testing.expect(preview.error_value == null);
+        const built = try getObjectField(preview.result.?, "executionPayload");
+        try std.testing.expectEqual(imported_hash, try rpcHashFromValue(try getObjectField(built, "blockHash")));
+        try std.testing.expectEqual(2, rt.gpu_shadow.?.checked);
+        try std.testing.expectEqual(handle, rt.gpu_shadow.?.handle);
+        try std.testing.expectEqual(balance, try rt.state.getBalance(recipient));
+        try std.testing.expectEqual(0, rt.head_block_number);
+        try std.testing.expectEqual(1, rt.pool.items().len);
+    }
 
     const expected_blobs = std.json.Array.init(allocator);
     var new_payload_params = std.json.Array.init(allocator);
@@ -3107,6 +3141,11 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
     defer forkchoice_response.deinit(std.testing.allocator);
     try std.testing.expect(forkchoice_response.error_value == null);
     try std.testing.expectEqual(@as(usize, 0), rt.pool.items().len);
+    if (rt.gpu_shadow) |gpu| {
+        try std.testing.expectEqual(2, gpu.checked);
+        try std.testing.expectEqual(0, gpu.mismatches);
+        try std.testing.expectEqual(0, gpu.skipped);
+    }
 }
 
 test "engine forkchoice payload attributes produce getPayload result" {
@@ -3888,4 +3927,164 @@ test "anvil_loadState rejects JSON nested beyond the depth limit" {
     try expectErrorCode(&rt, "anvil_loadState", .{ .array = params }, jsonrpc.envelope.ErrorCode.INVALID_PARAMS);
 
     try std.testing.expectEqual(@as(u256, 9), try rt.getBalance(existing));
+}
+
+fn sizeHistoryHeader() primitives.BlockHeader.BlockHeader {
+    var header = primitives.BlockHeader.init();
+    header.base_fee_per_gas = 7;
+    header.withdrawals_root = primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT;
+    header.blob_gas_used = 0;
+    header.excess_blob_gas = 0;
+    header.parent_beacon_block_root = [_]u8{0} ** 32;
+    return header;
+}
+
+test "size history: the requests field can widen the outer block prefix" {
+    const allocator = std.testing.allocator;
+    const requests = [_]u8{0x11} ** 32;
+    var header = sizeHistoryHeader();
+    var buf: [1024]u8 = undefined;
+    const header_size = (try primitives.BlockHeader.rlpEncodeInto(&header, &buf)).?.len;
+    const raw = try allocator.alloc(u8, 65_536);
+    defer allocator.free(raw);
+    @memset(raw, 2);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+
+    // 2db489f: a sidecar field adds 33 bytes plus any change in the
+    // outer list prefix. Differentially check against full serialization.
+    for (65_500..65_540) |payload| {
+        // One typed envelope and its list each have a three-byte prefix,
+        // followed by one byte each for empty ommers and withdrawals.
+        const len = payload - header_size - 8;
+        const txs = [_]primitives.BlockBody.TransactionData{.{ .raw = raw[0..len] }};
+        const body = primitives.BlockBody.BlockBody{ .transactions = &txs, .ommers = &.{}, .withdrawals = &.{} };
+        header.requests_hash = null;
+        const before = try primitives.Block.from(&header, &body, allocator);
+        const measured = try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, requests);
+        const crosses = payload < 65_536 and payload + 33 >= 65_536;
+        const growth: u64 = if (crosses) 34 else 33;
+        try std.testing.expectEqual(before.size + growth, measured);
+        header.requests_hash = requests;
+        const after = try primitives.Block.from(&header, &body, allocator);
+        try std.testing.expectEqual(after.size, measured);
+        try std.testing.expectEqual(after.size, try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, requests));
+    }
+}
+
+test "size history: Engine and import agree at the Osaka block ceiling" {
+    const chain_import = @import("../chain_import.zig");
+    const requests = [_]u8{0x22} ** 32;
+    const header = sizeHistoryHeader();
+    var buf: [1024]u8 = undefined;
+    const header_size = (try primitives.BlockHeader.rlpEncodeInto(&header, &buf)).?.len;
+    // Repeat an immutable slice so this test needs only 64 KiB of storage.
+    // Each full typed item consumes exactly 65,536 bytes including its prefix.
+    const raw = try std.testing.allocator.alloc(u8, 65_533);
+    defer std.testing.allocator.free(raw);
+    @memset(raw, 2);
+    var txs: [128]primitives.BlockBody.TransactionData = undefined;
+    for (&txs) |*tx| tx.* = .{ .raw = raw };
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    for ([_]usize{ 8_388_607, 8_388_608, 8_388_609 }) |target| {
+        // Two four-byte list prefixes, two empty lists, the 33-byte field
+        // and the last item's three-byte prefix sit outside its raw bytes.
+        const tail = target - 127 * 65_536 - header_size - 8 - 2 - 33 - 3;
+        txs[127].raw = raw[0..tail];
+        const body = primitives.BlockBody.BlockBody{ .transactions = &txs, .ommers = &.{}, .withdrawals = &.{} };
+        const without = try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, null);
+        const full = try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, requests);
+        try std.testing.expectEqual(target, full);
+        try std.testing.expectEqual(without + 33, full);
+        try chain_import.validateBlockRlpSize(full, .PRAGUE);
+        try chain_import.validateBlockRlpSize(without, .OSAKA);
+        const imported = chain_import.validateBlockRlpSize(full, .OSAKA);
+        const built = block_builder.validateBlockRlpSize(@intCast(full), .osaka);
+        if (target > 8_388_608) {
+            try std.testing.expectError(error.BlockRlpSizeExceeded, imported);
+            try std.testing.expectError(error.BlockRlpSizeExceeded, built);
+        } else {
+            try imported;
+            try built;
+        }
+    }
+}
+
+fn compareEngineSize(_: void, input: []const u8) !void {
+    if (input.len < 5) return;
+    var header = sizeHistoryHeader();
+    header.gas_used = input[0];
+    header.timestamp = std.mem.readInt(u32, input[1..5], .little);
+    const requests = [_]u8{0x33} ** 32;
+    const raw = input[0..@min(input.len, 4096)];
+    const split = input[1] % raw.len;
+    const txs = [_]primitives.BlockBody.TransactionData{
+        .{ .raw = "\xc1\x01" },
+        .{ .raw = raw[0..split] },
+        .{ .raw = raw[split..] },
+    };
+    const withdrawals = [_]primitives.BlockBody.Withdrawal{
+        .{ .index = input[0], .amount = input[2] },
+        .{ .validator_index = input[3], .amount = input[4] },
+    };
+    const body = primitives.BlockBody.BlockBody{
+        .transactions = &txs,
+        .ommers = &.{},
+        .withdrawals = withdrawals[0 .. input[4] % 3],
+    };
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    const measured = try dispatch_wiring.engineBlockRlpSize(empty.allocator(), &header, &body, requests);
+    header.requests_hash = requests;
+    const serialized = try primitives.Block.from(&header, &body, std.testing.allocator);
+    try std.testing.expectEqual(serialized.size, measured);
+}
+
+test "size history: fuzz mixed envelope and withdrawal lengths without allocation" {
+    var prng = std.Random.DefaultPrng.init(0x9f54b20);
+    var bytes: [512]u8 = undefined;
+    for (5..bytes.len + 1) |len| {
+        prng.random().bytes(bytes[0..len]);
+        try compareEngineSize({}, bytes[0..len]);
+    }
+    try std.testing.fuzz({}, compareEngineSize, .{ .corpus = &.{
+        "\x02\x00\x7f\x80\xff",
+        "\x02\x37\x80\x7f\x01" ++ "\x00" ** 56,
+        "\xc0\xff\x02\x01\x80" ++ "\x02" ** 256,
+    } });
+}
+
+// Before d4ea340 storage used the quantity formatter for balances.
+// The same number has two distinct wire contracts.
+test "display history: HTTP balances are quantities and storage is exactly 32 bytes" {
+    const allocator = std.testing.allocator;
+    const server = @import("server.zig");
+    var rt = try runtime_mod.NodeRuntime.init(allocator, null);
+    defer rt.deinit();
+    var handlers = dispatcher.HandlerRegistry{};
+    dispatch_wiring.install(&handlers, &rt);
+
+    const addr = "0x0000000000000000000000000000000000000042";
+    const address = try primitives.Address.fromHex(addr);
+    const requests = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBalance\",\"params\":[\"" ++ addr ++ "\",\"latest\"]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"eth_getStorageAt\",\"params\":[\"" ++ addr ++ "\",\"0x1\",\"latest\"]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_getStorageAt\",\"params\":[\"" ++ addr ++ "\",\"0x" ++ "0" ** 63 ++ "1\",\"latest\"]}",
+    };
+    for (0..65) |digits| {
+        const value: u256 = if (digits == 0) 0 else @as(u256, 0xa) << @intCast(4 * (digits - 1));
+        try rt.setBalance(address, value);
+        try rt.setStorage(address, 1, value);
+        var word: [66]u8 = undefined;
+        var quantity: [66]u8 = undefined;
+        const fixed = try std.fmt.bufPrint(&word, "0x{x:0>64}", .{value});
+        const minimal = try std.fmt.bufPrint(&quantity, "0x{x}", .{value});
+        for (requests, 0..) |body, index| {
+            var response = try server.handleHttpRequestForTest(allocator, .POST, body, &handlers);
+            defer response.deinit(allocator);
+            try std.testing.expectEqual(std.http.Status.ok, response.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, response.body.?, .{});
+            defer parsed.deinit();
+            const result = parsed.value.object.get("result") orelse return error.MissingResult;
+            try std.testing.expectEqualStrings(if (index == 0) minimal else fixed, result.string);
+        }
+    }
 }

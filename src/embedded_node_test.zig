@@ -11,6 +11,7 @@ const pending = 2;
 const primitives = @import("primitives");
 
 const upstream_url = "http://upstream.test/";
+const replay_hash = "0x" ++ "12" ** 32;
 const funded = "0x00000000000000000000000000000000000000aa";
 const contract = "0x00000000000000000000000000000000000000cc";
 // PUSH1 0 SLOAD PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN: returns slot 0.
@@ -21,6 +22,8 @@ const slot0_value = "0x000000000000000000000000000000000000000000000000000000000
 /// to scalar reads. Records every method it serves.
 const Upstream = struct {
     served: std.ArrayList([]const u8) = .empty,
+    strict: bool = false,
+    missing: enum { none, header, state } = .none,
 
     fn deinit(self: *Upstream) void {
         for (self.served.items) |method| std.testing.allocator.free(method);
@@ -44,6 +47,24 @@ const Upstream = struct {
         const method = body.value.object.get("method").?.string;
         const params = body.value.object.get("params").?.array.items;
         try self.served.append(a, try a.dupe(u8, method));
+
+        if (self.strict) {
+            if (std.mem.eql(u8, method, "eth_getBlockByHash")) {
+                try std.testing.expectEqualStrings(replay_hash, params[0].string);
+                try std.testing.expect(!params[1].bool);
+                if (self.missing == .header) return a.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}");
+                return a.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"number\":\"0x64\",\"hash\":\"" ++
+                    replay_hash ++ "\",\"timestamp\":\"0x6553f100\",\"gasLimit\":\"0x1c9c380\",\"parentHash\":\"" ++
+                    replay_hash ++ "\"}}");
+            }
+            try std.testing.expect(params.len >= 2 and params[params.len - 1] == .object);
+            const tag = params[params.len - 1].object;
+            try std.testing.expectEqualStrings(replay_hash, tag.get("blockHash").?.string);
+            try std.testing.expect(!tag.get("requireCanonical").?.bool);
+            if (self.missing == .state) {
+                return a.dupe(u8, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"pruned\"}}");
+            }
+        }
 
         const address = if (params.len > 0 and params[0] == .string) params[0].string else "";
         const result: ?[]const u8 = if (std.mem.eql(u8, method, "eth_getBalance"))
@@ -155,6 +176,38 @@ test "zevm_node_create rejects unknown hardforks and unknown fields" {
     try std.testing.expect(embedded_node.zevm_node_create("{\"enable_pq_precompiles\":\"yes\"}") == null);
     try std.testing.expect(embedded_node.zevm_node_create("{\"hard_fork\":\"osaka\"}") == null);
     try std.testing.expect(embedded_node.zevm_node_create("{\"fork_block_number\":5}") == null);
+    try std.testing.expect(embedded_node.zevm_node_create("{\"fork_block_hash\":\"" ++ replay_hash ++ "\"}") == null);
+    const config = "{\"fork_url\":\"" ++ upstream_url ++ "\",\"fork_block_hash\":";
+    try std.testing.expect(embedded_node.zevm_node_create(config ++ "\"0x1234\"}") == null);
+    try std.testing.expect(embedded_node.zevm_node_create(config ++ "[1,2,3]}") == null);
+}
+
+test "fork_root_test strict step ABI preserves the hash through replay and reports unavailable upstream data" {
+    const config = "{\"fork_url\":\"" ++ upstream_url ++ "\",\"fork_block_hash\":\"" ++ replay_hash ++ "\"}";
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"" ++
+        contract ++ "\"},\"latest\"]}";
+    inline for (.{ .none, .header, .state }) |missing| {
+        const node = embedded_node.createNode(config, .replay) orelse return error.TestUnexpectedResult;
+        defer embedded_node.destroyNode(node);
+        var upstream = Upstream{ .strict = true, .missing = missing };
+        defer upstream.deinit();
+        const outcome = try drive(&node.runtime, &upstream, call);
+        defer std.testing.allocator.free(outcome.body);
+        try std.testing.expectEqual(@as(c_int, ok), outcome.status);
+        try std.testing.expectEqual(@as(usize, 1), upstream.count("eth_getBlockByHash"));
+        try std.testing.expectEqual(@as(usize, 0), upstream.count("eth_getBlockByNumber"));
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, outcome.body, .{});
+        defer parsed.deinit();
+        if (missing == .none) {
+            try std.testing.expectEqualStrings(slot0_value, parsed.value.object.get("result").?.string);
+            try std.testing.expect(upstream.count("eth_getStorageAt") > 0);
+        } else {
+            const failure = parsed.value.object.get("error") orelse return error.ExpectedRpcError;
+            try std.testing.expectEqual(@as(i64, -32016), failure.object.get("code").?.integer);
+            try std.testing.expectEqualStrings("ForkBlockUnavailable", failure.object.get("message").?.string);
+            if (missing == .header) try std.testing.expectEqual(@as(usize, 1), upstream.served.items.len);
+        }
+    }
 }
 
 test "enable_pq_precompiles exposes the NTT precompile to eth_call" {

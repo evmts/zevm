@@ -5,6 +5,37 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const native = require(path.resolve(process.argv[2]));
+const txHistory = require('./tx-history.cjs');
+for (const fork of ['frontier', 'tangerineWhistle']) txHistory.forkBoundary(native, fork, false);
+for (const fork of ['spuriousDragon', 'cancun']) txHistory.forkBoundary(native, fork, true);
+for (const fork of ['prague', 'osaka']) txHistory.gasCap(native, fork);
+txHistory.rejected(native);
+assert.deepEqual(txHistory.createSequence(native, true), txHistory.createSequence(native, false));
+console.log('Managed signing, submission errors, Osaka cap and CREATE receipts passed');
+const indexes = native.nodeCreate('{}');
+try {
+  require('./index-history.cjs')(json => native.nodeRpc(indexes, json));
+} finally {
+  native.nodeDestroy(indexes);
+}
+const simulation = native.nodeCreate('{}');
+try {
+  require('./simulation-history.cjs')(json => native.nodeRpc(simulation, json));
+} finally {
+  native.nodeDestroy(simulation);
+}
+const runtimeHistory = native.nodeCreate('{}');
+try {
+  require('./runtime-history.cjs')(json => native.nodeRpc(runtimeHistory, json));
+} finally {
+  native.nodeDestroy(runtimeHistory);
+}
+const historical = native.nodeCreate('{}');
+try {
+  require('./rpc-history.cjs')(json => native.nodeRpc(historical, json));
+} finally {
+  native.nodeDestroy(historical);
+}
 const node = native.nodeCreate('{"chain_id":31337}');
 const other = native.nodeCreate('{}');
 const address = '0x0000000000000000000000000000000000000123';
@@ -302,6 +333,12 @@ function flatLsmFullClientSmoke() {
 }
 
 flatLsmFullClientSmoke();
+const storageHistory = require('./storage-history.cjs');
+for (const engine of ['legacy_disk', 'flat_lsm']) {
+  storageHistory.recover(native, engine);
+  storageHistory.exclusion(native, path.resolve(process.argv[2]), engine);
+}
+storageHistory.damagedBatch(native);
 // Exercise the public SDK against the exact addon being qualified.
 require('node:child_process').execFileSync(process.execPath, [path.join(__dirname, 'dev-state-smoke.mjs')], {
   env: { ...process.env, ZEVM_NATIVE_PATH: path.resolve(process.argv[2]) },

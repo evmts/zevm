@@ -95,6 +95,15 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
     exit 0
 fi
 
+# Arithmetic must see a positive decimal integer that fits Bash's signed
+# counter. A zero deadline used to mark every target PASS without running it.
+for budget in "$SECONDS_PER_TARGET" "$JOBS"; do
+    if [[ ! "$budget" =~ ^[1-9][0-9]*$ ]] || ! [ "$budget" -gt 0 ] 2>/dev/null; then
+        echo "ERROR: --seconds and --jobs must be positive decimal integers" >&2
+        exit 2
+    fi
+done
+
 if [[ "$LOCAL_MODE" -eq 0 && -z "$REMOTE_HOST" ]]; then
     if [[ "$(uname -s)" != "Linux" ]]; then
         echo "ERROR: set FUZZ_REMOTE_HOST to an Ubuntu SSH destination or use --local on Linux" >&2
@@ -175,16 +184,18 @@ run_local_linux() {
         if [[ "$step" == "test" ]]; then
             filter_flag="-Dtest-filter"
         fi
-        local deadline=$(( $(date +%s) + SECONDS_PER_TARGET ))
+        local started
+        started="$(date +%s)"
         local attempt=0
         : >"$log"
 
         while true; do
             local now
             now="$(date +%s)"
-            local remaining=$(( deadline - now ))
+            local remaining=$(( SECONDS_PER_TARGET - (now - started) ))
             if [[ "$remaining" -le 0 ]]; then
-                return 0
+                echo "ERROR: deadline reached without a successful fuzz attempt for $name" >>"$log"
+                return 1
             fi
 
             local attempt_log="${log}.attempt${attempt}"

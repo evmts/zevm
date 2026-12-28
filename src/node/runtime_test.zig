@@ -1278,6 +1278,16 @@ test "NodeRuntime snapshot OOM at the cap keeps the oldest snapshot" {
     }
     try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.snapshots.count());
 
+    // At capacity even repeated upstream probes must fail before allocating.
+    // The next public id and all caller checkpoints remain available.
+    const next_id = rt.next_snapshot_id;
+    const budget = failing.alloc_index;
+    for (0..32) |_| try std.testing.expectError(error.TooManySnapshots, rt.takeProbeSnapshot());
+    try std.testing.expectEqual(budget, failing.alloc_index);
+    try std.testing.expectEqual(next_id, rt.next_snapshot_id);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.snapshots.items.len);
+    try std.testing.expectEqual(runtime.MAX_SNAPSHOTS, rt.state.journaled_state.account_cache.checkpoints.items.len);
+
     failing.fail_index = failing.alloc_index;
     try std.testing.expectError(error.OutOfMemory, rt.snapshot());
     failing.fail_index = std.math.maxInt(usize);
@@ -1954,4 +1964,76 @@ test "GPU shadow checks mined transfers, creation, storage and logs from a local
     try std.testing.expectEqual(0, rt.gpu_shadow.?.mismatches);
     try std.testing.expectEqual(3, rt.head_block_number);
     try expectEngineHeadMatches(&rt, &rt, 3);
+}
+
+test "child fee history: mining ranks by the overridden fee and charges that price" {
+    const allocator = std.testing.allocator;
+    // At base 90 the capped sender wins 11 to 10. At 91 the tips tie
+    // and the higher fee cap wins. At 100 the capped sender pays a tip of 1.
+    for ([_]u8{ 90, 91, 100 }) |base| {
+        var rt = try runtime.NodeRuntime.init(allocator, null);
+        defer rt.deinit();
+        rt.base_fee = 1;
+        rt.dev_runtime.config.next_block_base_fee_per_gas = base;
+        const to = runtime.DEFAULT_DEV_ACCOUNTS[3];
+        var hashes: [2][32]u8 = undefined;
+        for ([_]u8{ 101, 120 }, [_]u8{ 100, 10 }, 0..) |cap, priority, i| {
+            // Unsigned dev transfers through the pool, with a typed envelope
+            // for chain 31337, nonce zero, gas 21000 and no data or value.
+            const raw = [_]u8{ 2, 0xe4, 0x82, 0x7a, 0x69, 0x80, priority, cap, 0x82, 0x52, 0x08, 0x94 } ++
+                to.bytes ++ [_]u8{ 0x80, 0x80, 0xc0, 0x80, 0x80, 0x80 };
+            hashes[i] = tx_encoding.transactionHash(&raw);
+            try rt.pool.add(allocator, .{
+                .sender = runtime.DEFAULT_DEV_ACCOUNTS[i + 1],
+                .nonce = 0,
+                .gas_limit = 21_000,
+                .max_fee_per_gas = cap,
+                .max_priority_fee_per_gas = priority,
+                .receipt_type = .eip1559,
+                .to = to,
+                .hash = hashes[i],
+                .raw = &raw,
+            });
+        }
+
+        try rt.mineBlocks(1, 0);
+        const block = (try rt.blockchain.getBlockByNumber(1)).?;
+        try std.testing.expectEqual(@as(u256, base), block.header.base_fee_per_gas.?);
+        try std.testing.expectEqual(@as(usize, 2), block.body.transactions.len);
+        const first: usize = if (base == 90) 0 else 1;
+        for ([_]usize{ first, 1 - first }, 0..) |sender, index| {
+            const mined = tx_encoding.transactionHash(block.body.transactions[index].raw);
+            try std.testing.expectEqualSlices(u8, &hashes[sender], &mined);
+            const receipt = rt.receipt_index.getByTxHash(mined).?;
+            const price: u256 = if (sender == 0) 101 else base + 10;
+            try std.testing.expectEqual(price, receipt.effective_gas_price);
+        }
+    }
+}
+
+test "GPU execution mines value calls and storage with CPU-equivalent receipts, balances and cached roots" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var cpu = try runtime.NodeRuntime.init(a, null);
+    defer cpu.deinit();
+    var gpu = try runtime.NodeRuntime.init(a, .{ .gpu_execute = true, .gpu_min_calls = 1 });
+    defer gpu.deinit();
+    // Give both chains identical timestamps, even across slow pipeline compilation.
+    for ([_]*runtime.NodeRuntime{ &cpu, &gpu }) |node| {
+        node.time_offset = -@as(i128, std.math.maxInt(u64));
+        node.setNextBlockTimestamp(1_800_000_000);
+    }
+    var hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&cpu, &hashes);
+    try mineEngineTestChain(&gpu, &hashes);
+    // Creation uses CPU. Each subsequent block mixes a plain transfer with
+    // a payable contract that writes 20 slots and emits a log.
+    try std.testing.expectEqual(1, gpu.gpu_shadow.?.fallbacks);
+    try std.testing.expectEqual(2, gpu.gpu_shadow.?.executed);
+    try std.testing.expectEqual(0, gpu.gpu_shadow.?.checked);
+    try expectEngineHeadMatches(&gpu, &cpu, 3);
+    try expectSameReceipts(&gpu, &cpu, &hashes);
+    const contract = gpu.receipt_index.getByTxHash(hashes[0]).?.contract_address.?;
+    try std.testing.expectEqual(16, try gpu.state.getBalance(contract));
+    for (0..20) |i| try std.testing.expectEqual(9, try gpu.state.getStorage(contract, i));
 }

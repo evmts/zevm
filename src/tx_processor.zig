@@ -53,6 +53,14 @@ pub const ExecutionTx = struct {
     tx_hash: ?[32]u8 = null,
 };
 
+/// Non-consensus execution details, captured only for interested callers.
+/// The receipt retains the charged gas used for fee settlement and block roots.
+pub const ExecutionInfo = struct {
+    max_used_gas: u64,
+    failure: ?evm_backend.ExecutionFailure,
+    evaluator: evm_backend.Evaluator,
+};
+
 pub const ProcessTransactionOptions = struct {
     access_list: ?primitives.AccessList.AccessList = null,
     receipt_type: primitives.Receipt.TransactionType = .legacy,
@@ -74,6 +82,8 @@ pub const ProcessTransactionOptions = struct {
     skip_fee_balance_check: bool = false,
     skip_nonce_state_increment: bool = false,
     capture_output: ?*[]u8 = null,
+    /// Written only after a receipt has been committed. Contains no borrowed data.
+    capture_execution: ?*ExecutionInfo = null,
     /// Gas still available in the block. A transaction whose gas limit exceeds
     /// it is rejected with `BlockGasLimitExceeded` before any state change.
     remaining_block_gas: ?u64 = null,
@@ -86,10 +96,12 @@ pub const ProcessTransactionOptions = struct {
     /// pass it: without it the receipt hash falls back to the legacy envelope
     /// hash of the execution fields, which is only right for legacy transactions.
     canonical_tx_hash: ?[32]u8 = null,
-    /// EVM that executes the top-level message. Defaults to guillotine-mini.
+    /// EVM that executes the top-level message. Defaults to the build selection.
     backend: evm_backend.Backend = evm_backend.default_backend,
     /// Optional execution inspector forwarded to the EVM backend.
     inspector: ?guillotine_mini.Inspector = null,
+    /// Does not affect transfer shortcuts or evaluator selection.
+    passive_inspector: ?guillotine_mini.Inspector = null,
     /// Explicit Hardhat console.log sink. When null, falls back to any sink
     /// attached to `HostAdapter` for backwards compatibility.
     console_logs: ?*console_log.ConsoleLogBuffer = null,
@@ -163,11 +175,17 @@ fn executePrecompileOverrideOwned(
     const precompile_result = override.execute(override.context, arena.allocator(), input, gas_limit) catch |err| {
         // Allocation failure is a node fault, not a failed precompile call.
         if (stateError(err) == TxError.OutOfMemory) return TxError.OutOfMemory;
-        return evm_backend.ExecutionResult.initOwned(allocator, .{ .success = false, .gas_left = 0 });
+        return evm_backend.ExecutionResult.initOwned(allocator, .{
+            .success = false,
+            .evaluator = .precompile_override,
+            .failure = if (err == error.OutOfGas) .out_of_gas else .other_halt,
+            .gas_left = 0,
+        });
     };
     const gas_left = if (precompile_result.gas_used > gas_limit) 0 else gas_limit - precompile_result.gas_used;
     return evm_backend.ExecutionResult.initOwned(allocator, .{
         .success = precompile_result.success,
+        .evaluator = .precompile_override,
         .gas_left = gas_left,
         .output = precompile_result.output,
     });
@@ -753,6 +771,7 @@ pub fn processTransactionWithOptions(
             }
             break :blk evm_backend.ExecutionResult{
                 .success = true,
+                .evaluator = .transfer,
                 .gas_left = execution_gas,
                 .output = &.{},
                 .refund_counter = 0,
@@ -810,6 +829,7 @@ pub fn processTransactionWithOptions(
             .blob_versioned_hashes = options.blob_versioned_hashes,
             .precompile_overrides = effective_precompile_overrides,
             .inspector = options.inspector,
+            .passive_inspector = options.passive_inspector,
             .reusable_evm = options.reusable_evm,
             .capture_output = options.capture_output != null,
             .borrow_reusable_result = options.reusable_evm != null,
@@ -937,6 +957,14 @@ pub fn processTransactionWithOptions(
     transaction_checkpoint_open = false;
 
     if (options.capture_output) |output| output.* = captured_output.?;
+    if (options.capture_execution) |info| {
+        info.* = .{
+            .max_used_gas = @max(gas_used_without_floor, gas_floor),
+            .failure = if (result.success) null else result.failure orelse .other_halt,
+            .evaluator = result.evaluator,
+        };
+        std.debug.assert(info.max_used_gas >= effective_gas_used);
+    }
     return receipt;
 }
 

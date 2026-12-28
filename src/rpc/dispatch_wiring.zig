@@ -186,7 +186,7 @@ fn dispatchRawMethod(
     defer rt.runtime_mutex.unlock();
 
     if (rt.isLightMode()) return null;
-    rt.hydrateForkHeader();
+    try rt.requireForkHeader();
     if ((rt.fixture_cache orelse installed_fixture_cache) != null) return null;
 
     var ctx = blockQueryContext(rt);
@@ -225,12 +225,17 @@ fn dispatchMethod(
     defer rt.runtime_mutex.unlock();
 
     if (comptime !runtime_mod.NodeRuntime.light_only_build) {
-        if (!skipsForkHeaderHydration(method_name)) rt.hydrateForkHeader();
+        if (!skipsForkHeaderHydration(method_name)) try rt.requireForkHeader();
+        rt.fork_read_unavailable = false;
     }
-    var result = try dispatchLocked(allocator, rt, method_name, params);
+    var result = dispatchLocked(allocator, rt, method_name, params) catch |err| {
+        if (rt.fork_read_unavailable) return error.ForkBlockUnavailable;
+        return err;
+    };
     // The light-only reactor has no datadir and never enables execution-apis timestamps.
     if (comptime runtime_mod.NodeRuntime.light_only_build) return result;
     errdefer deinitJsonValue(allocator, &result);
+    if (rt.fork_read_unavailable) return error.ForkBlockUnavailable;
     if (rt.disk != null and mutatesCanonicalDiskState(method_name)) {
         if (!isEngineForkchoiceMethod(method_name)) rt.invalidateDiskAccountTracking();
         try rt.persistToDisk();
@@ -2544,6 +2549,7 @@ fn engineGetPayloadValue(
     else
         null;
     var build_opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = if (rt.gpu_shadow) |*shadow| shadow else null,
         .fork = block_builder.hardforkFromEvm(hardfork),
         .hardfork_config = rt.hardfork_config,
         .withdrawals = withdrawals,
@@ -4355,6 +4361,7 @@ fn handleTestingBuildBlockV1(
     var adapter = host_adapter.HostAdapter{ .state = build_state };
     var full_hook_ctx: if (runtime_mod.NodeRuntime.full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
     var build_opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = if (rt.gpu_shadow) |*shadow| shadow else null,
         .fork = block_builder.hardforkFromEvm(hardfork),
         .hardfork_config = rt.hardfork_config,
         .withdrawals = attrs.withdrawals,
@@ -5531,6 +5538,10 @@ fn metadataValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntim
     if (rt.fork_config) |fork| {
         try putOwnedJson(&obj, allocator, "forkUrl", .{ .string = try redactUrlAlloc(allocator, fork.url) });
         try putOwnedJson(&obj, allocator, "forkBlockNumber", if (fork.block_number) |number| try hexQuantity(allocator, number) else .null);
+        if (fork.block_hash) |hash| {
+            const text = try std.fmt.allocPrint(allocator, "0x{x}", .{&hash});
+            try putOwnedJson(&obj, allocator, "forkBlockHash", .{ .string = text });
+        }
     } else {
         try putOwnedJson(&obj, allocator, "forkUrl", .null);
         try putOwnedJson(&obj, allocator, "forkBlockNumber", .null);
@@ -5630,6 +5641,10 @@ fn forkInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntim
     if (rt.fork_config) |fork| {
         try putOwnedJson(&obj, allocator, "url", .{ .string = try redactUrlAlloc(allocator, fork.url) });
         try putOwnedJson(&obj, allocator, "blockNumber", if (fork.block_number) |number| try hexQuantity(allocator, number) else .null);
+        if (fork.block_hash) |hash| {
+            const text = try std.fmt.allocPrint(allocator, "0x{x}", .{&hash});
+            try putOwnedJson(&obj, allocator, "blockHash", .{ .string = text });
+        }
     } else {
         try putOwnedJson(&obj, allocator, "url", .null);
         try putOwnedJson(&obj, allocator, "blockNumber", .null);
@@ -5696,4 +5711,44 @@ fn matchFixtureResponse(
         return error.SimulationRpcError;
     }
     return response.result orelse .null;
+}
+
+test "display history: minimal quantity and fixed data retain the same u256" {
+    const Check = struct {
+        fn word(value: u256) !void {
+            var storage: [132]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&storage);
+            const quantity = try hexU256(fixed.allocator(), value);
+            const data = try dataHexU256(fixed.allocator(), value);
+            var expected: [66]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0x{x}", .{value}), quantity.string);
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "0x{x:0>64}", .{value}), data.string);
+            try std.testing.expectEqual(value, try rpc_parse.parseQuantityString(u256, quantity.string));
+            var decoded: [32]u8 = undefined;
+            try rpc_parse.decodeHexDataInto(data, &decoded);
+            try std.testing.expectEqual(value, std.mem.readInt(u256, &decoded, .big));
+        }
+
+        fn generated(_: void, input: []const u8) !void {
+            var bytes = [_]u8{0} ** 32;
+            const len = @min(input.len, bytes.len);
+            @memcpy(bytes[bytes.len - len ..], input[0..len]);
+            try word(std.mem.readInt(u256, &bytes, .big));
+        }
+    };
+    for (0..64) |digit| {
+        const power = @as(u256, 1) << @intCast(4 * digit);
+        try Check.word(power - 1);
+        try Check.word(power);
+        try Check.word(power + 1);
+    }
+    var prng = std.Random.DefaultPrng.init(0xd4ea340);
+    for (0..512) |_| try Check.word(prng.random().int(u256));
+    try std.testing.fuzz({}, Check.generated, .{ .corpus = &.{
+        "\x00",
+        "\x2a",
+        "\x10" ++ "\x00" ** 15,
+        "\x01" ++ "\x00" ** 31,
+        "\xff" ** 32,
+    } });
 }

@@ -221,8 +221,8 @@
         "term": "Smithers Cloud & Trust Tiers",
         "aliases": ["smithers", "protectedPaths", "controlled-sandbox", "untrusted", "factory.ts"],
         "category": "Governance",
-        "short": "Incremental cached CI (`PACKAGE.ts`), durable flows (`.smithers/flows/`), split read/write cache tokens, and person-only merge gates.",
-        "detail": "Untrusted PR runs read warm caches from `build.smithers.sh` with zero write credentials. Only attested trunk runs write cache, and humans exclusively approve/merge protected paths."
+        "short": "Incremental cached CI (`PACKAGE.ts`), durable flows (`.smithers/flows/`), split read/write cache tokens, and independent review on GitHub.",
+        "detail": "Untrusted PR runs read warm caches from `build.smithers.sh` with zero write credentials. Only attested trunk runs write cache, and protected paths require independent review."
       },
       {
         "term": "Release Qualification Map",
@@ -465,7 +465,7 @@
       "benchmarks": [],
       "formalLayers": ["Uphill Factory & Trust"],
       "invariants": [
-        "Enforce person-only approve/merge and split read/write cache tokens.",
+        "Enforce independent PR review and split read/write cache tokens.",
         "Regenerate .smithers/factory.json after FACTORY.ts or flow changes."
       ]
     },
@@ -590,7 +590,7 @@
       "title": "Smithers Factory, Build Graph & Trust",
       "color": "#c084fc",
       "priority": 9,
-      "focus": "PACKAGE.ts zigSources soundness, .smithers/FACTORY.ts projection, person-only approve/merge, split read/write cache credentials, docs mirror, llms.txt, and Obsidian wiki links.",
+      "focus": "PACKAGE.ts zigSources soundness, .smithers/FACTORY.ts projection, independent PR review, split read/write cache credentials, docs mirror, llms.txt, and Obsidian wiki links.",
       "triggerPatterns": [".smithers/**", ".agents/**", ".github/**", "PACKAGE.ts", "build.zig*", "docs/**", "tools/**", "scripts/**"],
       "mustCheck": [
         "Run sh .smithers/checks/fast-check.sh and scripts/smthrs ci //.smithers:factory-check."

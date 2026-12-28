@@ -87,7 +87,17 @@ function encode(payload) {
 export function exportDevState(node, version, abi) {
   const config = configOf(node);
   validateConfig(config);
-  const text = encode({ format: FORMAT, version, abi, config, state: dump(node) });
+  const state = dump(node);
+  // Native dumps sort addresses but iterate storage hash maps. Sort the
+  // fixed-width slot keys only on export so older v1 checksums still verify.
+  for (const account of Object.values(state.accounts)) {
+    const { storage } = account;
+    const slots = Object.keys(storage);
+    if (slots.length < 2) continue;
+    account.storage = {};
+    for (const slot of slots.sort()) account.storage[slot] = storage[slot];
+  }
+  const text = encode({ format: FORMAT, version, abi, config, state });
   check(Buffer.byteLength(text) <= MAX_BYTES, "ZEVM dev state exceeds 8 MiB");
   return text;
 }

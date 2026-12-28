@@ -15,8 +15,7 @@ try {
   const factory = JSON.parse(readFileSync(".smithers/factory.json", "utf8")) as {
     apiVersion?: number;
     contributes?: { triggers?: unknown[] };
-    policy?: { approvals?: { approve?: string; merge?: string } };
-    github?: { maintainers?: string[]; protectedPaths?: string[]; issues?: string };
+    github?: { mirror?: string; changes?: string; maintainers?: string[]; protectedPaths?: string[]; issues?: string };
     issueViews?: unknown[];
     issueTransitions?: unknown[];
   };
@@ -28,12 +27,11 @@ try {
       : 'factory-triggers .smithers/factory.json fail note "factory.json must declare apiVersion: 1 and contributes.triggers"',
   );
 
-  const personOnly =
-    factory.policy?.approvals?.approve === "person" && factory.policy?.approvals?.merge === "person";
+  const githubLanding = factory.github?.mirror === "pull" && factory.github?.changes === "send-upstream";
   lines.push(
-    personOnly
-      ? "factory-person-only .smithers/factory.json pass"
-      : 'factory-person-only .smithers/factory.json fail note "policy.approvals must lock approve and merge to person"',
+    githubLanding
+      ? "factory-github-landing .smithers/factory.json pass"
+      : 'factory-github-landing .smithers/factory.json fail note "Send changes to GitHub PRs and pull main from GitHub"',
   );
 
   const protectedPaths = new Set(factory.github?.protectedPaths ?? []);
@@ -54,7 +52,7 @@ try {
   );
 } catch (err) {
   lines.push(`factory-triggers .smithers/factory.json fail note ${q(String(err))}`);
-  lines.push(`factory-person-only .smithers/factory.json fail note ${q(String(err))}`);
+  lines.push(`factory-github-landing .smithers/factory.json fail note ${q(String(err))}`);
   lines.push(`factory-protected-paths .smithers/factory.json fail note ${q(String(err))}`);
 }
 
@@ -135,7 +133,13 @@ if (existsSync("tools/generate_llms_txt.mjs")) {
 }
 
 // 5. Merge policy & one-time sandbox auth helper
-const mergeAndAuthOk = existsSync(".smithers/merge.json") && existsSync("tools/sandbox_auth.mjs");
+let githubFlow = false;
+try {
+  githubFlow = JSON.parse(readFileSync(".smithers/merge.json", "utf8")).flow === "github";
+} catch {
+  // A missing or invalid route must fail the check below.
+}
+const mergeAndAuthOk = githubFlow && existsSync("tools/sandbox_auth.mjs");
 lines.push(
   mergeAndAuthOk
     ? "sandbox-auth-and-merge .smithers/merge.json pass"

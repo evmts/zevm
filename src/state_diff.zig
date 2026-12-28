@@ -255,6 +255,12 @@ fn captureCleared(
     }
 }
 
+// Voltaire's delete methods cannot return allocation errors. In particular,
+// deleting code removes the owned entry before appending its undo record.
+fn reserveDelete(cache: anytype) !void {
+    if (cache.checkpoints.items.len > 0) try cache.undo_log.ensureUnusedCapacity(cache.allocator, 1);
+}
+
 /// Replay `diff` onto `target` through the journaled cache APIs, so storage
 /// observers, cached roots, and code hashes stay coherent. Checkpoint `target`
 /// first to make a failure revertible.
@@ -264,8 +270,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
 
     for (diff.storage_maps.items) |write| {
         if (!write.reset) continue;
-        // deleteAccount journals a removed map but cannot report allocation failure.
-        if (storage.checkpoints.items.len > 0) try storage.undo_log.ensureUnusedCapacity(storage.allocator, 1);
+        try reserveDelete(storage);
         storage.deleteAccount(write.address);
     }
     for (diff.reset_slots.items) |write| {
@@ -275,6 +280,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
         if (write.post) |value| {
             try storage.put(write.address, write.slot, value);
         } else {
+            try reserveDelete(storage);
             _ = storage.delete(write.address, write.slot);
         }
     }
@@ -286,6 +292,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
         if (write.post) |account| {
             try journal.account_cache.put(write.address, account);
         } else {
+            try reserveDelete(&journal.account_cache);
             _ = journal.account_cache.delete(write.address);
         }
     }
@@ -293,6 +300,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
         if (write.post) |code| {
             try journal.contract_cache.put(write.address, code);
         } else {
+            try reserveDelete(&journal.contract_cache);
             _ = journal.contract_cache.delete(write.address);
         }
     }
@@ -304,7 +312,10 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
 fn syncStorageMapPresence(storage: *state_manager.StorageCache, write: StorageMapWrite) !void {
     const has_map = storage.cache.contains(write.address);
     if (!write.present) {
-        if (has_map) storage.deleteAccount(write.address);
+        if (has_map) {
+            try reserveDelete(storage);
+            storage.deleteAccount(write.address);
+        }
         return;
     }
     if (has_map) return;
@@ -565,4 +576,146 @@ test "capture keeps surviving inserts into an existing map after nested rollback
     try std.testing.expectEqual(@as(?u256, 0), diff.slots.items[0].post);
     try std.testing.expectEqual(@as(u256, 2), diff.slots.items[1].slot);
     try std.testing.expectEqual(@as(?u256, 11), diff.slots.items[1].post);
+}
+
+test "replay history: every journaled delete is reversible on allocation failure" {
+    const allocator = std.testing.allocator;
+    const address = primitives.Address{ .bytes = @splat(0x42) };
+    for (0..4) |offset| {
+        var fault = std.testing.FailingAllocator.init(allocator, .{});
+        var source = try state_manager.StateManager.init(allocator, null);
+        defer source.deinit();
+        var target = try state_manager.StateManager.init(fault.allocator(), null);
+        defer target.deinit();
+        for ([_]*state_manager.StateManager{ &source, &target }) |sm| {
+            try sm.journaled_state.account_cache.put(address, state_manager.AccountState.init());
+            try sm.journaled_state.storage_cache.put(address, 1, 11);
+            try sm.journaled_state.contract_cache.put(address, &.{ 0x60, 0x01 });
+            try sm.checkpoint();
+        }
+        const marks = JournalMarks.current(&source);
+        try std.testing.expect(source.journaled_state.storage_cache.delete(address, 1));
+        try std.testing.expect(source.journaled_state.account_cache.delete(address));
+        try std.testing.expect(source.journaled_state.contract_cache.delete(address));
+        var diff = try capture(allocator, &source, marks);
+        defer diff.deinit(allocator);
+
+        // The three journals each need their first undo record.
+        fault.fail_index = fault.alloc_index + offset;
+        if (offset < 3) {
+            try std.testing.expectError(error.OutOfMemory, apply(&diff, &target));
+            try std.testing.expect(fault.has_induced_failure);
+        } else {
+            try apply(&diff, &target);
+            try expectSameState(&source, &target);
+        }
+        fault.fail_index = std.math.maxInt(usize);
+        target.revert();
+        source.revert();
+        try expectSameState(&source, &target);
+    }
+}
+
+test "replay history: reset presence is independent of surviving slot count" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    var target = try state_manager.StateManager.init(allocator, null);
+    defer target.deinit();
+    const address = primitives.Address{ .bytes = @splat(0x95) };
+    for ([_]*state_manager.StateManager{ &source, &target }) |sm| {
+        try sm.journaled_state.storage_cache.put(address, 0, 99);
+    }
+    for (0..4) |mask| {
+        try source.checkpoint();
+        const marks = JournalMarks.current(&source);
+        const storage = &source.journaled_state.storage_cache;
+        storage.deleteAccount(address);
+        if (mask != 0) {
+            try storage.put(address, 7, 0);
+            if (mask == 1) try std.testing.expect(storage.delete(address, 7));
+            if (mask == 3) try storage.put(address, 7, 123);
+        }
+        var diff = try capture(allocator, &source, marks);
+        defer diff.deinit(allocator);
+        try std.testing.expectEqual(1, diff.storage_maps.items.len);
+        try std.testing.expect(diff.storage_maps.items[0].reset);
+        try std.testing.expectEqual(mask != 0, diff.storage_maps.items[0].present);
+        try std.testing.expectEqual(@intFromBool(mask > 1), diff.reset_slots.items.len);
+        try target.checkpoint();
+        try apply(&diff, &target);
+        try expectSameState(&source, &target);
+        try std.testing.expectEqual(mask != 0, target.journaled_state.storage_cache.cache.contains(address));
+        source.revert();
+        target.revert();
+        try expectSameState(&source, &target);
+        try std.testing.expectEqual(@as(?u256, 99), target.journaled_state.storage_cache.get(address, 0));
+    }
+}
+
+test "replay history: nested rollback and resets bound diff size by live keys" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    var target = try state_manager.StateManager.init(allocator, null);
+    defer target.deinit();
+    const addresses = [_]primitives.Address{ .{ .bytes = @splat(0xa1) }, .{ .bytes = @splat(0xb2) } };
+    for ([_]*state_manager.StateManager{ &source, &target }) |sm| {
+        try sm.journaled_state.storage_cache.put(addresses[0], 0, 0);
+    }
+
+    var rng = std.Random.DefaultPrng.init(0x3e5ad62);
+    const rand = rng.random();
+    const storage = &source.journaled_state.storage_cache;
+    for (0..256) |_| {
+        try source.checkpoint();
+        const marks = JournalMarks.current(&source);
+        for (0..32) |_| {
+            const address = addresses[rand.int(u1)];
+            const slot = rand.int(u2);
+            switch (rand.int(u3)) {
+                0 => storage.deleteAccount(address),
+                1 => _ = storage.delete(address, slot),
+                2 => {
+                    try source.checkpoint();
+                    storage.deleteAccount(address);
+                    try storage.put(address, 8, 42);
+                    source.revert();
+                },
+                3 => try storage.put(address, slot, 0),
+                else => try storage.put(address, slot, rand.int(u256)),
+            }
+        }
+        var diff = try capture(allocator, &source, marks);
+        defer diff.deinit(allocator);
+        // Each address contributes at most one map and four slot writes.
+        try std.testing.expect(diff.writeCount() <= addresses.len * (1 + 4));
+        try target.checkpoint();
+        try apply(&diff, &target);
+        try expectSameState(&source, &target);
+        source.revert();
+        target.revert();
+        try expectSameState(&source, &target);
+    }
+}
+
+test "replay history: insert-only capture allocates one contiguous slot list" {
+    const allocator = std.testing.allocator;
+    var source = try state_manager.StateManager.init(allocator, null);
+    defer source.deinit();
+    const address = primitives.Address{ .bytes = @splat(0x93) };
+    try source.journaled_state.storage_cache.put(address, 0, 0);
+    try source.checkpoint();
+    defer source.revert();
+    const marks = JournalMarks.current(&source);
+    for (1..4097) |slot| try source.journaled_state.storage_cache.put(address, slot, slot);
+    var counted = std.testing.FailingAllocator.init(allocator, .{});
+    var diff = try capture(counted.allocator(), &source, marks);
+    defer diff.deinit(counted.allocator());
+    try std.testing.expectEqual(1, counted.allocations);
+    try std.testing.expectEqual(4096, diff.writeCount());
+    for (diff.slots.items, 1..) |write, slot| {
+        try std.testing.expectEqual(@as(u256, slot), write.slot);
+        try std.testing.expectEqual(@as(?u256, slot), write.post);
+    }
 }

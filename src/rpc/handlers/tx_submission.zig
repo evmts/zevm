@@ -21,6 +21,8 @@ pub const TxSubmissionError = error{
     NonceMismatch,
     InsufficientBalance,
     IntrinsicGasExceedsLimit,
+    /// The transaction cannot fit in a block at the configured gas limit.
+    BlockGasLimitExceeded,
     /// EIP-7825: declared transaction gas exceeds the Osaka cap.
     TransactionGasLimitExceeded,
     /// EIP-7594: blob network wrapper version does not match the active fork
@@ -157,7 +159,7 @@ pub fn handleSendRawTransaction(
     const current_nonce = rt.state.getNonce(sender) catch return TxSubmissionError.StateError;
     if (tx.nonce < current_nonce) return TxSubmissionError.NonceMismatch;
 
-    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
+    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.BlockGasLimitExceeded;
 
     // Balance covers value + max gas cost.
     const max_fee_per_gas = tx_encoding.envelopeMaxFeePerGas(decoded) orelse tx.gas_price;
@@ -322,7 +324,7 @@ pub fn handleSendTransaction(
     try tx_processor.validateTransactionGasLimit(tx.gas_limit, hardfork);
     if (intrinsic > tx.gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
     try validateCalldataFloor(tx.data, tx.gas_limit, hardfork);
-    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
+    if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.BlockGasLimitExceeded;
 
     const max_gas_cost = std.math.mul(u256, gas_price, @as(u256, tx.gas_limit)) catch return TxSubmissionError.InsufficientBalance;
     const total_cost = checkedTotalCost(tx.value, max_gas_cost, 0) catch return TxSubmissionError.InsufficientBalance;
@@ -634,4 +636,16 @@ fn estimateRequestGas(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, tr
     };
     defer allocator.free(estimated.string);
     return rpc_parse.parseQuantityValue(u64, estimated) catch TxSubmissionError.StateError;
+}
+
+test "upfront cost accepts exactly the remaining balance and rejects one more wei (#55)" {
+    const max: u256 = std.math.maxInt(u256);
+    for (0..256) |bit| {
+        const fee = @as(u256, 1) << @as(u8, @intCast(bit));
+        const rest = max - fee;
+        try std.testing.expectEqual(max, try checkedTotalCost(rest, fee, 0));
+        try std.testing.expectEqual(max, try checkedTotalCost(0, rest, fee));
+        try std.testing.expectError(error.Overflow, checkedTotalCost(rest + 1, 0, fee));
+        try std.testing.expectError(error.Overflow, checkedTotalCost(0, rest + 1, fee));
+    }
 }

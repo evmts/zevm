@@ -16,6 +16,7 @@ const CODE = "0x60005460005260206000f3";
 const SLOT0 = "0x" + "00".repeat(31) + "2a";
 
 const served = [];
+const requests = [];
 const blockTags = new Set();
 const ZERO32 = "0x" + "00".repeat(32);
 const MOCK_BLOCK_100 = {
@@ -48,6 +49,7 @@ const MOCK_BLOCK_100 = {
 };
 function answer({ id, method, params }) {
   served.push(method);
+  requests.push({ method, params });
   const address = typeof params?.[0] === "string" ? params[0].toLowerCase() : "";
   const tag = method === "eth_getBlockByNumber" ? params?.[0] : params?.at(-1);
   if (typeof tag === "string") blockTags.add(tag);
@@ -55,6 +57,7 @@ function answer({ id, method, params }) {
     eth_chainId: "0x7a69",
     eth_blockNumber: "0x64",
     eth_getBlockByNumber: MOCK_BLOCK_100,
+    eth_getBlockByHash: params?.[0] === MOCK_BLOCK_100.hash ? MOCK_BLOCK_100 : null,
     eth_getBalance: address === FUNDED ? "0xde0b6b3a7640000" : "0x0",
     eth_getTransactionCount: address === FUNDED ? "0x7" : "0x0",
     eth_getCode: address === CONTRACT ? CODE : "0x",
@@ -157,6 +160,32 @@ try {
     assert.ok(failed.error, "an unreachable upstream must produce a JSON-RPC error");
   } finally {
     offline.close();
+  }
+
+  // Hash-only startup must carry the same object through every paused
+  // proof, code and scalar fallback request. No number-only retry.
+  const blockHash = MOCK_BLOCK_100.hash;
+  const strict = await createWasmBackend({ wasm, fork: { url, blockHash, cacheDir: "ignored" }, fetch: countingFetch });
+  try {
+    const start = requests.length;
+    assert.equal(await rpc(strict, "eth_blockNumber"), "0x64");
+    assert.equal(await rpc(strict, "eth_getBalance", [FUNDED, "latest"]), "0xde0b6b3a7640000");
+    assert.equal(await rpc(strict, "eth_call", [{ to: CONTRACT }, "latest"]), SLOT0);
+    const [header, ...reads] = requests.slice(start);
+    assert.deepEqual(header, { method: "eth_getBlockByHash", params: [blockHash, false] });
+    for (const method of ["eth_getProof", "eth_getCode", "eth_getStorageAt", "eth_getBalance", "eth_getTransactionCount"]) {
+      assert.ok(reads.some((read) => read.method === method), method);
+    }
+    for (const read of reads) {
+      assert.deepEqual(read.params.at(-1), { blockHash, requireCanonical: false }, read.method);
+    }
+    assert.equal((await rpc(strict, "zevm_nodeInfo")).fork.blockHash, blockHash);
+    await rpc(strict, "anvil_reset", [{ forking: { jsonRpcUrl: url, blockHash: ZERO32, blockNumber: FORK_BLOCK } }]);
+    const missing = JSON.parse(await strict.rpc(request("eth_getBalance", [FUNDED, "latest"])));
+    assert.equal(missing.error?.code, -32016);
+    assert.equal(missing.error?.message, "ForkBlockUnavailable");
+  } finally {
+    strict.close();
   }
 
   // hardfork and postQuantum reach the reactor.

@@ -3014,7 +3014,7 @@ prepare ─┬▶ native (11-target matrix) ─┬▶ pack ─▶ publish (npm) 
 - `native` checks out Voltaire and Guillotine Mini at the `native-dependencies.json` pins into `.deps/`, builds `zig build npm-platform-artifacts -Dtarget=<triple> -Doptimize=ReleaseSafe` on each platform's runner, and runs the addon smoke scripts: directly on macOS, glibc Linux, and Windows, in an Alpine container for musl, and in a FreeBSD VM for FreeBSD
 - `wasm` runs `zig build wasm` and the browser smoke scripts
 - `pack` stages the 11 addons and the WebAssembly module, packs 12 tarballs, installs them offline, and uploads them as the `npm-tarballs` artifact
-- `publish` runs for a tag or a dispatch with `publish=true`, waits for a successful `CI` run on the same `main` commit, and publishes the platform tarballs before the main package in the `npm` environment; it authenticates with npm trusted publishing (OIDC) or the `NPM_TOKEN` secret
+- `publish` runs for a tag or a dispatch with `publish=true`, waits for a successful `CI` run on the same `main` commit, and publishes the platform tarballs before the main package in the `npm` environment. Configure each package for npm trusted publishing through GitHub Actions OIDC with the `evmts/zevm` repository and `release.yml` workflow.
 - `github-release` runs for a tag, generates `release-tuple.json` and `light-default-checkpoints.json` with `zig build release-metadata`, and creates the GitHub release for the tag with those two assets; it refuses to change a release that already exists
 
 The workflow publishes no CLI binaries, C libraries, or container images. The release platform set is `optionalDependencies` in `npm/zevm/package.json`: `darwin-arm64`, `darwin-x64`, `freebsd-arm64`, `freebsd-x64`, `linux-arm64-gnu`, `linux-arm64-musl`, `linux-x64-gnu`, `linux-x64-musl`, `win32-arm64-msvc`, `win32-ia32-msvc`, and `win32-x64-msvc`. `verify-release.cjs`, `stage-artifacts.cjs`, and `publish-all.cjs` read that list, so a package directory under `npm/platforms/` that is not listed is never verified, staged, or published.
@@ -6800,15 +6800,15 @@ If canonical release metadata artifacts were not published for the build, rely o
 Source: https://zevm.sh/docs/raw/reference/smithers-factory.md
 ---
 
-ZEVM is developed publicly through its Smithers Cloud Coding Factory at [smithers.sh/evmts/zevm](https://smithers.sh/evmts/zevm), continuously mirrored to GitHub (`evmts/zevm`).
+ZEVM is developed publicly through its Smithers Cloud Coding Factory at [smithers.sh/evmts/zevm](https://smithers.sh/evmts/zevm), with main pulled from GitHub (`evmts/zevm`). Authorized agents can merge independently reviewed pull requests after required checks pass. No extra human approval is required. Smithers-native permissions and release authorization remain separate.
 
 ```text
 Contributor / Agent
   ├── One-time attach / OAuth 2.1 ──► https://smithers.sh/evmts/zevm/mcp
   └── Untrusted PR / local run ─────► https://build.smithers.sh (read-only, pr-<N> namespace)
 
-Maintainer (person-only approve & merge)
-  └── pr/Merge on Smithers Cloud ───► GitHub main (mirror: push, changes: land)
+Authorized maintainer or agent
+  └── Reviewed GitHub PR ───────────► GitHub main (mirror: pull, changes: send-upstream)
         ├── push: main ─────────────► Controlled sandbox CI + build.smithers.sh write
         ├── push: main ─────────────► https://zevm.sh Docs + llms.txt + Lighthouse Audit
         └── tag:  v*   ─────────────► 11-Platform npm + WASM + Canonical GitHub Release

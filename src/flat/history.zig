@@ -94,17 +94,15 @@ const RunningState = struct {
     }
 };
 
-/// Stages `chain` into one atomic KV write batch, including wipe tombstones,
-/// exact per-block reverse pre-images, history pruning, and `meta.persisted`.
+/// Commits `chain` in one atomic KV write batch: wipe tombstones, exact per-block
+/// reverse pre-images, pruning, and `meta.persisted`. Then refreshes `ReadCache`.
 pub fn flushChainAtomic(
     db: *flat_db.FlatDb,
     chain: []const *const layer_mod.BlockLayer,
     durable: bool,
 ) !void {
     std.debug.assert(chain.len > 0);
-    if (chain.len == 1 and chain[0].wiped_storage.count() == 0) {
-        return flushSingleLayerAtomic(db, chain[0], durable);
-    }
+    if (chain.len == 1 and chain[0].wiped_storage.count() == 0) return flushSingleLayerAtomic(db, chain[0], durable);
 
     var arena_state = std.heap.ArenaAllocator.init(db.allocator);
     defer arena_state.deinit();
@@ -143,6 +141,7 @@ pub fn flushChainAtomic(
     try db.kv.write(ops.items, durable);
     db.history_floor = prune.floor;
     updateNextPruneBlock(db, prune.next_block, earliest_recorded);
+    refreshCacheForChain(&state, chain, ops.items);
 }
 
 /// Zero-rehash single-layer flush fast path (99%+ of steady-state FCU flushes).
@@ -229,6 +228,7 @@ fn flushSingleLayerAtomic(
     try db.kv.write(ops.items, durable);
     db.history_floor = prune.floor;
     updateNextPruneBlock(db, prune.next_block, if (recorded_any_history) blk.block_number else null);
+    db.refreshCacheForLayer(blk, null);
 }
 
 fn readBaseAccount(db: *flat_db.FlatDb, ah: [32]u8) !?codec.AccountRecord {
@@ -542,6 +542,28 @@ fn appendCorrespondingIndexDelete(
 /// Returns true when historical state at `block_number` is retained by `db`.
 pub fn historyCovers(db: *const flat_db.FlatDb, block_number: u64) bool {
     return block_number >= db.history_floor;
+}
+
+/// Brings `ReadCache` up to date with a committed `chain`. Runs only after
+/// `kv.write` succeeded and cannot fail.
+///
+/// Wipes evict exactly the slots they erased, so other contracts stay warm. A
+/// cached slot mirrors the pre-flush KV value: if a wipe makes it stale, it was
+/// nonzero on disk, so `ops` either tombstones it or rewrites it.
+fn refreshCacheForChain(
+    state: *const RunningState,
+    chain: []const *const layer_mod.BlockLayer,
+    ops: []const kv_mod.Op,
+) void {
+    const db = state.db;
+    const wiped = state.wiped.count() > 0;
+    if (wiped) {
+        for (ops) |op| {
+            if (op.column == .storage and op.value == null) db.cache.storage.invalidate(op.key[0..64].*);
+        }
+    }
+    // Oldest first, so the newest layer's value for a key is the one that stays.
+    for (chain) |blk| db.refreshCacheForLayer(blk, if (wiped) &state.storage else null);
 }
 
 /// Resolves the ancestor hash at `target_block` along `persisted..tip_hash`.

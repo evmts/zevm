@@ -2249,3 +2249,30 @@ fn stringifyResponse(allocator: std.mem.Allocator, response: jsonrpc.envelope.Re
 
     return writer.toOwnedSlice();
 }
+
+test "history: public listener accepts exact root and JSON media type before parameters" {
+    const t = std.testing;
+    try t.expect(isRootTarget("/"));
+    for ([_][]const u8{ "", "/rpc", "//", "/?q=1", "/ " }) |other| try t.expect(!isRootTarget(other));
+    try t.expect(!isJsonContentType(null));
+    for ([_][]const u8{ "application/json", "\tApplication/JSON ; charset=utf-8", " APPLICATION/json\t" }) |valid| {
+        try t.expect(isJsonContentType(valid));
+    }
+
+    // Any change of case in the 15 letters is valid. Inserting even a
+    // single token byte before a parameter separator changes the media type.
+    const base = "application/json";
+    var sample: [base.len + 2]u8 = undefined;
+    for (0..(1 << 15)) |mask| {
+        var bit: usize = 1;
+        for (base, 0..) |ch, i| {
+            sample[i] = if (mask & bit != 0) std.ascii.toUpper(ch) else ch;
+            if (ch != '/') bit <<= 1;
+        }
+        sample[base.len] = ';';
+        try t.expect(isJsonContentType(sample[0 .. base.len + 1]));
+        sample[base.len] = 'x';
+        sample[base.len + 1] = ';';
+        try t.expect(!isJsonContentType(&sample));
+    }
+}

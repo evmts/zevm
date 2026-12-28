@@ -31,6 +31,7 @@ pub const RuntimeErrorCode = struct {
     pub const LIGHT_NOT_READY: i32 = -32011;
     pub const PROOF_VERIFY_FAILED: i32 = -32014;
     pub const MALFORMED_PROOF: i32 = -32015;
+    pub const FORK_BLOCK_UNAVAILABLE: i32 = -32016;
     pub const ENGINE_UNKNOWN_PAYLOAD: i32 = -38001;
     pub const ENGINE_INVALID_FORKCHOICE_STATE: i32 = -38002;
     pub const ENGINE_INVALID_PAYLOAD_ATTRIBUTES: i32 = -38003;
@@ -191,6 +192,11 @@ fn mapDispatchError(request: jsonrpc.envelope.RequestEnvelope, err: anyerror) js
     return switch (err) {
         error.MethodNotFound => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found"),
         error.InvalidParams => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.INVALID_PARAMS, "Invalid params"),
+        error.ForkBlockUnavailable => jsonrpc.envelope.ResponseEnvelope.makeError(
+            request.id,
+            RuntimeErrorCode.FORK_BLOCK_UNAVAILABLE,
+            "ForkBlockUnavailable",
+        ),
         error.TransactionGasLimitExceeded => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, -32000, "transaction gas limit exceeds Osaka cap (16777216)"),
         error.BuildBlockFailed => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.BUILD_BLOCK_FAILED, "Block building failed"),
         error.ExecutionFailed => blk: {
@@ -248,6 +254,7 @@ fn transactionRejectionReason(err: anyerror) ?[]const u8 {
         error.NonceMismatch => "nonce too low",
         error.InsufficientBalance => "insufficient funds for gas * price + value",
         error.IntrinsicGasExceedsLimit => "intrinsic gas too low",
+        error.BlockGasLimitExceeded => "exceeds block gas limit",
         error.ChainIdMismatch => "invalid chain id for signer",
         error.GasPriceBelowMinimum => "transaction underpriced",
         error.SenderRecoveryFailed => "invalid sender",
@@ -487,4 +494,21 @@ fn validateSetRpcUrlParams(params: ?std.json.Value) !void {
     };
     if (items.len != 1) return error.InvalidParams;
     if (items[0] != .string) return error.InvalidParams;
+}
+
+test "history: subscriptions and deferred debug methods use exact names" {
+    const t = std.testing;
+    for ([_][]const u8{ "eth_subscribe", "eth_unsubscribe" }) |method| {
+        try t.expect(isSubscriptionMethod(method));
+        for (0..method.len) |end| try t.expect(!isSubscriptionMethod(method[0..end]));
+    }
+    for ([_][]const u8{ "debug_traceCall", "debug_traceTransaction", "debug_traceBlockByNumber", "debug_traceBlockByHash" }) |method| {
+        try t.expect(!isDeferredMethod(method));
+        var buf: [64]u8 = undefined;
+        @memcpy(buf[0..method.len], method);
+        for (0..256) |byte| {
+            buf[method.len] = @intCast(byte);
+            try t.expect(isDeferredMethod(buf[0 .. method.len + 1]));
+        }
+    }
 }

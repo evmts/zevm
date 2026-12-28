@@ -129,6 +129,62 @@ node bench/cross-client/evm_engine_bench.mjs
 node tools/measure_artifacts.mjs
 ```
 
+### 7. Replay the 1,000-Block Chain at a Fixed Arrival Interval
+```bash
+node bench/cross-client/chain_1000_bench.mjs --clients=zevm-flat,reth --arrival-ms=20
+```
+
+By default `chain_1000_bench.mjs` sends a block only after the previous one finishes. A client that stalls for
+70 ms then shows one slow block, because the blocks that would have been waiting were never sent (coordinated
+omission). With `--arrival-ms=N`, block `i` is due `i * N` ms after the replay starts, on one monotonic clock.
+Each block still waits for its parent's `newPayload` and `forkchoiceUpdated`, so no block is dropped, reordered or
+sent concurrently. A late block starts as soon as it can, and later due times do not move.
+
+`N` is a positive decimal number of milliseconds. The flag cannot be combined with `--crash-recovery` or
+`--seal-only`. Results go to `bench/.results/chain-<blocks>-arrival-<N>ms-results.json` with
+`"benchmark": "chain-1000-fixed-arrival"`, `config.arrivalMs`, and an `arrival` object per client. Without the flag,
+the output has none of these.
+
+| Field in `arrival` | Meaning |
+|---|---|
+| `arrivalToCompletionMs` | Due time to the `VALID` forkchoice response, so it includes queueing. p50, p95, p99, max |
+| `startLagMs` | Due time to the `newPayload` send. `final` is the last block's lag |
+| `missedDeadlines` | Blocks that finished after the next block was due, i.e. took longer than `N` ms from arrival |
+| `offeredBlocksPerSec` | `1000 / N` |
+| `deliveredBlocksPerSec`, `deliveredMgasPerSec` | Completed work over `rateWindowSec`, which includes idle time |
+| `rateWindowSec` | Start of the replay to the last completion, or to the end of the last block's `N` ms slot if that is later |
+| `serviceUtilization` | Total request time divided by `blocks * N`. Above 1, the client cannot keep up at this interval |
+| `fcuMs` | `forkchoiceUpdated` round trip: p50, p95, p99, max |
+| `harnessStartDelayMs` | The part of a block's start lag added after the previous block finished: checkpoints, memory sampling and timer overshoot |
+| `harnessWorkMs` | Total time spent on checkpoints, memory sampling and bookkeeping |
+
+How to read a run:
+
+- A client that keeps up delivers the offered rate, whatever its speed. `deliveredMgasPerSec` is then set by `N` and
+  is not a throughput result. Compare latency and missed deadlines instead.
+- Fields outside `arrival`, such as `sustainedMgasPerSec`, `blocksPerSec` and `p99MsPerBlock`, keep their definitions.
+  They cover request time only and are not the delivered rate. Do not compare them with unpaced runs either, because a
+  paced client can flush and compact while it is idle.
+- If `startLagMs.final` is large, the run ended with a backlog. Under sustained overload the lag grows with the chain
+  length, so the percentiles describe the run length as much as the client.
+
+Limitations:
+
+- Client start and the genesis check finish before the first due time and are reported in `readyMs`. Checkpoints and
+  memory sampling run between blocks and do not pause the schedule, so they can delay blocks. Check
+  `harnessStartDelayMs` before blaming the client. Blocks queued behind such a delay show it as ordinary start lag.
+- Node timers have about 1 ms resolution, so an idle client still shows a small start lag. Intervals of a few
+  milliseconds or less mostly measure the timer and overload.
+- Arrivals are evenly spaced, and there is one run per client. Mainnet slots are 12 s apart, so short intervals are a
+  stress test and not a Mainnet simulation. At long intervals a client may close the idle connection; the harness does
+  not retry a reset request, and the run fails.
+
+The schedule, stall, recovery and flag tests use a fake clock and need no client or network:
+
+```bash
+node --test bench/cross-client/arrival_schedule.test.mjs
+```
+
 ## Flags
 
 | Flag | Default | Effect |

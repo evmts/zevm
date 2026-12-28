@@ -619,3 +619,131 @@ test "log_index: queryBounded stops early at max_results" {
     defer allocator.free(zero);
     try testing.expectEqual(@as(usize, 0), zero.len);
 }
+
+const ReceiptIndex = @import("receipt_index.zig").ReceiptIndex;
+
+test "history: every allocation failure preserves previous receipt ownership and log ranges" {
+    const base = testing.allocator;
+    const a = [_]u8{1} ** 32;
+    const b = [_]u8{2} ** 32;
+    const c = [_]u8{3} ** 32;
+    var first = try makeReceiptWithLogs(base, primitives.Address.ZERO_ADDRESS, null, 1);
+    defer first.deinit(base);
+    first.block_hash = a;
+    first.block_number = 1;
+    var winner = try makeReceiptWithLogs(base, primitives.Address.ZERO_ADDRESS, @splat(0x33), 2);
+    defer winner.deinit(base);
+    winner.block_hash = b;
+    winner.block_number = 2;
+    var replacement = try makeReceiptWithLogs(base, primitives.Address.ZERO_ADDRESS, @splat(0x44), 7);
+    defer replacement.deinit(base);
+    replacement.block_hash = c;
+    replacement.block_number = 2;
+
+    // The second block owns the shared transaction lookup. Exercise each
+    // allocation in the two independent publication paths, then retry.
+    for ([_]bool{ false, true }) |receipt_path| {
+        var failed: usize = 0;
+        for (0..64) |offset| {
+            var faults = testing.FailingAllocator.init(base, .{});
+            const allocator = faults.allocator();
+            var receipts = ReceiptIndex.init(allocator);
+            defer receipts.deinit(allocator);
+            var logs = log_index.LogIndex.init();
+            defer logs.deinit(allocator);
+            for ([_]primitives.Receipt.Receipt{ first, winner }) |r| {
+                try receipts.putBlockReceipts(allocator, r.block_hash, &.{r});
+                try logs.appendBlockLogs(allocator, r.block_number, r.block_hash, &.{r});
+            }
+
+            faults.fail_index = faults.alloc_index + offset;
+            const operation = if (receipt_path)
+                receipts.putBlockReceipts(allocator, c, &.{replacement})
+            else
+                logs.appendBlockLogs(allocator, 2, c, &.{replacement});
+            if (operation) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+            failed += 1;
+            faults.fail_index = std.math.maxInt(usize);
+
+            try testing.expectEqual(b, receipts.getByTxHash(winner.transaction_hash).?.block_hash);
+            try testing.expectEqual(1, receipts.getByBlockHash(a).?[0].logs.len);
+            try testing.expectEqual(2, receipts.getByBlockHash(b).?[0].logs.len);
+            try testing.expect(receipts.getByBlockHash(c) == null);
+            try testing.expectEqual(1, logs.logsForBlock(a).len);
+            try testing.expectEqual(2, logs.logsForBlock(b).len);
+            try testing.expectEqual(0, logs.logsForBlock(c).len);
+            const previous = try logs.query(base, .{}, 2);
+            defer base.free(previous);
+            try testing.expectEqual(3, previous.len);
+
+            try receipts.putBlockReceipts(allocator, c, &.{replacement});
+            try logs.appendBlockLogs(allocator, 2, c, receipts.getByBlockHash(c).?);
+            receipts.removeBlockReceipts(allocator, b);
+            const tx = replacement.transaction_hash;
+            try testing.expectEqual(c, receipts.getByTxHash(tx).?.block_hash);
+            try testing.expectEqual(0, logs.logsForBlock(b).len);
+            try testing.expectEqual(7, logs.logsForBlock(c).len);
+            var copy = try receipts.clone(base);
+            defer copy.deinit(base);
+            receipts.removeBlockReceipts(allocator, c);
+            try testing.expect(receipts.getByTxHash(tx) == null);
+            try testing.expectEqual(7, copy.getByTxHash(tx).?.logs.len);
+            // Cloning after removal must not resurrect the old owner.
+            var retired = try receipts.clone(base);
+            defer retired.deinit(base);
+            try testing.expect(retired.getByTxHash(tx) == null);
+            try testing.expectEqual(1, retired.getByBlockHash(a).?[0].logs.len);
+        } else return error.MissingSuccessfulAttempt;
+        try testing.expect(failed > 0);
+    }
+}
+
+test "history: mixed log replacements, reorgs and wildcard caps match a canonical scan" {
+    const allocator = testing.allocator;
+    const Entry = struct { hash: [32]u8, count: usize, topics: usize };
+    var canonical = [_]?Entry{null} ** 12;
+    var logs = log_index.LogIndex.init();
+    defer logs.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(0x75ec7af);
+    const random = prng.random();
+    const wildcards = [_]?[]const [32]u8{ null, &.{} };
+    for (0..512) |step| {
+        const height = random.uintLessThan(usize, canonical.len);
+        if (random.uintLessThan(u8, 4) == 0) {
+            logs.removeBlocksAbove(height);
+            for (canonical[height + 1 ..]) |*old| {
+                if (old.*) |entry| try testing.expect(!logs.block_hash_range.contains(entry.hash));
+                old.* = null;
+            }
+        } else {
+            const count = random.uintLessThan(usize, 5);
+            const topic: ?[32]u8 = if (random.boolean()) @splat(0x33) else null;
+            var hash = [_]u8{0} ** 32;
+            std.mem.writeInt(u64, hash[24..], step + 1, .big);
+            var receipt = try makeReceiptWithLogs(allocator, primitives.Address.ZERO_ADDRESS, topic, count);
+            defer receipt.deinit(allocator);
+            try logs.appendBlockLogs(allocator, height, hash, &.{receipt});
+            if (canonical[height]) |old| try testing.expect(!logs.block_hash_range.contains(old.hash));
+            canonical[height] = .{ .hash = hash, .count = count, .topics = @intFromBool(topic != null) };
+        }
+        const cap = random.uintLessThan(usize, 9);
+        const required = random.uintLessThan(usize, 3);
+        const filter = log_index.LogFilter{ .topics = wildcards[0..required] };
+        const rows = try logs.queryBounded(allocator, filter, canonical.len - 1, cap);
+        defer allocator.free(rows);
+        var expected: usize = 0;
+        for (canonical) |maybe| {
+            const entry = maybe orelse continue;
+            try testing.expectEqual(entry.count, logs.logsForBlock(entry.hash).len);
+            if (entry.topics < required) continue;
+            for (0..entry.count) |offset| {
+                if (expected == cap) break;
+                try testing.expect(expected < rows.len);
+                try testing.expectEqual(entry.hash, rows[expected].block_hash);
+                try testing.expectEqual(offset, rows[expected].log.data[0]);
+                expected += 1;
+            }
+        }
+        try testing.expectEqual(expected, rows.len);
+    }
+}

@@ -1,12 +1,12 @@
-ZEVM is developed publicly through its Smithers Cloud Coding Factory at [smithers.sh/evmts/zevm](https://smithers.sh/evmts/zevm), continuously mirrored to GitHub (`evmts/zevm`).
+ZEVM is developed publicly through its Smithers Cloud Coding Factory at [smithers.sh/evmts/zevm](https://smithers.sh/evmts/zevm), with main pulled from GitHub (`evmts/zevm`). Authorized agents can merge independently reviewed pull requests after required checks pass. No extra human approval is required. Smithers-native permissions and release authorization remain separate.
 
 ```text
 Contributor / Agent
   ├── One-time attach / OAuth 2.1 ──► https://smithers.sh/evmts/zevm/mcp
   └── Untrusted PR / local run ─────► https://build.smithers.sh (read-only, pr-<N> namespace)
 
-Maintainer (person-only approve & merge)
-  └── pr/Merge on Smithers Cloud ───► GitHub main (mirror: push, changes: land)
+Authorized maintainer or agent
+  └── Reviewed GitHub PR ───────────► GitHub main (mirror: pull, changes: send-upstream)
         ├── push: main ─────────────► Controlled sandbox CI + build.smithers.sh write
         ├── push: main ─────────────► https://zevm.sh Docs + llms.txt + Lighthouse Audit
         └── tag:  v*   ─────────────► 11-Platform npm + WASM + Canonical GitHub Release

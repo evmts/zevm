@@ -63,3 +63,76 @@ for (const [rel, pattern, replacement, message] of cases) {
     assert.match(res.stderr, message);
   });
 }
+
+test("every missing platform pin stops the publish dry run before artifact staging", (t) => {
+  const root = copyReleaseTree(t);
+  const scripts = path.join(root, "npm/zevm/scripts");
+  fs.copyFileSync(path.join(repoRoot, "npm/zevm/scripts/publish-all.cjs"), path.join(scripts, "publish-all.cjs"));
+  // Isolate the external operations. A successful control proves the driver
+  // actually reaches staging and pack, and never calls publish in this test.
+  for (const script of ["stage-artifacts.cjs", "release-tarballs.cjs"]) {
+    fs.writeFileSync(path.join(scripts, script), 'console.log(process.argv[2] ?? "stage")');
+  }
+  const manifest = path.join(root, "npm/zevm/package.json");
+  const pristine = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  const runDry = (tag) => spawnSync(process.execPath, [path.join(scripts, "publish-all.cjs"), "--dry-run"], {
+    encoding: "utf8", env: { ...process.env, GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: tag },
+  });
+  const tag = "v" + pristine.version;
+  const control = runDry(tag);
+  assert.equal(control.status, 0, control.stderr);
+  assert.deepEqual(control.stdout.trim().split(/\r?\n/).slice(1), ["stage", "pack"]);
+  const wrongTag = runDry(tag + "-stale");
+  assert.equal(wrongTag.status, 1);
+  assert.match(wrongTag.stderr, /release tag .* must equal/);
+  assert.equal(wrongTag.stdout, "");
+  const names = Object.keys(pristine.optionalDependencies);
+  assert.equal(names.length, 11);
+  let seed = 0xcf3c25f;
+  for (let i = 0; i < names.length + 12; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    const missing = i < names.length ? 1 << i : (seed & 2047) || 1;
+    const changed = structuredClone(pristine);
+    for (const [bit, name] of names.entries()) {
+      if (missing & (1 << bit)) delete changed.optionalDependencies[name];
+    }
+    fs.writeFileSync(manifest, JSON.stringify(changed));
+    const result = runDry(tag);
+    assert.equal(result.status, 1, result.stdout);
+    assert.equal(result.stdout, "");
+    for (const [bit, name] of names.entries()) {
+      assert.equal(result.stderr.includes("optionalDependencies must pin " + name + "@"), !!(missing & (1 << bit)));
+    }
+  }
+});
+
+test("the two manifest passes require a bijection with the eleven platform names", (t) => {
+  // Twelve distinct possible names allow an extra, absent or renamed package.
+  // A bit is set for a version mismatch or missing public access in the
+  // corresponding manifest. Assumes the main version and release tag agree.
+  const input = `
+(set-logic QF_BV)
+(define-sort Names () (_ BitVec 12))
+(declare-const platforms Names)
+(declare-const optional Names)
+(declare-const stale Names)
+(declare-const private_names Names)
+(define-fun single ((m Names)) Bool
+ (and (distinct m #x000) (= (bvand m (bvsub m #x001)) #x000)))
+(define-fun pin_errors () Names (bvand platforms (bvor (bvnot optional) stale private_names)))
+(define-fun orphans () Names (bvand optional (bvnot platforms)))
+(define-fun passes () Bool
+ (and (single (bvnot platforms)) (= pin_errors #x000) (= orphans #x000)))
+(push)
+(assert passes)
+(check-sat)
+(pop)
+(assert (not (= passes
+  (and (single (bvnot optional)) (= platforms optional)
+       (= (bvand optional stale) #x000) (= (bvand optional private_names) #x000)))))
+(check-sat)`;
+  const result = spawnSync("z3", ["-in", "-T:10"], { input, encoding: "utf8" });
+  if (result.error?.code === "ENOENT") return t.skip("Z3 unavailable");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split(/\s+/), ["sat", "unsat"]);
+});

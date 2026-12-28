@@ -90,6 +90,30 @@ pub fn main() !void {
         }.f, .{});
     }
 
+    // At the child base fee some senders pay their full tip and others
+    // hit the fee cap. Each nonce advancement can change the next winner.
+    {
+        var pool = zevm.txpool.TransactionPool.init(allocator);
+        defer pool.deinit();
+        const base = 25_000_000_000;
+        for (0..10) |s| {
+            for (0..20) |n| {
+                const room = @as(u256, (s + 7 * n) % 10) * 500_000_000;
+                try pool.add(allocator, makeTx(s + 1, n, base + room));
+            }
+        }
+
+        const Ctx = struct { pool: *zevm.txpool.TransactionPool, allocator: std.mem.Allocator };
+        var ctx = Ctx{ .pool = &pool, .allocator = allocator };
+        try runner.run("txpool/get_ready_child_fee_200", &ctx, struct {
+            fn f(c: *Ctx) !void {
+                const ready = try c.pool.getReadyAtBaseFee(c.allocator, base);
+                defer c.allocator.free(ready);
+                std.mem.doNotOptimizeAway(&ready);
+            }
+        }.f, .{});
+    }
+
     // 3. getReady at the maximum permitted single-sender depth.
     {
         var pool = zevm.txpool.TransactionPool.init(allocator);

@@ -125,7 +125,7 @@ export function resolveTrustTier(mode = "auto", repoSlug = "evmts/zevm") {
       label: "Untrusted PR / Fork",
       gateAuthoritative: false,
       cachePolicy: "read-only (PR namespace isolated)",
-      summary: "Static diff inspection and untrusted preview run. Zero write secrets exposed; human approval required to merge.",
+      summary: "Static diff inspection and untrusted preview run. No write credentials. Check repository merge policy before landing.",
       runUrl,
     };
   }
@@ -991,6 +991,7 @@ export function collectGovernanceAndCi(repoRoot, changedFiles, baseNativePinsTex
 
   return {
     personOnlyMerge:
+      factoryJson?.github?.changes !== "send-upstream" &&
       factoryJson?.policy?.approvals?.approve === "person" &&
       factoryJson?.policy?.approvals?.merge === "person",
     maintainers: factoryJson?.github?.maintainers ?? config.repo?.maintainers ?? [],
