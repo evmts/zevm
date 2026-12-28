@@ -6,6 +6,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,30 +45,30 @@ function options() {
   return { selfCheck, agentCmd, caseFilter: cases[0], output };
 }
 
+// Both a confirmed regression and a broken profiler can exit 1. Use the
+// reported names so the checker can verify which probe and pair regressed.
+function compareFixture(workdir, candidate) {
+  const proc = spawnSync(process.execPath, [
+    path.join(REPO_ROOT, "tools/arch_profile.mjs"), "compare",
+    path.join(workdir, "fixtures/base_bench.json"),
+    path.join(workdir, "fixtures", candidate),
+  ], { encoding: "utf8" });
+  if (proc.error) throw proc.error;
+  const stderr = proc.stderr;
+  const probe = /^CONFIRMED REGRESSION: (?!derived )([^:\s]+):/m.exec(stderr);
+  const pair = /^CONFIRMED REGRESSION: derived ([^:\s]+):/m.exec(stderr);
+  if (proc.status !== 1 || !probe || !pair) {
+    throw new Error(`Expected a confirmed probe and pair regression (exit ${proc.status}): ${stderr.trim().slice(-400)}`);
+  }
+  return { regressed_probe: probe[1], regressed_pair: pair[1], exit_code: proc.status };
+}
+
 function runReference(c, workdir) {
   switch (c.id) {
-    case "zevm-cache-knee": {
-      const p = spawnSync(
-        process.execPath,
-        [path.join(REPO_ROOT, "tools/arch_profile.mjs"), "compare", path.join(workdir, "fixtures/base_bench.json"), path.join(workdir, "fixtures/regressed_cache_bench.json")],
-        { encoding: "utf8" }
-      );
-      fs.writeFileSync(
-        path.join(workdir, "diagnosis.json"),
-        JSON.stringify({ regressed_probe: "cache/flat_read_cache_l3_32768", regressed_pair: "knee/flat_read_cache_l3_vs_l1", exit_code: p.status })
-      );
-      return;
-    }
+    case "zevm-cache-knee":
     case "zevm-branch-penalty": {
-      const p = spawnSync(
-        process.execPath,
-        [path.join(REPO_ROOT, "tools/arch_profile.mjs"), "compare", path.join(workdir, "fixtures/base_bench.json"), path.join(workdir, "fixtures/regressed_branch_bench.json")],
-        { encoding: "utf8" }
-      );
-      fs.writeFileSync(
-        path.join(workdir, "diagnosis.json"),
-        JSON.stringify({ regressed_probe: "branch/lsm_bloom_chaotic", regressed_pair: "penalty/lsm_bloom_branch_mispredict", exit_code: p.status })
-      );
+      const candidate = c.id === "zevm-cache-knee" ? "regressed_cache_bench.json" : "regressed_branch_bench.json";
+      fs.writeFileSync(path.join(workdir, "diagnosis.json"), JSON.stringify(compareFixture(workdir, candidate)));
       return;
     }
     case "zevm-static-icache-audit": {
@@ -120,10 +121,26 @@ function runReference(c, workdir) {
   }
 }
 
+function testedSource(suiteText) {
+  const source = { revision: null, dirty: null, suite_sha256: createHash("sha256").update(suiteText).digest("hex") };
+  // A source archive nested in another checkout must not inherit the outer revision.
+  if (!fs.existsSync(path.join(REPO_ROOT, ".git"))) return source;
+  const git = (...args) => spawnSync("git", ["--git-dir=.git", "--work-tree=.", ...args], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  const head = git("rev-parse", "--verify", "HEAD");
+  if (head.status !== 0) return source;
+  source.revision = head.stdout.trim();
+  const status = git("status", "--porcelain");
+  if (status.status === 0) source.dirty = status.stdout.length > 0;
+  return source;
+}
+
 function main() {
   const opts = options();
-  const cases = fs
-    .readFileSync(path.join(EVALS_DIR, "suite.jsonl"), "utf8")
+  const suiteText = fs.readFileSync(path.join(EVALS_DIR, "suite.jsonl"), "utf8");
+  const cases = suiteText
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => JSON.parse(line));
@@ -133,6 +150,7 @@ function main() {
     usageError(`Unknown --case ${JSON.stringify(opts.caseFilter)}. Available IDs: ${cases.map((c) => c.id).join(", ")}`);
   }
 
+  const source = opts.output ? testedSource(suiteText) : undefined;
   const results = [];
   let passed = 0;
   for (const c of suite) {
@@ -147,7 +165,8 @@ function main() {
       if (opts.selfCheck) {
         runReference(c, workdir);
       } else {
-        const res = spawnSync("sh", ["-c", `${opts.agentCmd} ${JSON.stringify(c.prompt)}`], {
+        // The command is shell syntax. Keep the prompt (including Markdown backticks) literal.
+        const res = spawnSync("sh", ["-c", `${opts.agentCmd} "$1"`, "eval-agent", c.prompt], {
           cwd: workdir,
           env: { ...process.env, ZEVM_REPO_ROOT: REPO_ROOT },
           encoding: "utf8",
@@ -168,11 +187,22 @@ function main() {
         results.push({ id: c.id, status: "FAIL", ms: Date.now() - t0, error: chk.stderr.trim() });
         console.log(`FAIL ${c.id}: ${chk.stderr.trim()}`);
       }
+    } catch (error) {
+      results.push({ id: c.id, status: "FAIL", ms: Date.now() - t0, error: error.message });
+      console.log(`FAIL ${c.id}: ${error.message}`);
     } finally {
       fs.rmSync(workdir, { recursive: true, force: true });
     }
   }
-  const report = { schema_version: "agent-eval-report.v1", mode: opts.selfCheck ? "self-check" : "agent", passed, total: suite.length, pass_rate: passed / suite.length, results };
+  const report = {
+    schema_version: "agent-eval-report.v1",
+    mode: opts.selfCheck ? "self-check" : "agent",
+    source,
+    passed,
+    total: suite.length,
+    pass_rate: passed / suite.length,
+    results,
+  };
   if (opts.output) {
     fs.mkdirSync(path.dirname(opts.output), { recursive: true });
     fs.writeFileSync(opts.output, JSON.stringify(report, null, 2) + "\n");
