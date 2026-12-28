@@ -59,7 +59,8 @@ const dependencyPreflight = S.Shell.Test({
 const build = S.Shell.Build({
   summary: "Build the ZEVM CLI binary",
   ...zigCommon,
-  args: ["build", "-p", "zig-out/smithers/build"],
+  // -j1: each Debug compile of the node needs 11 to 13 GB.
+  args: ["build", "-j1", "-p", "zig-out/smithers/build"],
   data: [zigSources],
   outDirs: ["zig-out/smithers/build"],
   timeout: "30m",
@@ -68,9 +69,10 @@ const build = S.Shell.Build({
 const test = S.Shell.Test({
   summary: "Run fast Zig unit, startup-smoke, and test-graph checks (zig build verify-fast)",
   ...zigCommon,
-  args: ["build", "verify-fast", "-j2"],
+  // -j1: each Debug compile of the node needs 11 to 13 GB.
+  args: ["build", "verify-fast", "-j1"],
   data: [zigSources, executionApis],
-  timeout: "45m",
+  timeout: "60m",
 })
 
 const cSmoke = S.Shell.Test({
