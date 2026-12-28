@@ -13,18 +13,23 @@ fn word(n: u256) abi.Word {
     return buf;
 }
 
-test "bridge stress 32 batches with random transfers, changing nonces and forks" {
+test "bridge stress 32 random batches and a capacity ramp with changing nonces and forks" {
     var handle: ?*anyopaque = null;
     defer zevm_metal_close_v1(handle);
     var prng = std.Random.DefaultPrng.init(901);
-    var txs: [256]abi.Transaction = undefined;
-    var accounts: [256]abi.Account = undefined;
-    var output: [256]abi.Result = undefined;
-    for (0..32) |round| {
-        const count = prng.random().intRangeAtMost(usize, 1, 256);
+    const ramp = [_]usize{ 256, 257, 258, 511, 512, 513, 1, 514 };
+    var txs: [514]abi.Transaction = undefined;
+    var accounts: [514]abi.Account = undefined;
+    var output: [514]abi.Result = undefined;
+    const random_batches = 32;
+    for (0..random_batches + ramp.len) |round| {
+        const count = if (round < random_batches)
+            prng.random().intRangeAtMost(usize, 1, 256)
+        else
+            ramp[round - random_batches];
         for (0..count) |i| {
             var address: abi.Address = @splat(0x11);
-            address[19] = @intCast(i);
+            std.mem.writeInt(u16, address[18..], @intCast(i), .big);
             accounts[i] = .{
                 .address = address,
                 .balance = word(10000000),
@@ -47,7 +52,7 @@ test "bridge stress 32 batches with random transfers, changing nonces and forks"
             };
         }
         const block = abi.Block{
-            .fork = @intCast(round / 12),
+            .fork = @intCast(@min(2, round / 12)),
             .number = round + 1,
             .timestamp = 1,
             .chain_id = 1,
@@ -226,4 +231,25 @@ test "bridge replaces code, nonce and storage across identical account layouts" 
         try std.testing.expectEqual(0, zevm_metal_finish_v1(&handle, &out, 1));
         try std.testing.expectEqualDeep(expected, out[0]);
     }
+
+    // The last iteration put the miner at index 1. A fee overflow is an
+    // engine rollback, unlike a malformed receipt or a failed finish.
+    try std.testing.expectEqual(miner, accounts[1].address);
+    const previous = handle;
+    accounts[1].balance = word(std.math.maxInt(u256));
+    try std.testing.expectEqual(0, zevm_metal_submit_v1(&handle, &block));
+    try std.testing.expectEqual(1, zevm_metal_finish_v1(&handle, &out, 1));
+    try std.testing.expectEqual(previous, handle);
+
+    // Refresh the same addresses. MSTORE at 8192 needs a larger lane class.
+    const expand = [_]u8{ 0x5f, 0x61, 0x20, 0, 0x52, 0 };
+    accounts[1].balance = word(1);
+    accounts[2].code = .from(&expand);
+    txs[0].nonce += 1;
+    accounts[0].nonce = txs[0].nonce;
+    try std.testing.expectEqual(0, zevm_metal_submit_v1(&handle, &block));
+    try std.testing.expectEqual(previous, handle);
+    try std.testing.expectEqual(0, zevm_metal_finish_v1(&handle, &out, 1));
+    // 8 opcode gas plus 3 * 257 + floor(257^2 / 512) memory gas.
+    try std.testing.expectEqualDeep(abi.Result{ .success = true, .gas = 21_908, .logs = 0 }, out[0]);
 }

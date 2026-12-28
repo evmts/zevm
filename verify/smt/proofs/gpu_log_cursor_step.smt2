@@ -12,14 +12,14 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/gpu_shadow.zig:138 (LogCheck.advance)
+;; --- src/gpu_shadow.zig:149 (LogCheck.advance)
 ;;   |     fn advance(self: *LogCheck) void {
 ;;   |         while (self.tx < self.receipts.len and self.index == self.receipts[self.tx].logs.len) {
 ;;   |             self.tx += 1;
 ;;   |             self.index = 0;
 ;;   |         }
 ;;   |     }
-;; --- src/gpu_shadow.zig:145 (LogCheck.visit)
+;; --- src/gpu_shadow.zig:156 (LogCheck.visit)
 ;;   |     fn visit(context: *anyopaque, tx: usize, index: usize, event: *const abi.Log) callconv(.c) void {
 ;;   |         const self: *LogCheck = @ptrCast(@alignCast(context));
 ;;   |         if (self.mismatch != null) return;

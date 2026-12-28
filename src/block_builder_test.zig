@@ -2244,6 +2244,23 @@ test "GPU shadow overlaps local blocks, preserves rollback and handles refusal" 
     try std.testing.expectEqual(1, shadow.skipped);
     try std.testing.expectEqual(handle, shadow.handle);
     txs[0].receipt_type = .eip2930;
+    // A late CPU rejection must discard the flight even when all transactions ran.
+    var rejected = opts;
+    rejected.state_root = [_]u8{0xff} ** 32;
+    try std.testing.expectError(error.InvalidStateRoot, block_builder.buildBlockWithOptions(
+        a,
+        &sm,
+        adapter.hostInterface(),
+        &txs,
+        ctx,
+        rejected,
+    ));
+    try std.testing.expect(shadow.handle == null);
+    try std.testing.expectEqual(4, shadow.checked);
+    try std.testing.expectEqual(1, shadow.skipped);
+    try std.testing.expectEqual(0, shadow.mismatches);
+    try std.testing.expectEqual(22, try sm.getBalance(recipient));
+    try std.testing.expectEqual(4, try sm.getNonce(sender));
     txs[0].tx.nonce = 10;
     try std.testing.expectError(error.InvalidIncludedTransaction, block_builder.buildBlockWithOptions(
         a,
@@ -2309,4 +2326,143 @@ test "admission history: Osaka gas ceiling follows the block rules at activation
             try std.testing.expectEqual(@as(u256, 1), try sm.getBalance(recipient));
         }
     }
+}
+
+test "GPU execution imports ordered writes, slot clears and LOG1, with revert and late block rollback" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = block_builder.MetalSession{ .mode = .execute };
+    defer session.deinit();
+    var cpu = try state_manager.StateManager.init(a, null);
+    defer cpu.deinit();
+    var gpu = try state_manager.StateManager.init(a, null);
+    defer gpu.deinit();
+    var left = host_adapter.HostAdapter{ .state = &cpu };
+    var right = host_adapter.HostAdapter{ .state = &gpu };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const contract = primitives.Address{ .bytes = @splat(0x44) };
+    const failed = primitives.Address{ .bytes = @splat(0x55) };
+    const clear = primitives.Address{ .bytes = @splat(0x66) };
+    for ([_]*state_manager.StateManager{ &cpu, &gpu }) |sm| {
+        try sm.setBalance(sender, 10_000_000);
+        // Increment slot 0, then emit its new value with topic 42.
+        try sm.setCode(contract, &.{
+            0x5f, 0x54, 0x60, 1, 0x01, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 42, 0x60, 32, 0x5f, 0xa1, 0,
+        });
+        try sm.setCode(failed, &.{ 0x60, 3, 0x5f, 0x55, 0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xfd });
+        try sm.setCode(clear, &.{ 0x5f, 0x5f, 0x55, 0 });
+        try sm.setStorage(clear, 0, 11);
+    }
+    var txs: [4]tx_processor.ExecutionTx = undefined;
+    for (&txs, [_]primitives.Address{ contract, failed, clear, contract }, 0..) |*item, to, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .nonce = i,
+                .gas_limit = 80_000,
+                .gas_price = 2,
+                .to = to,
+                .value = 5,
+                .data = &.{},
+            }),
+        };
+    }
+    txs[0].receipt_type = .eip2930;
+    txs[0].access_list = &.{.{ .address = contract, .storage_keys = &.{@splat(0)} }};
+    txs[3].receipt_type = .eip1559;
+    txs[3].max_fee_per_gas = 2;
+    txs[3].max_priority_fee_per_gas = 1;
+    const ctx = blockContextWithGasLimit(400_000);
+    var opts = block_builder.BuildBlockOptions{
+        .fork = .cancun,
+        .hardfork_config = .{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+    };
+    var want = try block_builder.buildBlockWithOptions(a, &cpu, left.hostInterface(), &txs, ctx, opts);
+    defer want.deinit(a);
+    opts.gpu_shadow = &session;
+    opts.state_root = @splat(0xff);
+    try std.testing.expectError(error.InvalidStateRoot, block_builder.buildBlockWithOptions(
+        a,
+        &gpu,
+        right.hostInterface(),
+        &txs,
+        ctx,
+        opts,
+    ));
+    try std.testing.expectEqual(0, try gpu.getNonce(sender));
+    try std.testing.expectEqual(0, try gpu.getStorage(contract, 0));
+    try std.testing.expectEqual(11, try gpu.getStorage(clear, 0));
+    try std.testing.expectEqual(0, session.executed);
+    opts.state_root = null;
+    var got = try block_builder.buildBlockWithOptions(a, &gpu, right.hostInterface(), &txs, ctx, opts);
+    defer got.deinit(a);
+    try std.testing.expectEqual(4, session.executed);
+    try std.testing.expectEqual(0, session.fallbacks);
+    try std.testing.expectEqualDeep(want, got);
+    try std.testing.expectEqual(2, try gpu.getStorage(contract, 0));
+    try std.testing.expectEqual(0, try gpu.getStorage(clear, 0));
+    try std.testing.expectEqual(0, try gpu.getStorage(failed, 0));
+    try std.testing.expectEqual(0, try gpu.getBalance(failed));
+    try std.testing.expect(!got.receipts[1].status.?.success);
+    try std.testing.expectEqual(42, got.receipts[3].logs[0].topics[0][31]);
+    try std.testing.expectEqual(2, got.receipts[3].logs[0].data[31]);
+}
+
+test "GPU execution discards a filtered batch and reruns the original candidates on CPU" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = block_builder.MetalSession{ .mode = .execute };
+    defer session.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const sender = primitives.Address{ .bytes = @splat(0x22) };
+    const to = primitives.Address{ .bytes = @splat(0x44) };
+    try sm.setBalance(sender, 1_000_000);
+    try sm.setCode(to, &.{ 0x5f, 0x54, 0x60, 1, 0x01, 0x5f, 0x55, 0 });
+    var txs: [2]tx_processor.ExecutionTx = undefined;
+    for (&txs, 0..) |*item, i| {
+        item.* = .{
+            .caller = sender,
+            .tx = makeLegacyTx(.{
+                .nonce = i,
+                .gas_limit = 55_000,
+                .gas_price = 1,
+                .to = to,
+                .value = 1,
+                .data = &.{},
+            }),
+        };
+    }
+    const ctx = blockContextWithGasLimit(60_000);
+    const opts = block_builder.BuildBlockOptions{
+        .gpu_shadow = &session,
+        .fork = .cancun,
+        .hardfork_config = .{ .cancun_timestamp = 0 },
+        .withdrawals = &.{},
+        .skip_invalid_transactions = true,
+    };
+    var result = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), &txs, ctx, opts);
+    defer result.deinit(a);
+    try std.testing.expectEqual(1, result.receipts.len);
+    try std.testing.expectEqual(1, try sm.getNonce(sender));
+    try std.testing.expectEqual(1, try sm.getBalance(to));
+    try std.testing.expectEqual(1, try sm.getStorage(to, 0));
+    try std.testing.expectEqual(1, session.fallbacks);
+    try std.testing.expectEqual(0, session.executed);
+    // Next block has a sender gap. Metal must refuse, leaving CPU filtering intact.
+    txs[0].tx.nonce = 3;
+    var refused = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), txs[0..1], ctx, opts);
+    defer refused.deinit(a);
+    try std.testing.expectEqual(0, refused.receipts.len);
+    try std.testing.expectEqual(2, session.fallbacks);
+    try std.testing.expectEqual(1, try sm.getStorage(to, 0));
+    session.min_calls = 2;
+    txs[0].tx.nonce = 1;
+    var small = try block_builder.buildBlockWithOptions(a, &sm, adapter.hostInterface(), txs[0..1], ctx, opts);
+    defer small.deinit(a);
+    try std.testing.expectEqual(3, session.fallbacks);
+    try std.testing.expectEqual(0, session.executed);
+    try std.testing.expectEqual(2, try sm.getStorage(to, 0));
 }

@@ -2,6 +2,7 @@
 // precompiled modules must work without even resolving the default asset.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { runInNewContext } from "node:vm";
 
 // Minimal real WASM reactor for initialization and shutdown only. All functions
 // alias (func (result i32) i32.const 1), giving a non-null handle and pointer.
@@ -39,6 +40,9 @@ function record(needsAsset, asset, resolvable = true) {
 
 const bytes = reactor();
 const module = await WebAssembly.compile(bytes);
+// A module from another window has a different WebAssembly.Module constructor.
+const foreignModule = runInNewContext("new WebAssembly.Module(bytes)", { bytes });
+assert.equal(foreignModule instanceof WebAssembly.Module, false);
 const fetch = async url => {
   fetched.push(url.href);
   return new Response(bytes);
@@ -57,11 +61,24 @@ try {
   const startup = resolved.length;
   assert.deepEqual(resolved, [], "module evaluation must be asset-free");
   const endpoints = { consensusRpcUrl: "https://beacon.invalid", executionRpcUrl: "https://rpc.invalid" };
+  // 4691a117. A rejected numeric option must not start a download or
+  // allocate a reactor. A valid higher-priority override still starts one.
+  for (const [native, override] of [
+    [{ cache_mb: 2 ** 32 }, { cacheMb: 16 }],
+    [{ history_retention: NaN }, { historyRetention: 0n }],
+    [{ fork_block_number: Infinity }, { fork: { url: "https://rpc.invalid", blockNumber: 0n } }],
+  ]) {
+    await assert.rejects(createWasmBackend({ ...native, fetch }), RangeError);
+    record(false, "./zevm.wasm");
+    const backend = await createWasmBackend({ ...native, ...override, fetch });
+    backend.close();
+    record(true, "./zevm.wasm");
+  }
   for (const [create, options, asset] of [
     [createWasmBackend, {}, "./zevm.wasm"],
     [createWasmLightClient, endpoints, "./zevm-light.wasm"],
   ]) {
-    for (const wasm of [bytes, bytes.buffer, module]) {
+    for (const wasm of [bytes, bytes.buffer, module, foreignModule]) {
       const client = await create({ ...options, wasm, fetch });
       client.close();
       record(false, asset);

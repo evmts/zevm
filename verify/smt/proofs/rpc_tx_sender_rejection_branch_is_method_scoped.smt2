@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatcher.zig:185 (mapDispatchError)
+;; --- src/rpc/dispatcher.zig:186 (mapDispatchError)
 ;;   | fn mapDispatchError(request: jsonrpc.envelope.RequestEnvelope, err: anyerror) jsonrpc.envelope.ResponseEnvelope {
 ;;   |     if (isTransactionSubmission(request.method)) {
 ;;   |         if (transactionRejectionReason(err)) |reason| {
@@ -23,6 +23,11 @@
 ;;   |     return switch (err) {
 ;;   |         error.MethodNotFound => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.METHOD_NOT_FOUND, "Method not found"),
 ;;   |         error.InvalidParams => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, jsonrpc.envelope.ErrorCode.INVALID_PARAMS, "Invalid params"),
+;;   |         error.ForkBlockUnavailable => jsonrpc.envelope.ResponseEnvelope.makeError(
+;;   |             request.id,
+;;   |             RuntimeErrorCode.FORK_BLOCK_UNAVAILABLE,
+;;   |             "ForkBlockUnavailable",
+;;   |         ),
 ;;   |         error.TransactionGasLimitExceeded => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, -32000, "transaction gas limit exceeds Osaka cap (16777216)"),
 ;;   |         error.BuildBlockFailed => jsonrpc.envelope.ResponseEnvelope.makeError(request.id, RuntimeErrorCode.BUILD_BLOCK_FAILED, "Block building failed"),
 ;;   |         error.ExecutionFailed => blk: {
@@ -66,11 +71,11 @@
 ;;   |         },
 ;;   |     };
 ;;   | }
-;; --- src/rpc/dispatcher.zig:238 (isTransactionSubmission)
+;; --- src/rpc/dispatcher.zig:244 (isTransactionSubmission)
 ;;   | fn isTransactionSubmission(method: []const u8) bool {
 ;;   |     return std.mem.eql(u8, method, "eth_sendRawTransaction") or std.mem.eql(u8, method, "eth_sendTransaction");
 ;;   | }
-;; --- src/rpc/dispatcher.zig:246 (transactionRejectionReason)
+;; --- src/rpc/dispatcher.zig:252 (transactionRejectionReason)
 ;;   | fn transactionRejectionReason(err: anyerror) ?[]const u8 {
 ;;   |     return switch (err) {
 ;;   |         error.NonceMismatch => "nonce too low",

@@ -52,8 +52,15 @@ export interface NativeNodeOptions {
   /** Activates every fork through this one at genesis. Defaults to Cancun. */
   hardfork?: Hardfork;
   postQuantum?: { enableEip8141?: boolean; enablePqPrecompiles?: boolean };
-  /** Forks upstream state lazily. `blockNumber` defaults to `latest`. */
-  fork?: { url: string; blockNumber?: number | bigint };
+  /** Forks upstream state lazily. Defaults to latest when no block is supplied. */
+  fork?: {
+    url: string;
+    blockNumber?: number | bigint;
+    /** Strict historical replay. Requires eth_getBlockByHash and EIP-1898 state reads. */
+    blockHash?: string;
+    /** Native-only disk cache for pinned upstream reads. */
+    cacheDir?: string;
+  };
   datadir?: string;
   storageEngine?: "flat_lsm" | "legacy_disk";
   cacheMb?: number;
@@ -69,6 +76,8 @@ export interface NativeNodeOptions {
   enable_pq_precompiles?: boolean;
   fork_url?: string;
   fork_block_number?: number;
+  fork_block_hash?: string;
+  fork_cache_dir?: string;
   storage_engine?: "flat_lsm" | "legacy_disk";
   cache_mb?: number;
   history_retention?: number;

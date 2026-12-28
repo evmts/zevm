@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:2283 (estimateGasWithOptions)
+;; --- src/rpc/handlers/simulation.zig:2328 (estimateGasWithOptions)
 ;;   | fn estimateGasWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,
@@ -61,7 +61,7 @@
 ;;   |     clearLastSimulationRpcError();
 ;;   |     return high;
 ;;   | }
-;; --- src/rpc/handlers/simulation.zig:770 (accessListProbe)
+;; --- src/rpc/handlers/simulation.zig:780 (accessListProbe)
 ;;   | fn accessListProbe(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,
@@ -87,7 +87,7 @@
 ;;   |         .capture_console_logs = false,
 ;;   |     });
 ;;   | }
-;; --- src/rpc/handlers/tx_submission.zig:627 (estimateRequestGas)
+;; --- src/rpc/handlers/tx_submission.zig:629 (estimateRequestGas)
 ;;   | fn estimateRequestGas(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, transaction: std.json.Value) TxSubmissionError!u64 {
 ;;   |     var items = std.json.Array.init(allocator);
 ;;   |     defer items.deinit();

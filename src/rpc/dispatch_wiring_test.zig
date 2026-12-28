@@ -3005,7 +3005,16 @@ test "engine newPayload stores a locally built payload until forkchoice applies 
 }
 
 test "engine forkchoice removes canonicalized payload transactions from txpool" {
-    var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, null);
+    try checkPayloadForkchoice(false);
+}
+
+test "GPU shadow checks both local previews without consuming the pooled transfer or shadowing import" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    try checkPayloadForkchoice(true);
+}
+
+fn checkPayloadForkchoice(shadow: bool) !void {
+    var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, .{ .gpu_shadow = shadow });
     defer rt.deinit();
 
     var handlers = dispatcher.HandlerRegistry{};
@@ -3054,6 +3063,7 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
         .s = signed.s,
     });
 
+    const balance = try rt.state.getBalance(recipient);
     const head = try rt.blockchain.getCanonicalHeadBlock();
     const head_text = try hashText(allocator, head.hash);
 
@@ -3078,6 +3088,30 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
 
     const payload = try getObjectField(build_response.result.?, "executionPayload");
     const imported_hash = try rpcHashFromValue(try getObjectField(payload, "blockHash"));
+
+    if (shadow) {
+        try std.testing.expectEqual(1, rt.gpu_shadow.?.checked);
+        const handle = rt.gpu_shadow.?.handle;
+        const job = try rt.createEnginePayloadJob(head.hash, .{
+            .timestamp = 1,
+            .fee_recipient = try parseTestAddress(validAddress().string),
+            .prev_randao = @splat(0),
+            .parent_beacon_block_root = [_]u8{0} ** 32,
+            .has_withdrawals = true,
+            .payload_version = 3,
+        });
+        const id = try std.fmt.allocPrint(allocator, "0x{x:0>16}", .{job});
+        var preview = try dispatchOneStringParam(&handlers, "engine_getPayloadV3", id);
+        defer preview.deinit(std.testing.allocator);
+        try std.testing.expect(preview.error_value == null);
+        const built = try getObjectField(preview.result.?, "executionPayload");
+        try std.testing.expectEqual(imported_hash, try rpcHashFromValue(try getObjectField(built, "blockHash")));
+        try std.testing.expectEqual(2, rt.gpu_shadow.?.checked);
+        try std.testing.expectEqual(handle, rt.gpu_shadow.?.handle);
+        try std.testing.expectEqual(balance, try rt.state.getBalance(recipient));
+        try std.testing.expectEqual(0, rt.head_block_number);
+        try std.testing.expectEqual(1, rt.pool.items().len);
+    }
 
     const expected_blobs = std.json.Array.init(allocator);
     var new_payload_params = std.json.Array.init(allocator);
@@ -3107,6 +3141,11 @@ test "engine forkchoice removes canonicalized payload transactions from txpool" 
     defer forkchoice_response.deinit(std.testing.allocator);
     try std.testing.expect(forkchoice_response.error_value == null);
     try std.testing.expectEqual(@as(usize, 0), rt.pool.items().len);
+    if (rt.gpu_shadow) |gpu| {
+        try std.testing.expectEqual(2, gpu.checked);
+        try std.testing.expectEqual(0, gpu.mismatches);
+        try std.testing.expectEqual(0, gpu.skipped);
+    }
 }
 
 test "engine forkchoice payload attributes produce getPayload result" {

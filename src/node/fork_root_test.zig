@@ -94,7 +94,7 @@ const Upstream = struct {
     }
 };
 
-fn rpc(handlers: *const dispatcher.HandlerRegistry, method: []const u8, params: []const u8) !std.json.Parsed(std.json.Value) {
+pub fn rpc(handlers: *const dispatcher.HandlerRegistry, method: []const u8, params: []const u8) !std.json.Parsed(std.json.Value) {
     const allocator = std.testing.allocator;
     const body = try std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{s}\",\"params\":{s}}}", .{
         method,
@@ -106,11 +106,116 @@ fn rpc(handlers: *const dispatcher.HandlerRegistry, method: []const u8, params: 
     return std.json.parseFromSlice(std.json.Value, allocator, encoded, .{ .allocate = .alloc_always });
 }
 
-fn rpcQuantity(handlers: *const dispatcher.HandlerRegistry, method: []const u8, params: []const u8) !u256 {
+pub fn rpcQuantity(handlers: *const dispatcher.HandlerRegistry, method: []const u8, params: []const u8) !u256 {
     const response = try rpc(handlers, method, params);
     defer response.deinit();
     const value = response.value.object.get("result") orelse return error.RpcFailed;
     return std.fmt.parseInt(u256, value.string[2..], 16);
+}
+
+/// Scalar-only upstream. Each SLOAD(i) reads i+1 unless a local write or a
+/// simulation override shadows it. Both programs return words in slot order.
+const FourSlots = struct {
+    reverse: bool,
+    storage_reads: usize = 0,
+
+    fn resolve(context: ?*anyopaque, allocator: std.mem.Allocator, request: runtime.ForkRpcRequest) ![]u8 {
+        const self: *FourSlots = @ptrCast(@alignCast(context.?));
+        if (std.mem.eql(u8, request.method, "eth_getBlockByNumber")) {
+            return Upstream.blockJson(allocator, request.params_json);
+        }
+        if (std.mem.eql(u8, request.method, "eth_getProof")) return error.UnsupportedMethod;
+        if (std.mem.eql(u8, request.method, "eth_getBalance")) return allocator.dupe(u8, "\"0x0\"");
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, request.params_json, .{});
+        defer parsed.deinit();
+        const params = parsed.value.array.items;
+        const target = std.mem.eql(u8, params[0].string, remote_account);
+        if (std.mem.eql(u8, request.method, "eth_getTransactionCount")) {
+            return allocator.dupe(u8, if (target) "\"0x1\"" else "\"0x0\"");
+        }
+        if (std.mem.eql(u8, request.method, "eth_getCode")) {
+            if (!target) return allocator.dupe(u8, "\"0x\"");
+            return allocator.dupe(u8, if (self.reverse)
+                "\"0x60035460605260025460405260015460205260005460005260806000f3\""
+            else
+                "\"0x60005460005260015460205260025460405260035460605260806000f3\"");
+        }
+        if (!std.mem.eql(u8, request.method, "eth_getStorageAt")) return error.UnsupportedMethod;
+        if (target) self.storage_reads += 1;
+        const slot = try std.fmt.parseInt(u64, params[1].string[2..], 16);
+        return std.fmt.allocPrint(allocator, "\"0x{x:0>64}\"", .{slot + 1});
+    }
+};
+
+const slot_call = "{\"to\":\"" ++ remote_account ++ "\",\"gas\":\"0x493e0\"}";
+const slot_patch = "{\"0x" ++ "00" ** 31 ++ "01\":\"0x" ++ "00" ** 31 ++ "63\"}";
+
+fn readFourSlots(
+    handlers: *const dispatcher.HandlerRegistry,
+    simulate: bool,
+    override: ?[]const u8,
+) ![4]u256 {
+    const allocator = std.testing.allocator;
+    const overrides = if (override) |value|
+        try std.fmt.allocPrint(allocator, "{{\"" ++ remote_account ++ "\":{s}}}", .{value})
+    else
+        try allocator.dupe(u8, "{}");
+    defer allocator.free(overrides);
+    const params = if (simulate)
+        try std.fmt.allocPrint(allocator, "[{{\"validation\":false,\"blockStateCalls\":[{{\"stateOverrides\":{s}," ++
+            "\"calls\":[{s}]}}]}},\"latest\"]", .{ overrides, slot_call })
+    else
+        try std.fmt.allocPrint(allocator, "[{s},\"latest\",{s}]", .{ slot_call, overrides });
+    defer allocator.free(params);
+    const response = try rpc(handlers, if (simulate) "eth_simulateV1" else "eth_call", params);
+    defer response.deinit();
+    const result = response.value.object.get("result") orelse return error.RpcFailed;
+    const output = if (simulate)
+        result.array.items[0].object.get("calls").?.array.items[0].object.get("returnData").?.string
+    else
+        result.string;
+    try std.testing.expectEqual(@as(usize, 258), output.len);
+    var words: [4]u256 = undefined;
+    for (&words, 0..) |*word, i| {
+        word.* = try std.fmt.parseInt(u256, output[2 + 64 * i ..][0..64], 16);
+    }
+    return words;
+}
+
+test "fork_root_test state replacement hides cold and cached slots, stateDiff patches, rewind restores both" {
+    for ([_]bool{ false, true }) |simulate| {
+        for ([_]bool{ false, true }) |reverse| {
+            for ([_]bool{ false, true }) |warm| {
+                const first: u256 = if (warm) 11 else 1;
+                const Case = struct { override: []const u8, expected: [4]u256 };
+                for ([_]Case{
+                    .{ .override = "{\"state\":" ++ slot_patch ++ "}", .expected = .{ 0, 99, 0, 0 } },
+                    .{ .override = "{\"state\":{}}", .expected = .{ 0, 0, 0, 0 } },
+                    .{ .override = "{\"stateDiff\":" ++ slot_patch ++ "}", .expected = .{ first, 99, 3, 4 } },
+                }, 0..) |case, index| {
+                    var upstream = FourSlots{ .reverse = reverse };
+                    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
+                        .fork_url = fork_url,
+                        .fork_block_number = 42,
+                        .fork_rpc_resolver = .{ .context = &upstream, .resolve = &FourSlots.resolve },
+                    });
+                    defer rt.deinit();
+                    var handlers: dispatcher.HandlerRegistry = .{};
+                    wiring.install(&handlers, &rt);
+                    _ = try rpcQuantity(&handlers, "eth_blockNumber", "[]");
+                    if (warm) {
+                        const target = try primitives.Address.fromHex(remote_account);
+                        try rt.setStorage(target, 0, first);
+                        try std.testing.expectEqual(@as(u256, 3), try rt.getStorage(target, 2));
+                    }
+                    upstream.storage_reads = 0;
+                    try std.testing.expectEqual(case.expected, try readFourSlots(&handlers, simulate, case.override));
+                    if (index < 2) try std.testing.expectEqual(@as(usize, 0), upstream.storage_reads);
+                    try std.testing.expectEqual([4]u256{ first, 2, 3, 4 }, try readFourSlots(&handlers, false, null));
+                }
+            }
+        }
+    }
 }
 
 /// Calls the upstream `NUMBER`/`TIMESTAMP` contract through `eth_call` at `latest`.

@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/config.zig:586 (resolveTrusted)
+;; --- src/config.zig:592 (resolveTrusted)
 ;;   | fn resolveTrusted(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     options: cli.Options,
@@ -84,6 +84,8 @@
 ;;   | 
 ;;   |     return .{
 ;;   |         .gpu_shadow = file_value.gpu_shadow,
+;;   |         .gpu_execute = file_value.gpu_execute,
+;;   |         .gpu_min_calls = file_value.gpu_min_calls,
 ;;   |         .chain_id = chain_id,
 ;;   |         .coinbase_index = coinbase_index,
 ;;   |         .initial_balance = options.initial_balance orelse file_value.initial_balance orelse node_runtime.DEFAULT_BALANCE,

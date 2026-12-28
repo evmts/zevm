@@ -2010,3 +2010,30 @@ test "child fee history: mining ranks by the overridden fee and charges that pri
         }
     }
 }
+
+test "GPU execution mines value calls and storage with CPU-equivalent receipts, balances and cached roots" {
+    if (!@import("zevm_build_options").gpu_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var cpu = try runtime.NodeRuntime.init(a, null);
+    defer cpu.deinit();
+    var gpu = try runtime.NodeRuntime.init(a, .{ .gpu_execute = true, .gpu_min_calls = 1 });
+    defer gpu.deinit();
+    // Give both chains identical timestamps, even across slow pipeline compilation.
+    for ([_]*runtime.NodeRuntime{ &cpu, &gpu }) |node| {
+        node.time_offset = -@as(i128, std.math.maxInt(u64));
+        node.setNextBlockTimestamp(1_800_000_000);
+    }
+    var hashes: [6][32]u8 = undefined;
+    try mineEngineTestChain(&cpu, &hashes);
+    try mineEngineTestChain(&gpu, &hashes);
+    // Creation uses CPU. Each subsequent block mixes a plain transfer with
+    // a payable contract that writes 20 slots and emits a log.
+    try std.testing.expectEqual(1, gpu.gpu_shadow.?.fallbacks);
+    try std.testing.expectEqual(2, gpu.gpu_shadow.?.executed);
+    try std.testing.expectEqual(0, gpu.gpu_shadow.?.checked);
+    try expectEngineHeadMatches(&gpu, &cpu, 3);
+    try expectSameReceipts(&gpu, &cpu, &hashes);
+    const contract = gpu.receipt_index.getByTxHash(hashes[0]).?.contract_address.?;
+    try std.testing.expectEqual(16, try gpu.state.getBalance(contract));
+    for (0..20) |i| try std.testing.expectEqual(9, try gpu.state.getStorage(contract, i));
+}

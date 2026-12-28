@@ -173,6 +173,7 @@ test {
     }
     _ = @import("node/fork_header.zig");
     _ = @import("node/fork_disk_cache_test.zig");
+    _ = @import("node/fork_identity_test.zig");
     _ = @import("node/fork_root_test.zig");
     _ = @import("node/history_index.zig");
     _ = @import("node/historical_replay_test.zig");

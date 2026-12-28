@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/gpu_shadow.zig:145 (LogCheck.visit)
+;; --- src/gpu_shadow.zig:156 (LogCheck.visit)
 ;;   |     fn visit(context: *anyopaque, tx: usize, index: usize, event: *const abi.Log) callconv(.c) void {
 ;;   |         const self: *LogCheck = @ptrCast(@alignCast(context));
 ;;   |         if (self.mismatch != null) return;
@@ -27,24 +27,19 @@
 ;;   |             !std.mem.eql(u8, cpu.data, event.data.itemsView())) self.mismatch = tx;
 ;;   |         self.index += 1;
 ;;   |     }
-;; --- src/gpu_shadow.zig:160 (LogCheck.finish)
+;; --- src/gpu_shadow.zig:171 (LogCheck.finish)
 ;;   |     fn finish(self: *LogCheck) void {
 ;;   |         if (self.mismatch != null) return;
 ;;   |         self.advance();
 ;;   |         if (self.tx < self.receipts.len) self.mismatch = self.tx;
 ;;   |     }
-;; --- src/gpu_shadow.zig:103 (Pending.check)
+;; --- src/gpu_shadow.zig:119 (Pending.check)
 ;;   |     pub fn check(self: *Pending, receipts: []const primitives.Receipt.Receipt) void {
 ;;   |         if (!enabled or self.finished) return;
-;;   |         self.finished = true;
 ;;   |         const shadow = self.shadow;
 ;;   |         var events = LogCheck{ .receipts = receipts };
 ;;   |         const visitor = abi.LogVisitor{ .context = &events, .visit = LogCheck.visit };
-;;   |         switch (zevm_metal_finish_logs_v1(&shadow.handle, self.results.ptr, self.results.len, &visitor)) {
-;;   |             0 => {},
-;;   |             1 => return shadow.skip(error.GpuRefused),
-;;   |             else => return shadow.skip(error.MetalExecutionFailed),
-;;   |         }
+;;   |         self.finish(&visitor) catch |err| return shadow.skip(err);
 ;;   |         if (self.results.len != receipts.len) return shadow.skip(error.CpuFilteredCandidates);
 ;;   |         events.finish();
 ;;   |         if (events.mismatch == receipts.len) return shadow.skip(error.InvalidLogIndex);

@@ -1512,6 +1512,8 @@ pub fn executeOnEvm(
 
     return evm_backend.ExecutionResult.initOwned(result_allocator, .{
         .success = call_result.success,
+        .failure = if (call_result.success) null else if (call_result.reverted) .revert else .other_halt,
+        .evaluator = .guillotine,
         .gas_left = call_result.gas_left,
         .output = result_output,
         .refund_counter = if (call_result.success) evm.gas_refund_counter else 0,

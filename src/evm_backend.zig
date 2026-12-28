@@ -23,6 +23,12 @@ pub const guillotine_backend = if (guillotine_supported) @import("guillotine_bac
 
 pub const BackendKind = enum { guillotine_mini, guillotine, external };
 
+/// Where execution actually ended, including transaction-processor shortcuts.
+pub const Evaluator = enum { guillotine_mini, guillotine, external, transfer, precompile_override };
+
+/// No borrowed diagnostic strings cross the lifetime of an EVM arena.
+pub const ExecutionFailure = enum { revert, out_of_gas, invalid_opcode, other_halt };
+
 /// The reference EVM type: guillotine-mini with the stock configuration.
 /// guillotine-mini preserves CALLVALUE across DELEGATECALL natively, so no
 /// opcode override is installed.
@@ -85,6 +91,9 @@ pub const ExecutionRequest = struct {
     /// Optional per-transaction execution inspector (e.g. `CallTracer`,
     /// `MuxInspector`, `AccessListInspector`).
     inspector: ?guillotine_mini.Inspector = null,
+    /// Observes Mini only if normal dispatch selected it. Never forces a
+    /// backend change for a request that can tolerate absent inspection.
+    passive_inspector: ?guillotine_mini.Inspector = null,
     /// Optional long-lived EVM instance reused across transactions to keep
     /// arenas, frames, and compiled bytecode cache warm.
     reusable_evm: ?*ReusableEvm = null,
@@ -102,6 +111,8 @@ pub const ExecutionRequest = struct {
 /// allocator passed to `execute` when `owned` is true; release them with `deinit`.
 pub const ExecutionResult = struct {
     success: bool,
+    failure: ?ExecutionFailure = null,
+    evaluator: Evaluator = .external,
     gas_left: u64,
     output: []const u8,
     refund_counter: u64 = 0,
@@ -111,6 +122,8 @@ pub const ExecutionResult = struct {
 
     pub const Fields = struct {
         success: bool,
+        failure: ?ExecutionFailure = null,
+        evaluator: Evaluator = .external,
         gas_left: u64,
         output: []const u8 = &.{},
         refund_counter: u64 = 0,
@@ -125,6 +138,8 @@ pub const ExecutionResult = struct {
         const logs = try cloneLogs(allocator, fields.logs);
         return .{
             .success = fields.success,
+            .failure = fields.failure,
+            .evaluator = fields.evaluator,
             .gas_left = fields.gas_left,
             .output = output,
             .refund_counter = fields.refund_counter,
@@ -299,7 +314,7 @@ fn executeGuillotineMini(
     };
     defer if (request.reusable_evm == null) local_evm.deinit();
     const prev_inspector = evm.inspector;
-    evm.inspector = request.inspector;
+    evm.inspector = request.inspector orelse request.passive_inspector;
     defer evm.inspector = prev_inspector;
     if (request.blob_versioned_hashes) |hashes| {
         evm.setBlobVersionedHashes(hashes);
@@ -331,16 +346,14 @@ fn executeGuillotineMini(
 
     // guillotine-mini reports host-side allocation failure as a failed call
     // tagged with the error name. That is a node fault, not an EVM outcome.
-    if (!result.success) {
-        if (result.error_info) |info| {
-            if (std.mem.eql(u8, info, @errorName(error.OutOfMemory))) return error.OutOfMemory;
-        }
-    }
+    const failure = if (result.success) null else try miniFailure(result.error_info);
 
     const result_output: []const u8 = if (request.capture_output) result.output else &.{};
     if (request.borrow_reusable_result and request.reusable_evm != null) {
         return .{
             .success = result.success,
+            .failure = failure,
+            .evaluator = .guillotine_mini,
             .gas_left = result.gas_left,
             .output = result_output,
             .refund_counter = result.refund_counter,
@@ -352,12 +365,37 @@ fn executeGuillotineMini(
 
     return ExecutionResult.initOwned(allocator, .{
         .success = result.success,
+        .failure = failure,
+        .evaluator = .guillotine_mini,
         .gas_left = result.gas_left,
         .output = result_output,
         .refund_counter = result.refund_counter,
         .logs = result.logs,
         .created_address = result.created_address,
     });
+}
+
+/// Mini's top-level call returns an untagged failure for REVERT and an
+/// error name for exceptional halts. This also applies to exact-budget reverts.
+fn miniFailure(info: ?[]const u8) ExecuteError!ExecutionFailure {
+    const name = info orelse return .revert;
+    if (std.mem.eql(u8, name, @errorName(error.OutOfMemory)) or
+        std.mem.eql(u8, name, @errorName(error.AllocationError))) return error.OutOfMemory;
+    if (std.mem.eql(u8, name, @errorName(error.OutOfGas)) or
+        std.mem.eql(u8, name, @errorName(error.CodeStoreOutOfGas))) return .out_of_gas;
+    if (std.mem.eql(u8, name, @errorName(error.RevertExecution))) return .revert;
+    if (std.mem.eql(u8, name, @errorName(error.InvalidOpcode))) return .invalid_opcode;
+    return .other_halt;
+}
+
+test "simulation keeps named Mini failures distinct from exceptional and host errors" {
+    try std.testing.expectEqual(ExecutionFailure.revert, try miniFailure(null));
+    try std.testing.expectEqual(ExecutionFailure.revert, try miniFailure("RevertExecution"));
+    try std.testing.expectEqual(ExecutionFailure.out_of_gas, try miniFailure("CodeStoreOutOfGas"));
+    try std.testing.expectEqual(ExecutionFailure.invalid_opcode, try miniFailure("InvalidOpcode"));
+    try std.testing.expectEqual(ExecutionFailure.other_halt, try miniFailure("StackUnderflow"));
+    try std.testing.expectError(error.OutOfMemory, miniFailure("AllocationError"));
+    try std.testing.expectError(error.OutOfMemory, miniFailure("OutOfMemory"));
 }
 
 test {

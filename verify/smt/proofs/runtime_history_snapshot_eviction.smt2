@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/node/runtime.zig:3909 (takeProbeSnapshot)
+;; --- src/node/runtime.zig:3932 (takeProbeSnapshot)
 ;;   |     pub fn takeProbeSnapshot(self: *NodeRuntime) !ProbeSnapshot {
 ;;   |         if (self.snapshots.count() >= MAX_SNAPSHOTS) return error.TooManySnapshots;
 ;;   |         const next_snapshot_id = self.next_snapshot_id;
@@ -21,10 +21,13 @@
 ;;   |         std.debug.assert(id == next_snapshot_id);
 ;;   |         return .{ .id = id, .next_snapshot_id = next_snapshot_id };
 ;;   |     }
-;; --- src/node/runtime.zig:3922 (snapshot)
+;; --- src/node/runtime.zig:3945 (snapshot)
 ;;   |     pub fn snapshot(self: *NodeRuntime) !u64 {
 ;;   |         self.runtime_mutex.lock();
 ;;   |         defer self.runtime_mutex.unlock();
+;;   |         // A strict snapshot must capture the verified root, not the temporary
+;;   |         // chain indexes installed before a hash-only fork learns its height.
+;;   |         try self.requireStrictForkHeader();
 ;;   |         // The full node discards its overlay on each committed block. Its
 ;;   |         // canonical disk indexes cannot be restored by a dev checkpoint.
 ;;   |         if (comptime full_node_enabled) {

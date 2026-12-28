@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import { exportDevState, openDevState } from "./dev-state.js";
 import { nodeConfigJson } from "./node-config.js";
 export const ZEVM_NETWORK_MAINNET = 0;
@@ -95,7 +96,7 @@ function checkpointToHex(checkpoint) {
         }
         hex = checkpoint;
     }
-    else if (checkpoint instanceof Uint8Array) {
+    else if (types.isUint8Array(checkpoint)) {
         if (checkpoint.length !== 32) {
             throw new TypeError("checkpoint must be 32 bytes");
         }
@@ -186,7 +187,7 @@ const devOptions = new Set(["chain_id", "hardfork", "enable_eip8141", "enable_pq
 /**
  * An isolated native execution node. Call close to release native memory.
  * `config` takes `chainId`, `hardfork`, `postQuantum: { enableEip8141,
- * enablePqPrecompiles }`, `fork: { url, blockNumber }`, and full-client
+ * enablePqPrecompiles }`, `fork: { url, blockNumber, blockHash, cacheDir }`, and full-client
  * persistence options (`datadir`, `storageEngine: 'flat_lsm' | 'legacy_disk'`,
  * `cacheMb`, `historyRetention`, `era1Dir`, `genesisAllocPath`,
  * `allowEngineMethods`); snake_case `zevm_node_create` keys pass through unchanged.
@@ -251,10 +252,23 @@ export class NativeNode {
  * option in camelCase or snake_case.
  */
 export function createFullClient(options) {
-    if (options === null || typeof options !== "object" || typeof options.datadir !== "string" || options.datadir.length === 0) {
+    if (options === null || typeof options !== "object") {
         throw new TypeError("createFullClient requires a non-empty datadir path");
     }
+    // Spread preserves unknown own keys for native validation, but drops class
+    // getters. Snapshot only documented settings from the prototype, once.
     const config = { ...options };
+    for (const key of [
+        "datadir", "chainId", "hardfork", "postQuantum", "fork", "storageEngine", "cacheMb",
+        "historyRetention", "era1Dir", "genesisAllocPath", "allowEngineMethods",
+        "chain_id", "enable_eip8141", "enable_pq_precompiles", "fork_url", "fork_block_number",
+        "storage_engine", "cache_mb", "history_retention", "era1_dir", "genesis_alloc_path", "allow_engine_methods",
+    ]) {
+        if (!Object.hasOwn(config, key) && key in options) config[key] = options[key];
+    }
+    if (typeof config.datadir !== "string" || config.datadir.length === 0) {
+        throw new TypeError("createFullClient requires a non-empty datadir path");
+    }
     if (config.storageEngine === undefined && config.storage_engine === undefined) {
         config.storageEngine = "flat_lsm";
     }

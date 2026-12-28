@@ -9,6 +9,7 @@ pub fn handleZevmReset(
     const reset_mode = parseResetMode(params) orelse return error.InvalidParams;
     rt.reset(reset_mode) catch |err| switch (err) {
         error.InvalidForkUrl => return error.InvalidParams,
+        error.DataDirUnsupportedMode => return error.ModeUnsupported,
         else => return err,
     };
     return .{ .bool = true };
@@ -35,72 +36,50 @@ pub fn parseResetMode(params: ?std.json.Value) ?runtime.ResetForkMode {
     if (items.len == 0) return .keep_current;
     if (items.len != 1) return null;
 
-    return switch (items[0]) {
-        .null => .disable,
-        .object => |obj| blk: {
-            // Anvil/viem reset wraps the upstream in `forking` and uses numeric
-            // block heights. Preserve ZEVM's direct {url, blockNumber, follow} form too.
-            if (obj.get("forking")) |forking| {
-                if (obj.count() != 1 or forking != .object) return null;
-                const config = forking.object;
-                const url_value = config.get("jsonRpcUrl") orelse return null;
-                if (url_value != .string) return null;
-                var block_number: ?u64 = null;
-                if (config.get("blockNumber")) |value| {
-                    block_number = switch (value) {
-                        .integer => |number| std.math.cast(u64, number) orelse return null,
-                        else => parseQuantityHexU64(value) orelse return null,
-                    };
-                }
-                const follow = parseFollow(config) orelse return null;
-                const cache_dir = parseCacheDir(config) orelse return null;
-                var keys = config.iterator();
-                while (keys.next()) |entry| {
-                    const key = entry.key_ptr.*;
-                    if (!std.mem.eql(u8, key, "jsonRpcUrl") and
-                        !std.mem.eql(u8, key, "blockNumber") and
-                        !std.mem.eql(u8, key, "cacheDir") and
-                        !std.mem.eql(u8, key, "follow")) return null;
-                }
-                break :blk .{ .replace = .{
-                    .url = url_value.string,
-                    .block_number = block_number,
-                    .follow = follow,
-                    .cache_dir = cache_dir.path,
-                } };
-            }
-            const url = switch (obj.get("url") orelse return null) {
-                .string => |value| value,
-                else => return null,
-            };
-
-            var block_number: ?u64 = null;
-            if (obj.get("blockNumber")) |block_value| {
-                block_number = parseQuantityHexU64(block_value) orelse return null;
-            }
-
-            const follow = parseFollow(obj) orelse return null;
-            const cache_dir = parseCacheDir(obj) orelse return null;
-
-            // Enforce exact object forms from contract.
-            var it = obj.iterator();
-            while (it.next()) |entry| {
-                const key = entry.key_ptr.*;
-                if (!std.mem.eql(u8, key, "url") and
-                    !std.mem.eql(u8, key, "blockNumber") and
-                    !std.mem.eql(u8, key, "cacheDir") and
-                    !std.mem.eql(u8, key, "follow")) return null;
-            }
-
-            break :blk .{ .replace = .{
-                .url = url,
-                .block_number = block_number,
-                .follow = follow,
-                .cache_dir = cache_dir.path,
-            } };
-        },
-        else => null,
+    const obj = switch (items[0]) {
+        .null => return .disable,
+        .object => |value| value,
+        else => return null,
     };
+    // Anvil/viem wraps the upstream in `forking` and permits numeric heights.
+    const wrapped = obj.get("forking");
+    const config = if (wrapped) |value| blk: {
+        if (obj.count() != 1 or value != .object) return null;
+        break :blk value.object;
+    } else obj;
+    const url_key: []const u8 = if (wrapped != null) "jsonRpcUrl" else "url";
+    const url = config.get(url_key) orelse return null;
+    if (url != .string) return null;
+    var block_number: ?u64 = null;
+    if (config.get("blockNumber")) |value| {
+        block_number = if (wrapped != null and value == .integer)
+            std.math.cast(u64, value.integer) orelse return null
+        else
+            parseQuantityHexU64(value) orelse return null;
+    }
+    const follow = parseFollow(config) orelse return null;
+    const cache_dir = parseCacheDir(config) orelse return null;
+    var block_hash: ?[32]u8 = null;
+    if (config.get("blockHash")) |value| {
+        if (follow) return null;
+        block_hash = rpc_parse.parseHash32Value(value) catch return null;
+    }
+    var keys = config.iterator();
+    while (keys.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!std.mem.eql(u8, key, url_key) and
+            !std.mem.eql(u8, key, "blockNumber") and
+            !std.mem.eql(u8, key, "blockHash") and
+            !std.mem.eql(u8, key, "cacheDir") and
+            !std.mem.eql(u8, key, "follow")) return null;
+    }
+    return .{ .replace = .{
+        .url = url.string,
+        .block_number = block_number,
+        .block_hash = block_hash,
+        .follow = follow,
+        .cache_dir = cache_dir.path,
+    } };
 }
 
 fn parseFollow(obj: std.json.ObjectMap) ?bool {

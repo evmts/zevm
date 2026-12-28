@@ -44,7 +44,11 @@ const Check = struct {
     }
 };
 
-fn measure(n: usize, w: *std.Io.Writer) !void {
+const warmups = 2;
+const pairs = warmups + 12;
+const first_size = 256;
+
+fn measure(n: usize, growth: bool, w: *std.Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -73,7 +77,7 @@ fn measure(n: usize, w: *std.Io.Writer) !void {
             .access = .from(&.{}),
         };
     }
-    const block = abi.Block{
+    var block = abi.Block{
         .fork = 2,
         .number = 1,
         .timestamp = 1,
@@ -88,29 +92,37 @@ fn measure(n: usize, w: *std.Io.Writer) !void {
         .transactions = .from(txs),
     };
     var clock = try std.time.Timer.start();
-    for (0..14) |pair| {
+    for (0..pairs) |pair| {
         // Nonzero calldata keeps intrinsic gas constant while the payload changes.
         for (inputs, 0..) |*input, i| {
             for (input, 0..) |*b, j| b.* = @intCast(1 + (i + pair + j) % 255);
             input[31] = @intCast(1 + i / 255);
         }
+        // Hold the state size fixed. The first submission at each new size
+        // includes any session rebuild, the second uses the same session.
+        const count = if (growth) first_size + pair else n;
+        block.transactions = .from(txs[0..count]);
         var ns: [2]u64 = undefined;
         for (0..2) |i| {
-            const side = (i + pair) % 2;
-            var check = Check{ .inputs = inputs };
+            const side = if (growth) i else (i + pair) % 2;
+            var check = Check{ .inputs = inputs[0..count] };
             const visitor = abi.LogVisitor{ .context = &check, .visit = Check.visit };
             clock.reset();
             if (zevm_metal_submit_v1(&handle, &block) != 0) return error.Submit;
-            const status = if (side == 0) zevm_metal_finish_v1(&handle, out.ptr, n) else zevm_metal_finish_logs_v1(&handle, out.ptr, n, &visitor);
+            const events = growth or side == 1;
+            const status = if (events)
+                zevm_metal_finish_logs_v1(&handle, out.ptr, count, &visitor)
+            else
+                zevm_metal_finish_v1(&handle, out.ptr, count);
             ns[side] = clock.read();
             if (status != 0 or ns[side] == 0) return error.Finish;
-            if (side == 1 and (!check.valid or check.seen != n * 2)) return error.EventMismatch;
+            if (events and (!check.valid or check.seen != count * 2)) return error.EventMismatch;
             // 21,512 intrinsic + 13 memory + 2,141 LOG4 + 379 LOG0.
-            for (out) |receipt| {
+            for (out[0..count]) |receipt| {
                 if (!receipt.success or receipt.gas != 24045 or receipt.logs != 2) return error.ReceiptMismatch;
             }
         }
-        if (pair >= 2) try w.print("{d},{d},{d},{d}\n", .{ n, pair - 2, ns[0], ns[1] });
+        if (pair >= warmups) try w.print("{d},{d},{d},{d}\n", .{ count, pair - warmups, ns[0], ns[1] });
     }
     try w.flush();
 }
@@ -119,6 +131,13 @@ pub fn main() !void {
     var buffer: [4096]u8 = undefined;
     var out = std.fs.File.stdout().writerStreaming(&buffer);
     const writer = &out.interface;
+    var args = std.process.args();
+    _ = args.next();
+    if (args.next()) |arg| {
+        if (!std.mem.eql(u8, arg, "--growth") or args.next() != null) return error.InvalidArgument;
+        try writer.writeAll("transactions,pair,growth_ns,repeat_ns\n");
+        return measure(first_size + pairs - 1, true, writer);
+    }
     try writer.writeAll("transactions,pair,scalar_ns,events_ns\n");
-    for ([_]usize{ 1, 64, 512 }) |n| try measure(n, writer);
+    for ([_]usize{ 1, 64, 512 }) |n| try measure(n, false, writer);
 }

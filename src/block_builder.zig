@@ -13,6 +13,7 @@ const blob_fee = @import("blob_fee.zig");
 const host_adapter = @import("host_adapter.zig");
 const system_contracts = @import("system_contracts.zig");
 const evm_backend = @import("evm_backend.zig");
+const gpu_execute = @import("gpu_execute.zig");
 const incremental_trie = @import("incremental_trie.zig");
 const account_trie_cache = @import("account_trie_cache.zig");
 const telemetry = @import("telemetry.zig");
@@ -262,8 +263,11 @@ pub const StateRootHook = struct {
     compute: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, sm: *state_manager.StateManager) anyerror![32]u8,
 };
 
+pub const MetalSession = @import("gpu_shadow.zig").Shadow;
+
 pub const BuildBlockOptions = struct {
-    gpu_shadow: ?*@import("gpu_shadow.zig").Shadow = null,
+    /// Shared session for either shadow comparisons or opt-in contract execution.
+    gpu_shadow: ?*MetalSession = null,
     fork: Hardfork = .paris,
     hardfork_config: ?hardfork_schedule.ChainConfig = null,
     withdrawals: ?[]const primitives.BlockBody.Withdrawal = null,
@@ -417,6 +421,27 @@ pub fn buildBlockWithOptions(
     block_ctx: guillotine_mini.BlockContext,
     options: BuildBlockOptions,
 ) !BlockResult {
+    return buildAttempt(allocator, sm, host_iface, transactions, block_ctx, options) catch |err| {
+        // A filtered candidate can invalidate every later storage read. The
+        // attempt's block checkpoint has already rolled back, including fees.
+        if (!zevm_build_options.gpu_metal or err != error.GpuCandidatesChanged) return err;
+        const session = options.gpu_shadow orelse return err;
+        if (session.mode != .execute) return err;
+        session.fallbacks +|= 1;
+        var cpu = options;
+        cpu.gpu_shadow = null;
+        return buildAttempt(allocator, sm, host_iface, transactions, block_ctx, cpu);
+    };
+}
+
+fn buildAttempt(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    host_iface: guillotine_mini.HostInterface,
+    transactions: []const tx_processor.ExecutionTx,
+    block_ctx: guillotine_mini.BlockContext,
+    options: BuildBlockOptions,
+) !BlockResult {
     const effective_block_ctx = blockContextWithEnvironmentOverrides(options.dev_runtime, block_ctx);
     var block_scope = telemetry.BlockScope.begin(.build_block, effective_block_ctx.block_number);
     block_scope.attach();
@@ -514,13 +539,29 @@ pub fn buildBlockWithOptions(
     }
     if (prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
-    // Submit a private snapshot after system calls. CPU validation and execution
-    // overlap the Metal command buffer and remain the only writers to sm.
-    var pending = if (options.gpu_shadow) |shadow|
-        shadow.start(allocator, sm, transactions, effective_block_ctx, execution_fork)
-    else
-        null;
+    // Both modes start from the state after system calls. Only comparisons
+    // run the same messages through both interpreters.
+    var pending: ?@import("gpu_shadow.zig").Pending = null;
     defer if (pending) |*batch| batch.deinit(allocator);
+    var execution: ?gpu_execute.Batch = null;
+    defer if (execution) |*batch| batch.deinit();
+    if (zevm_build_options.gpu_metal and transactions.len != 0) {
+        if (options.gpu_shadow) |session| switch (session.mode) {
+            .shadow => pending = session.start(allocator, sm, transactions, effective_block_ctx, execution_fork),
+            .execute => {
+                execution = gpu_execute.prepare(
+                    allocator,
+                    session,
+                    sm,
+                    host_iface,
+                    transactions,
+                    effective_block_ctx,
+                    execution_fork,
+                    options,
+                ) catch |err| gpu_execute.fallback(session, err);
+            },
+        };
+    }
 
     var receipts = std.array_list.Managed(primitives.Receipt.Receipt).init(allocator);
     errdefer {
@@ -585,7 +626,7 @@ pub fn buildBlockWithOptions(
             .pq_precompiles = options.pq_precompiles,
             .remaining_block_gas = remaining,
             .canonical_tx_hash = item.tx_hash,
-            .backend = block_evm.backend,
+            .backend = if (execution) |*batch| batch.backend(tx_index, block_evm.backend) else block_evm.backend,
             .inspector = options.inspector orelse if (options.block_hooks) |hooks| hooks.tx_inspector else null,
             .reusable_evm = block_evm.reusable,
             .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
@@ -663,7 +704,7 @@ pub fn buildBlockWithOptions(
         transactions_rlp_payload_size +|= item_rlp_size;
     }
 
-    if (pending) |*batch| batch.check(receipts.items);
+    if (execution) |*batch| try batch.apply(sm, receipts.items);
 
     // Execution-specs `apply_body` order: transactions, withdrawals (EIP-4895),
     // then general purpose requests (EIP-7685).
@@ -763,7 +804,10 @@ pub fn buildBlockWithOptions(
     }
     const owned_included_tx_indexes = try included_tx_indexes.toOwnedSlice();
 
-    // Nothing below can fail.
+    // Keep Metal in flight through root computation. Only check CPU-accepted blocks.
+    if (pending) |*batch| batch.check(owned_receipts);
+    if (execution) |*batch| batch.accept();
+
     sm.commit();
     block_committed = true;
 

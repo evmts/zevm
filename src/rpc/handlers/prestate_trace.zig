@@ -155,10 +155,10 @@ const AccountValues = struct {
 };
 
 /// Collected account values read from one state, aligned with the collector.
-const Snapshot = struct {
+pub const Snapshot = struct {
     accounts: []AccountValues,
 
-    fn read(allocator: std.mem.Allocator, collector: *const Collector, sm: *state_manager.StateManager) !Snapshot {
+    pub fn read(allocator: std.mem.Allocator, collector: *const Collector, sm: *state_manager.StateManager) !Snapshot {
         const accounts = try allocator.alloc(AccountValues, collector.accounts.count());
         var filled: usize = 0;
         errdefer {
@@ -172,7 +172,7 @@ const Snapshot = struct {
         return .{ .accounts = accounts };
     }
 
-    fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Snapshot, allocator: std.mem.Allocator) void {
         for (self.accounts) |values| freeValues(allocator, values);
         allocator.free(self.accounts);
     }
@@ -214,6 +214,19 @@ pub fn writeAfterExecution(
     defer post.deinit(allocator);
     sm.revert();
     reverted = true;
+    try writeAfterRevert(allocator, collector, sm, post, options, writer);
+}
+
+/// The caller already captured the transaction's post-state and reverted its
+/// checkpoint. This lets block simulation finish its commitments before rewind.
+pub fn writeAfterRevert(
+    allocator: std.mem.Allocator,
+    collector: *const Collector,
+    sm: *state_manager.StateManager,
+    post: Snapshot,
+    options: Options,
+    writer: *std.Io.Writer,
+) !void {
     var pre = try Snapshot.read(allocator, collector, sm);
     defer pre.deinit(allocator);
     const view = View{ .allocator = allocator, .collector = collector, .pre = pre.accounts, .post = post.accounts };

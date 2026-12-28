@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatcher.zig:160 (dispatch)
+;; --- src/rpc/dispatcher.zig:161 (dispatch)
 ;;   | pub fn dispatch(allocator: std.mem.Allocator, request: jsonrpc.envelope.RequestEnvelope, handlers: *const HandlerRegistry) !jsonrpc.envelope.ResponseEnvelope {
 ;;   |     if (isSubscriptionMethod(request.method)) return dispatchSubscription(allocator, request, handlers, null);
 ;;   |     validateParamsForMethod(allocator, request.method, request.params) catch |err| switch (err) {
@@ -37,7 +37,7 @@
 ;;   | 
 ;;   |     return jsonrpc.envelope.ResponseEnvelope.makeSuccess(request.id, unwrapped_result);
 ;;   | }
-;; --- src/rpc/dispatcher.zig:45 (dispatchSubscription)
+;; --- src/rpc/dispatcher.zig:46 (dispatchSubscription)
 ;;   | pub fn dispatchSubscription(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     request: jsonrpc.envelope.RequestEnvelope,
@@ -71,16 +71,16 @@
 ;;   |     };
 ;;   |     return response.makeSuccess(request.id, value);
 ;;   | }
-;; --- src/rpc/dispatcher.zig:41 (isSubscriptionMethod)
+;; --- src/rpc/dispatcher.zig:42 (isSubscriptionMethod)
 ;;   | pub fn isSubscriptionMethod(method: []const u8) bool {
 ;;   |     return std.mem.eql(u8, method, "eth_subscribe") or std.mem.eql(u8, method, "eth_unsubscribe");
 ;;   | }
-;; --- src/rpc/dispatcher.zig:269 (isDeferredMethod)
+;; --- src/rpc/dispatcher.zig:276 (isDeferredMethod)
 ;;   | pub fn isDeferredMethod(method: []const u8) bool {
 ;;   |     return std.mem.startsWith(u8, method, "debug_trace") and
 ;;   |         !std.mem.eql(u8, method, "debug_traceCall") and debug_trace.Method.parse(method) == null;
 ;;   | }
-;; --- src/rpc/dispatcher.zig:274 (validateParamsForMethod)
+;; --- src/rpc/dispatcher.zig:281 (validateParamsForMethod)
 ;;   | fn validateParamsForMethod(allocator: std.mem.Allocator, method_name: []const u8, params: ?std.json.Value) !void {
 ;;   |     _ = allocator;
 ;;   |     if (isDeferredMethod(method_name)) return error.UnknownMethod;
