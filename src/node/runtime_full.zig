@@ -637,7 +637,15 @@ pub fn commitMinedBlock(
         .total_difficulty = parent_td +| block.header.difficulty,
         .tx_hashes = tx_hashes,
     }, !mines_alone);
-    if (mines_alone) try host.node.flushHead(true);
+    if (mines_alone) host.node.flushHead(true) catch |err| {
+        // Undo the layer, as a failed block write does. The next block then
+        // starts from state on disk and is flushed again.
+        host.node.flat.layers.removeLayer(block.hash);
+        host.node.head_hash = parent_hash;
+        host.node.head_number = block.header.number - 1;
+        host.node.attachStateManager(&rt.state, parent_hash);
+        return err;
+    };
     rt.head_block_number = block.header.number;
 }
 
