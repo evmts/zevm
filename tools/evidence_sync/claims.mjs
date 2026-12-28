@@ -8,6 +8,8 @@ import { walk } from "./facts.mjs";
 const N = "(?<![\\w.,/])(?<n>\\d{1,3}(?:,\\d{3})+|\\d+)";
 const B = "\\*{0,2}";
 const claim = (fact, source, when) => ({ fact, pattern: new RegExp(source, "dg"), when });
+// "The RLP module has 3 fuzz targets" counts one module, not the repository.
+const NOT_SUBSET = "(?<!(?:\\bmodule|\\bfile|\\bdirectory|\\.zig`?) (?:has|contains|includes) \\*{0,2})";
 
 // Each pattern names the noun it counts. A bare "N theorems" matches only on a
 // line that identifies which layer it belongs to.
@@ -30,7 +32,7 @@ const CLAIMS = [
   claim("smtQueries", `\\d / ${N}${B} queries`),
   claim("smtVacuity", `${N} vacuity checks`),
   claim("smtPins", `${N}${B} SHA-256 (?:Zig )?(?:source(?:-body)? |SMT )?pins`),
-  claim("fuzzTargets", `${N}${B} (?:native )?(?:coverage-guided )?(?:Zig )?fuzz targets`),
+  claim("fuzzTargets", `${NOT_SUBSET}${N}${B} (?:native )?(?:coverage-guided )?(?:Zig )?fuzz targets`),
   claim("fuzzTargets", `fuzz target counts \\(${N}\\)`),
   claim("fuzzTargets", `"${N} Targets"`, /fuzz/i),
   claim("fuzzStd", `${N}\`? \`std\\.testing\\.fuzz\``),
