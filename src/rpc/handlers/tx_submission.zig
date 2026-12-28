@@ -84,12 +84,7 @@ pub fn handleSendRawTransaction(
     rt: *runtime.NodeRuntime,
     params: jsonrpc.eth.SendRawTransaction.Params,
 ) TxSubmissionError!jsonrpc.eth.SendRawTransaction.Result {
-    const hex_str = switch (params.transaction.value) {
-        .string => |s| s,
-        else => return TxSubmissionError.InvalidHexData,
-    };
-
-    const raw_bytes = primitives.Hex.hexToBytes(allocator, hex_str) catch return TxSubmissionError.InvalidHexData;
+    const raw_bytes = rpc_parse.parseHexDataBytes(allocator, params.transaction.value) catch return TxSubmissionError.InvalidHexData;
     defer allocator.free(raw_bytes);
 
     if (raw_bytes.len == 0) return TxSubmissionError.InvalidHexData;
