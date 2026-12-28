@@ -431,8 +431,8 @@ export function buildClientScript() {
         dot: protHits.length > 0 ? "dot-orange" : "dot-emerald",
         text:
           protHits.length > 0
-            ? "<strong>Protected Paths (" + protHits.length + "):</strong> " + protHits.slice(0, 4).map((h) => "<code>" + esc(h.file) + "</code>").join(", ") + (protHits.length > 4 ? " +" + (protHits.length - 4) + " more" : "") + " &mdash; person-only approval required."
-            : "<strong>Protected Paths:</strong> None modified. Standard person-only merge policy still applies.",
+            ? "<strong>Protected Paths (" + protHits.length + "):</strong> " + protHits.slice(0, 4).map((h) => "<code>" + esc(h.file) + "</code>").join(", ") + (protHits.length > 4 ? " +" + (protHits.length - 4) + " more" : "") + (T.governance.personOnlyMerge ? " &mdash; person-only approval required." : " &mdash; independent review required.")
+            : "<strong>Protected Paths:</strong> None modified. Repository merge policy still applies.",
       },
       {
         dot: pinDiffs.length > 0 ? "dot-purple" : "dot-sky",
@@ -2443,7 +2443,7 @@ export function buildClientScript() {
       hotspots: "Behavioral Hotspots & Co-Change Coupling",
       findings: "Multi-Lens Review & False-Positive Policy",
       tour: "Comprehension-Ordered Walkthrough Tour",
-      verification: "4-Layer Formal Proofs & Person-Only Gate",
+      verification: "4-Layer Formal Proofs & Merge Policy",
     };
     const cmdRun = "node tools/changeset_review.mjs run --base " + T.vcs.base.shortSha + " --head " + T.vcs.head.shortSha;
     title.textContent = topicLabels[topic] || "Methodology, Provenance & Formulas";

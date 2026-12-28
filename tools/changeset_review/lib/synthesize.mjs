@@ -355,11 +355,11 @@ function buildDeterministicFindings(telemetry, config) {
       severity: "medium",
       confidence: "high",
       verifiedBy: "policy:.smithers/FACTORY.ts",
-      title: `${hitFiles.length} protected path(s) modified — human maintainer approval required`,
+      title: `${hitFiles.length} protected path(s) modified — ${telemetry.governance.personOnlyMerge ? "human approval" : "independent review"} required`,
       file: hitFiles[0],
       line: 1,
       explanation: `Touched protected paths: ${hitFiles.slice(0, 6).map((f) => `\`${f}\``).join(", ")}${hitFiles.length > 6 ? ` (+${hitFiles.length - 6} more)` : ""}.`,
-      firstTimeContext: "Smithers Cloud enforces person-only approval and merge on consensus, ABI, native pin, formal spec, and factory policy files so autonomous agents cannot silently weaken gates.",
+      firstTimeContext: "Review protected changes against the repository policy, including consensus, ABI, native pins, formal specs and factory configuration.",
       impact: "Requires independent review and passing controlled-sandbox CI before landing. An AI reviewer such as Fable can perform the review.",
       remediation: "Verify each protected path change with the corresponding conformance and factory checks.",
       verificationCommand: lensCmd(lens.id, "scripts/smthrs ci //.smithers:factory-check"),
@@ -696,7 +696,7 @@ export function synthesizeDeterministicNarrative(telemetry, config) {
     `Trust tier: ${telemetry.trust.label}`,
     `Benchmarks: ${telemetry.benchmarks.observationSource}`,
     telemetry.uphill.available ? `Uphill: ${telemetry.uphill.overallScore}/100 (${telemetry.uphill.source})` : "Uphill: not measured in this run",
-    telemetry.governance.protectedHits.length > 0 ? `${telemetry.governance.protectedHits.length} protected path(s) require human merge` : "No protected paths modified",
+    telemetry.governance.protectedHits.length > 0 ? `${telemetry.governance.protectedHits.length} protected path(s) require review` : "No protected paths modified",
   ];
 
   const firstTimeStory = [
@@ -801,12 +801,12 @@ export function synthesizeDeterministicNarrative(telemetry, config) {
   }
   if (telemetry.governance.protectedHits.length > 0) {
     verificationChecklist.push({
-      id: "chk-human",
+      id: telemetry.governance.personOnlyMerge ? "chk-human" : "chk-protected-review",
       priority: "required",
-      title: "Human maintainer sign-off on protected paths",
-      detail: `Person-only approval required for ${telemetry.governance.protectedHits.length} protected file(s) per .smithers/FACTORY.ts.`,
+      title: telemetry.governance.personOnlyMerge ? "Human maintainer sign-off on protected paths" : "Independent review of protected paths",
+      detail: `${telemetry.governance.personOnlyMerge ? "Person-only approval" : "Independent review"} required for ${telemetry.governance.protectedHits.length} protected file(s) per .smithers/FACTORY.ts.`,
       command: "scripts/smthrs ci //.smithers:factory-check",
-      automatedStatus: "human-gate",
+      automatedStatus: telemetry.governance.personOnlyMerge ? "human-gate" : "pending",
     });
   }
 

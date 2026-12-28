@@ -141,9 +141,9 @@ factory:
   factory-triggers:
     description: Declare Smithers Cloud repository workflow triggers in .smithers/FACTORY.ts so factory.json emits apiVersion 1 and contributes.triggers.
     weight: 2
-  # Repository policy must lock approvals and merges to authenticated persons (never agents).
-  factory-person-only:
-    description: Enforce policy.approvals approve=person and merge=person in .smithers/FACTORY.ts.
+  # GitHub is the source of main and the place to merge reviewed PRs.
+  factory-github-landing:
+    description: Send changes to GitHub pull requests and pull main from GitHub in .smithers/FACTORY.ts.
     weight: 2
   # Critical consensus, ABI, build, and factory paths must be declared in github.protectedPaths.
   factory-protected-paths:
