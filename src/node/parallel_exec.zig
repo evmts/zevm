@@ -14,6 +14,7 @@ const guillotine_backend = @import("../guillotine_backend.zig");
 const host_adapter = @import("../host_adapter.zig");
 const tx_encoding = @import("../transaction_encoding.zig");
 const tx_processor = @import("../tx_processor.zig");
+const transaction_gas = @import("../transaction_gas.zig");
 const blob_fee = @import("../blob_fee.zig");
 const telemetry = @import("../telemetry.zig");
 const sender_recovery = @import("sender_recovery.zig");
@@ -365,15 +366,11 @@ fn executeTxSpeculative(
         }
     }
     const tx = input.tx;
-    if (cfg.hardfork.isAtLeast(.OSAKA) and tx.gas_limit > tx_processor.MAX_TRANSACTION_GAS_LIMIT) {
-        return .{ .force_serial = true };
-    }
+    tx_processor.validateTransactionGasLimit(tx.gas_limit, cfg.hardfork) catch return .{ .force_serial = true };
     if (tx.gas_limit > cfg.block_gas_limit) return .{ .force_serial = true };
     if (tx.to == null) {
         if (receipt_type == .eip4844) return .{ .force_serial = true };
-        if (cfg.hardfork.isAtLeast(.SHANGHAI) and tx.data.len > tx_processor.MAX_INITCODE_SIZE) {
-            return .{ .force_serial = true };
-        }
+        if (tx.data.len > tx_processor.maxInitcodeSize(cfg.hardfork)) return .{ .force_serial = true };
     }
 
     var spec = parallel_state.SpeculativeHost{
@@ -406,7 +403,7 @@ fn runSpeculativeBody(
 
     const access_list = try accessListFromEnvelope(arena, tx_encoding.envelopeAccessList(input.decoded));
     const blob_hashes_opt = try tx_encoding.envelopeBlobVersionedHashBytes(arena, input.decoded);
-    const fees = computeTxFees(tx, input.decoded, receipt_type, access_list, blob_hashes_opt, cfg) orelse {
+    const fees = computeTxFees(tx, caller, input.decoded, receipt_type, access_list, blob_hashes_opt, cfg) orelse {
         return .{ .force_serial = true };
     };
     if (sender_acct.curr.balance < fees.total_cost) return .{ .force_serial = true };
@@ -420,7 +417,14 @@ fn runSpeculativeBody(
     const is_fast_eoa = tx.to != null and target_code.len == 0 and
         !tx_processor.valueTransferEmitsLog(cfg.hardfork, tx.value) and
         !guillotine_mini.evm.isPrecompileAddress(tx.to.?, cfg.hardfork);
-    const execution_gas = tx.gas_limit - fees.intrinsic;
+    var dispatch = fees.budget;
+    // A delegate the budget cannot pay for fails before dispatch. The serial
+    // path owns that outcome.
+    if (tx.to) |to| {
+        if (!transaction_gas.chargeDelegateAccess(cfg.hardfork, target_code, caller, to, cfg.block_ctx.block_coinbase, access_list, &.{}, &dispatch)) {
+            return .{ .force_serial = true };
+        }
+    }
 
     var result = if (is_fast_eoa) blk: {
         const to = tx.to.?;
@@ -438,7 +442,8 @@ fn runSpeculativeBody(
         }
         break :blk evm_backend.ExecutionResult{
             .success = true,
-            .gas_left = execution_gas,
+            .gas_left = dispatch.regular,
+            .state_gas_left = dispatch.state,
             .output = &.{},
             .refund_counter = 0,
             .logs = &.{},
@@ -452,7 +457,8 @@ fn runSpeculativeBody(
         .to = tx.to,
         .value = tx.value,
         .input = tx.data,
-        .gas = execution_gas,
+        .gas = dispatch.regular,
+        .state_gas = dispatch.state,
         .gas_price = fees.effective_gas_price,
         .code = target_code,
         .access_list = access_list,
@@ -462,10 +468,9 @@ fn runSpeculativeBody(
     defer result.deinit(arena);
     if (spec.host_err != null or spec.force_serial) return .{ .force_serial = true };
 
-    const gas_consumed = if (result.gas_left > execution_gas) 0 else execution_gas - result.gas_left;
     const effective_gas_used = tx_processor.effectiveGasUsed(
-        fees.intrinsic + gas_consumed,
-        fees.gas_floor,
+        fees.charges.intrinsic + fees.budget.spent(result.gas_left, result.state_gas_left),
+        fees.charges.floor,
         result.refund_counter,
         cfg.hardfork,
     );
@@ -510,8 +515,8 @@ fn runSpeculativeBody(
 }
 
 const TxFees = struct {
-    intrinsic: u64,
-    gas_floor: u64,
+    charges: transaction_gas.Charges,
+    budget: transaction_gas.Budget,
     base_fee: u256,
     effective_gas_price: u256,
     prepaid_gas_cost: u256,
@@ -523,18 +528,20 @@ const TxFees = struct {
 
 fn computeTxFees(
     tx: primitives.Transaction.LegacyTransaction,
+    sender: primitives.Address,
     decoded: tx_encoding.DecodedEnvelope,
     receipt_type: primitives.Receipt.TransactionType,
     access_list: primitives.AccessList.AccessList,
     blob_hashes_opt: ?[]const [32]u8,
     cfg: *const ParallelConfig,
 ) ?TxFees {
-    var intrinsic = tx_processor.intrinsicGasForFork(tx.data, tx.to == null, cfg.hardfork);
-    if (intrinsic == std.math.maxInt(u64)) return null;
-    intrinsic = std.math.add(u64, intrinsic, primitives.AccessList.calculateAccessListGasCost(access_list)) catch return null;
-    if (intrinsic > tx.gas_limit) return null;
-    const gas_floor = tx_processor.transactionGasFloorForFork(tx.data, cfg.hardfork) catch return null;
-    if (gas_floor > tx.gas_limit) return null;
+    const charges = transaction_gas.Charges.init(cfg.hardfork, (transaction_gas.Shape{
+        .sender = sender,
+        .to = tx.to,
+        .value = tx.value,
+        .data = tx.data,
+    }).withAccessList(access_list)) catch return null;
+    const budget = charges.budget(cfg.hardfork, tx.gas_limit) catch return null;
 
     const is_dyn = receipt_type == .eip1559 or receipt_type == .eip4844;
     const base_fee: u256 = cfg.block_ctx.block_base_fee;
@@ -573,8 +580,8 @@ fn computeTxFees(
     const prepaid_fee = std.math.add(u256, prepaid_gas, prepaid_blob) catch return null;
 
     return .{
-        .intrinsic = intrinsic,
-        .gas_floor = gas_floor,
+        .charges = charges,
+        .budget = budget,
         .base_fee = base_fee,
         .effective_gas_price = eff_price,
         .prepaid_gas_cost = prepaid_gas,

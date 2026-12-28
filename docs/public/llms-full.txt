@@ -632,11 +632,12 @@ The pinned Guillotine does not implement Amsterdam, so ZEVM runs every Amsterdam
 | --- | --- |
 | `EIP-7708` transfer logs | Emitted for transactions, calls, creates, and self-destructs |
 | `EIP-8024` `DUPN`, `SWAPN`, `EXCHANGE` | Executed |
-| `EIP-8037` state gas, `EIP-8038` access costs | Charged by the EVM. ZEVM keeps the `EIP-7825` transaction gas cap, so no state gas reservoir exists |
+| `EIP-8037` state gas, `EIP-8038` access costs | Charged. The first 2^24 of the gas limit buys regular gas, and the rest fills the state gas reservoir, up to 2^32 - 1 in total |
+| `EIP-7702` authorizations | Priced as state gas. If the budget cannot pay for the list, ZEVM undoes all of it and the transaction runs out of gas |
 | `EIP-8246` no self-destruct burn | Executed |
-| `EIP-7954` larger code and initcode | Applied to `CREATE` and `CREATE2`. Contract-creation transactions keep the 49,152-byte initcode limit |
+| `EIP-7954` larger code and initcode | Applied to `CREATE`, `CREATE2` and contract-creation transactions |
 | `EIP-7843` `SLOTNUM` | Executed, but always returns 0: ZEVM does not track the slot number |
-| `EIP-2780`, `EIP-7976`, `EIP-7981` transaction gas | Not implemented; Osaka intrinsic gas and calldata floor apply |
+| `EIP-2780`, `EIP-7976`, `EIP-7981` transaction gas | Applied to transactions, `eth_call`, `eth_estimateGas` and `eth_createAccessList` |
 | `EIP-7778` block gas accounting, `EIP-7928` block access lists | Not implemented |
 
 An Amsterdam node is suitable for testing contracts against the new opcodes, gas costs, and logs. It cannot validate Amsterdam blocks from another client.

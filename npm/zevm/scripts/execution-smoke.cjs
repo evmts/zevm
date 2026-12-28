@@ -132,19 +132,26 @@ for (const [hardfork, amsterdam] of [['osaka', false], ['amsterdam', true]]) {
     assert.equal(rpc('anvil_setCode', [address, '0x4b5000'], handle).error, undefined); // SLOTNUM POP STOP
     assert.equal(rpc('eth_call', [{ from, to: address }, 'latest'], handle).error === undefined, amsterdam);
     const estimate = rpc('eth_estimateGas', [{ from, to: address }], handle);
-    if (amsterdam) assert.equal(Number(estimate.result), 21004);
+    if (amsterdam) assert.equal(Number(estimate.result), 15004);
     const slotnum = mine({ to: address });
     assert.equal(slotnum.status, amsterdam ? '0x1' : '0x0');
-    assert.equal(Number(slotnum.gasUsed), amsterdam ? 21004 : 200000);
+    assert.equal(Number(slotnum.gasUsed), amsterdam ? 15004 : 200000);
     const trace = rpc('debug_traceTransaction', [slotnum.transactionHash], handle).result;
     assert.deepEqual([trace.failed, trace.gas], [!amsterdam, Number(slotnum.gasUsed)]);
 
+    assert.equal(rpc('anvil_setBalance', ['0x' + '0'.repeat(36) + 'beef', '0x1'], handle).error, undefined);
     const transfer = mine({ to: '0x' + '0'.repeat(36) + 'beef', value: '0x1' });
     assert.equal(transfer.status, '0x1');
     assert.deepEqual(transfer.logs.map((log) => log.address), amsterdam ? ['0x' + 'f'.repeat(39) + 'e'] : []);
   } finally {
     native.nodeDestroy(handle);
   }
+}
+const amsterdamNode = native.nodeCreate('{"hardfork":"amsterdam"}');
+try {
+  require('./amsterdam-gas.cjs')(json => native.nodeRpc(amsterdamNode, json));
+} finally {
+  native.nodeDestroy(amsterdamNode);
 }
 assert.throws(() => native.nodeRpc(node, '{}'), /closed/);
 native.nodeDestroy(node);

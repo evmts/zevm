@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import checkHistory from "./rpc-history.cjs";
+import amsterdamGas from "./amsterdam-gas.cjs";
 import indexHistory from "./index-history.cjs";
 import simulationHistory from "./simulation-history.cjs";
 import runtimeHistory from "./runtime-history.cjs";
@@ -39,6 +40,12 @@ try {
   indexHistory(json => indexes.rpc(json));
 } finally {
   indexes.close();
+}
+const amsterdam = await createWasmBackend({ wasm, hardfork: "amsterdam" });
+try {
+  amsterdamGas(json => amsterdam.rpc(json));
+} finally {
+  amsterdam.close();
 }
 const simulation = await createWasmBackend({ wasm });
 try {
