@@ -14,6 +14,7 @@
 ### Windows addon portability
 
 - Use full-width counters and WAL sequences on 32-bit native builds. Keep parallel EVM execution limited to targets with the full Guillotine backend.
+- Open `flat_lsm` full nodes on 32-bit native builds, which previously failed with `DataDirUnsupportedMode`. Larger `cacheMb` values, including the 2,048 MiB default, are reduced to 512 MiB there and logged as `fullnode_cache_reduced`.
 - Use Winsock for bounded HTTP connections and socket timeouts. Normalize Windows line endings before adapting Guillotine for Zig 0.15.
 
 ## 0.3.0

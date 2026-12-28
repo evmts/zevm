@@ -143,7 +143,8 @@ fn checkDir(
     var violations: usize = 0;
     while (try walker.next()) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
-        const full = try std.fs.path.join(allocator, &.{ dir_path, entry.path });
+        // Not `path.join`: Windows would join with `\` and never match `exempt_path`.
+        const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.path });
         defer allocator.free(full);
         if (exempt_path) |exempt| {
             if (std.mem.eql(u8, full, exempt)) continue;
