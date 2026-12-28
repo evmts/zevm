@@ -1,7 +1,7 @@
 {
   "voltaire": {
     "repository": "evmts/voltaire",
-    "revision": "88fdf12df740a12f7acdb3722d0dc5e4bac3de68"
+    "revision": "242957a0e6f2eed326c025d543db9bd8272b7683"
   },
   "guillotine-mini": {
     "repository": "evmts/guillotine-mini",

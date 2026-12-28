@@ -184,7 +184,7 @@ fn restoreSlot(state: *state_manager.StateManager, subject: *const database.keys
     if (value != 0) return cache.put(subject.address(), subject.slot(), value);
     _ = try cache.delete(subject.address(), subject.slot());
     const slots = cache.cache.getPtr(subject.address()) orelse return;
-    if (slots.count() == 0) cache.deleteAccount(subject.address());
+    if (slots.count() == 0) try cache.deleteAccount(subject.address());
 }
 
 /// Rebuilds the world state at the end of `block` from the live state and the
