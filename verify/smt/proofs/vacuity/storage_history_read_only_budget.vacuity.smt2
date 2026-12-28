@@ -26,12 +26,17 @@
 ;;   |     defer rt.runtime_mutex.unlock();
 ;;   | 
 ;;   |     if (comptime !runtime_mod.NodeRuntime.light_only_build) {
-;;   |         if (!skipsForkHeaderHydration(method_name)) rt.hydrateForkHeader();
+;;   |         if (!skipsForkHeaderHydration(method_name)) try rt.requireForkHeader();
+;;   |         rt.fork_read_unavailable = false;
 ;;   |     }
-;;   |     var result = try dispatchLocked(allocator, rt, method_name, params);
+;;   |     var result = dispatchLocked(allocator, rt, method_name, params) catch |err| {
+;;   |         if (rt.fork_read_unavailable) return error.ForkBlockUnavailable;
+;;   |         return err;
+;;   |     };
 ;;   |     // The light-only reactor has no datadir and never enables execution-apis timestamps.
 ;;   |     if (comptime runtime_mod.NodeRuntime.light_only_build) return result;
 ;;   |     errdefer deinitJsonValue(allocator, &result);
+;;   |     if (rt.fork_read_unavailable) return error.ForkBlockUnavailable;
 ;;   |     if (rt.disk != null and mutatesCanonicalDiskState(method_name)) {
 ;;   |         if (!isEngineForkchoiceMethod(method_name)) rt.invalidateDiskAccountTracking();
 ;;   |         try rt.persistToDisk();
@@ -43,14 +48,14 @@
 ;;   |     })) try addExecutionApiTimestamps(allocator, rt, &result, null);
 ;;   |     return result;
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:476 (mutatesCanonicalDiskState)
+;; --- src/rpc/dispatch_wiring.zig:481 (mutatesCanonicalDiskState)
 ;;   | fn mutatesCanonicalDiskState(method_name: []const u8) bool {
 ;;   |     if (isReadOnlyMethod(method_name)) return false;
 ;;   |     if (isEngineNewPayloadMethod(method_name)) return false;
 ;;   |     if (isEngineGetPayloadMethod(method_name)) return false;
 ;;   |     return true;
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:468 (isReadOnlyMethod)
+;; --- src/rpc/dispatch_wiring.zig:473 (isReadOnlyMethod)
 ;;   | fn isReadOnlyMethod(method_name: []const u8) bool {
 ;;   |     return read_only_methods.has(method_name);
 ;;   | }

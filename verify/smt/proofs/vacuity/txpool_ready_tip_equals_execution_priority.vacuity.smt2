@@ -13,7 +13,7 @@
 ;;   | fn effectiveTipAtBaseFee(tx: PooledTransaction, base_fee: u256) u256 {
 ;;   |     return @min(tx.max_priority_fee_per_gas, tx.max_fee_per_gas -| base_fee);
 ;;   | }
-;; --- src/tx_processor.zig:512 (processTransactionWithOptions)
+;; --- src/tx_processor.zig:530 (processTransactionWithOptions)
 ;;   | pub fn processTransactionWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     sm: *state_manager.StateManager,
@@ -258,6 +258,7 @@
 ;;   |             }
 ;;   |             break :blk evm_backend.ExecutionResult{
 ;;   |                 .success = true,
+;;   |                 .evaluator = .transfer,
 ;;   |                 .gas_left = execution_gas,
 ;;   |                 .output = &.{},
 ;;   |                 .refund_counter = 0,
@@ -315,6 +316,7 @@
 ;;   |             .blob_versioned_hashes = options.blob_versioned_hashes,
 ;;   |             .precompile_overrides = effective_precompile_overrides,
 ;;   |             .inspector = options.inspector,
+;;   |             .passive_inspector = options.passive_inspector,
 ;;   |             .reusable_evm = options.reusable_evm,
 ;;   |             .capture_output = options.capture_output != null,
 ;;   |             .borrow_reusable_result = options.reusable_evm != null,
@@ -442,6 +444,14 @@
 ;;   |     transaction_checkpoint_open = false;
 ;;   | 
 ;;   |     if (options.capture_output) |output| output.* = captured_output.?;
+;;   |     if (options.capture_execution) |info| {
+;;   |         info.* = .{
+;;   |             .max_used_gas = @max(gas_used_without_floor, gas_floor),
+;;   |             .failure = if (result.success) null else result.failure orelse .other_halt,
+;;   |             .evaluator = result.evaluator,
+;;   |         };
+;;   |         std.debug.assert(info.max_used_gas >= effective_gas_used);
+;;   |     }
 ;;   |     return receipt;
 ;;   | }
 ;; ==========================================================================

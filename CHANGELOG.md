@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Run eligible local contract batches on Apple GPUs with [experimental Metal execution](./tools/metal/README.md). The block builder uses device gas, status, logs and storage changes, and retries unsupported batches on CPU.
 - Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
 - Reject invalid numeric fork heights, cache sizes and history retention in the JavaScript bindings before JSON encoding can silently select native defaults.
 - Export development account storage in slot order for reproducible fixture bytes. Existing v1 files still verify against their original checksums.

@@ -4320,6 +4320,27 @@ theorem(Theorem(
 ))
 
 
+theorem(Theorem(
+    name="gpu_final_gas_settlement",
+    claim="""If final Metal gas covers both intrinsic gas and the calldata floor and fits
+  the limit, the message has a valid gas balance. Reapplying the floor with no
+  further refund charges exactly that final gas, including at both endpoints.""",
+    notes="""The CPU validates intrinsic gas and the floor. A discrepancy in the final
+  receipt triggers a CPU retry. This models the conversion, not device gas metering.""",
+    logic="QF_BV",
+    decls="""(declare-const limit U64) (declare-const intrinsic U64)
+(declare-const floor U64) (declare-const gas U64)
+(define-fun available () U64 (bvsub limit intrinsic))
+(define-fun left () U64 (bvsub limit gas))
+(define-fun spent () U64 (ite (bvugt left available) (_ bv0 64) (bvsub available left)))
+(define-fun total () U64 (bvadd intrinsic spent))
+(define-fun charged () U64 (ite (bvult total floor) floor total))""",
+    hyps=[("accepted gas", "(and (bvule intrinsic gas) (bvule floor gas) (bvule gas limit))")],
+    goal="""(and (bvule left available) (bvule intrinsic total) (= charged gas))""",
+    sources=src("src/gpu_execute.zig", "prepare", "Row.execute") + src(TX_PROCESSOR, "effectiveGasUsed"),
+))
+
+
 STATE_DIFF = "src/state_diff.zig"
 
 theorem(Theorem(

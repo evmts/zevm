@@ -10,11 +10,11 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/block_builder.zig:3412 (laterEvmFork)
+;; --- src/block_builder.zig:3456 (laterEvmFork)
 ;;   | fn laterEvmFork(a: guillotine_mini.Hardfork, b: guillotine_mini.Hardfork) guillotine_mini.Hardfork {
 ;;   |     return if (a.isAtLeast(b)) a else b;
 ;;   | }
-;; --- src/tx_processor.zig:184 (validateTransactionGasLimit)
+;; --- src/tx_processor.zig:202 (validateTransactionGasLimit)
 ;;   | pub fn validateTransactionGasLimit(gas_limit: u64, hardfork: guillotine_mini.Hardfork) error{TransactionGasLimitExceeded}!void {
 ;;   |     if (hardfork.isAtLeast(.OSAKA) and gas_limit > MAX_TRANSACTION_GAS_LIMIT) {
 ;;   |         return error.TransactionGasLimitExceeded;

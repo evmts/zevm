@@ -13,6 +13,7 @@ const suite = benchSuite({
     "src/evm_backend.zig",
     "src/evm_overrides.zig",
     "src/gpu_abi.zig",
+    "src/gpu_execute.zig",
     "src/gpu_shadow.zig",
     "src/gpu_snapshot.zig",
     "src/guillotine_backend.zig",

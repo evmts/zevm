@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/block_builder.zig:925 (blockRlpSizeWithRequestsHash)
+;; --- src/block_builder.zig:969 (blockRlpSizeWithRequestsHash)
 ;;   | pub fn blockRlpSizeWithRequestsHash(
 ;;   |     measured_size: usize,
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,
@@ -25,7 +25,7 @@
 ;;   |     const measured_payload = rlpItemPayloadSize(measured_size) orelse return measured_size +| (header_with - header_without);
 ;;   |     return rlpItemSize(measured_payload +| (header_with - header_without));
 ;;   | }
-;; --- src/block_builder.zig:901 (headerRlpSize)
+;; --- src/block_builder.zig:945 (headerRlpSize)
 ;;   | pub fn headerRlpSize(
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,
 ;;   |     fork: Hardfork,
@@ -45,7 +45,7 @@
 ;;   |     if (atLeast(fork, .prague) and (header.requests_hash != null or requests_hash != null)) payload += hash_size;
 ;;   |     return rlpItemSize(payload);
 ;;   | }
-;; --- src/block_builder.zig:941 (rlpItemPayloadSize)
+;; --- src/block_builder.zig:985 (rlpItemPayloadSize)
 ;;   | fn rlpItemPayloadSize(item_size: usize) ?usize {
 ;;   |     if (item_size == 0) return null;
 ;;   |     if (item_size <= 56) return item_size - 1;
@@ -57,13 +57,13 @@
 ;;   |     }
 ;;   |     return null;
 ;;   | }
-;; --- src/block_builder.zig:963 (rlpItemSize)
+;; --- src/block_builder.zig:1007 (rlpItemSize)
 ;;   | fn rlpItemSize(payload_size: usize) usize {
 ;;   |     if (payload_size < 56) return payload_size + 1;
 ;;   |     const length_bytes: usize = (@as(usize, @bitSizeOf(usize)) - @clz(payload_size) + 7) / 8;
 ;;   |     return payload_size +| (1 + length_bytes);
 ;;   | }
-;; --- src/block_builder.zig:796 (validateBlockRlpSize)
+;; --- src/block_builder.zig:840 (validateBlockRlpSize)
 ;;   | pub fn validateBlockRlpSize(block_rlp_size: usize, fork: Hardfork) error{BlockRlpSizeExceeded}!void {
 ;;   |     if (atLeast(fork, .osaka) and block_rlp_size > MAX_RLP_BLOCK_SIZE) return error.BlockRlpSizeExceeded;
 ;;   | }
@@ -71,7 +71,7 @@
 ;;   | pub fn validateBlockRlpSize(block_rlp_size: u64, hardfork: primitives.Hardfork) error{BlockRlpSizeExceeded}!void {
 ;;   |     if (hardfork.isAtLeast(.OSAKA) and block_rlp_size > MAX_RLP_BLOCK_SIZE) return error.BlockRlpSizeExceeded;
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:2208 (engineBlockRlpSize)
+;; --- src/rpc/dispatch_wiring.zig:2213 (engineBlockRlpSize)
 ;;   | pub fn engineBlockRlpSize(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,

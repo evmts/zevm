@@ -7,13 +7,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/block_builder.zig:963 (rlpItemSize)
+;; --- src/block_builder.zig:1007 (rlpItemSize)
 ;;   | fn rlpItemSize(payload_size: usize) usize {
 ;;   |     if (payload_size < 56) return payload_size + 1;
 ;;   |     const length_bytes: usize = (@as(usize, @bitSizeOf(usize)) - @clz(payload_size) + 7) / 8;
 ;;   |     return payload_size +| (1 + length_bytes);
 ;;   | }
-;; --- src/block_builder.zig:941 (rlpItemPayloadSize)
+;; --- src/block_builder.zig:985 (rlpItemPayloadSize)
 ;;   | fn rlpItemPayloadSize(item_size: usize) ?usize {
 ;;   |     if (item_size == 0) return null;
 ;;   |     if (item_size <= 56) return item_size - 1;

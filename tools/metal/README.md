@@ -1,9 +1,9 @@
-# Check local zEVM blocks on an Apple GPU
+# Execute local zEVM blocks on an Apple GPU
 
-A trusted, in-memory zEVM development node can compare Guillotine Metal with
-the CPU during mining and local payload previews. Both the build option and
-the runtime setting default to off. Only the CPU validates and commits blocks.
-Running both engines and copying state adds overhead.
+A trusted, in-memory development node can use Guillotine Metal for mining,
+`testing_buildBlockV1` and local `engine_getPayload` previews. Choose execution
+or shadow comparisons. Both default to off. Block import, light clients and
+individual `eth_call` requests stay on their existing paths.
 
 ## Build
 
@@ -19,7 +19,7 @@ jj git clone https://github.com/evmts/guillotine.git .deps/guillotine-metal
 jj --repository .deps/guillotine-metal new 0495080a35e55fae33801c65f434ca6b575a2f0f
 export GPU_ZIG="$HOME/.local/zig-0.17.1/zig"
 bash tools/metal/build.sh .deps/guillotine-metal
-zig build test-lib -Dgpu-metal=true -Dtest-filter='GPU shadow'
+zig build test-lib -Dgpu-metal=true -Dtest-filter='GPU '
 zig build -Dgpu-metal=true
 ```
 
@@ -34,8 +34,8 @@ Rebuild older archives. This version requires
 and exports `zevm_metal_finish_logs_v1`. The bridge validates receipt bounds,
 log framing and applicable chunk totals before visiting logs. It converts
 up to four topics per event to wire order on the stack. Payloads stay in
-Metal memory and the CPU compares them during the callback. No borrowed
-pointers escape. The original scalar-only `zevm_metal_finish_v1` still works.
+Metal memory during comparison. Execution mode copies logs into a batch
+arena before the callback returns. No borrowed pointers escape. The original scalar-only `zevm_metal_finish_v1` still works.
 
 To check the ABI alone, run the randomized transfer and refusal cases
 (seed 901) across Cancun, Prague and Osaka with zEVM's Zig. The same test
@@ -61,6 +61,119 @@ gpu=.deps/guillotine-metal/tools/gpu-evm
   --dep gpu --dep abi -Mroot=tools/metal/bridge.zig --dep metallib \
   "-Mgpu=$gpu/gpu.zig" -Mmetallib=.deps/metal/engine.metallib -Mabi=src/gpu_abi.zig
 ```
+
+## Execute contract calls
+
+Save this configuration as `gpu.json` and run `./zig-out/bin/zevm --config gpu.json`.
+
+```json
+{"mode":{"trusted":{"inMemory":true,"gpuExecute":true}}}
+```
+
+The node keeps batches below 256 contract calls on the CPU. Plain transfers
+do not count toward the threshold. Set `gpuMinCalls` in `mode.trusted` to a
+value from 1 through 65,536 to tune it. Use 1 to exercise a single call.
+For example, a one-transaction automined block otherwise stays on CPU.
+
+This experimental mode trusts the device for EVM execution on a local chain.
+Do not use it for consensus validation or untrusted workloads. Choose only
+one GPU mode. The node rejects conflicting settings, missing Metal support,
+disk or fork state, external EVMs and custom post-quantum precompiles.
+
+* For Cancun, Prague and Osaka the builder snapshots the complete local state
+  after system calls. It sends legacy, access-list and dynamic-fee transactions
+  in order. A batch must contain a contract call. Plain transfers in that
+  batch retain the CPU transfer shortcut.
+* Each contract can use calldata, arithmetic, memory, hashing, jumps, its own
+  storage, logs, returns and reverts. The admission scan checks the entire
+  bytecode, skipping PUSH data. A creation, nested call, delegation, external
+  account inspection, precompile, SELFDESTRUCT, unknown instruction or
+  unsupported transaction sends the entire block to CPU. Even unreachable
+  instructions or compiler metadata can cause this conservative fallback.
+  Tracing also uses CPU.
+* Straight-line batches use the prebuilt Metal interpreter. If a program
+  contains a jump, the engine may compile hot contracts. First compilation
+  can take seconds. Warm runs of a repeated contract can be much faster.
+* The normal processor checks each transaction, charges fees, increments
+  nonces and builds receipts. A Metal message supplies status, final gas and
+  logs without rerunning contract code. The host transfers value on success.
+  The builder imports only changed slots for writable targets, including
+  clears, before withdrawals and post-block system calls. It computes all
+  roots on CPU. Previews and rejected blocks use normal checkpoint rollback.
+* A refusal, missing result, invalid gas range or failed readback before
+  settlement uses CPU. If candidate filtering changes the batch or receipt
+  accounting disagrees, zEVM rolls the attempt back and retries the original
+  candidates on CPU. A device bug that produces plausible but incorrect
+  results can escape these checks. Use shadow mode for comparisons.
+* Zig callers can enable `NodeConfig.gpu_execute`. The shared session at
+  `runtime.gpu_shadow.?` records `executed` (contract messages consumed by
+  successful builds, including previews) and `fallbacks` (batches).
+  The `checked` and `mismatches` counters belong to comparison mode.
+  Set `NodeConfig.gpu_min_calls` to change the threshold. Low-level
+  `block_builder.MetalSession` callers can set `min_calls` directly, with
+  a default of 1. Rebuild the archive for `zevm_metal_submit_v2` and
+  `zevm_metal_storage_v1`.
+
+## Benchmark CPU and GPU block building
+
+Run these commands after building the archive.
+
+```sh
+zig build bench-block-builder -Dgpu-metal=true -Doptimize=ReleaseFast -- --metal 2>block.log
+sed -n '/^backend,/,$p' block.log > block.csv
+python3 tools/metal/block_stats.py < block.csv
+```
+
+The same ReleaseFast executable calls `buildBlockWithOptions` with Metal
+disabled for CPU-only runs and an execution session for GPU runs.
+Both use the same Cancun context, 60 million gas limit, bytecode and
+calldata. Independent funded senders call one contract. The fixture starts
+with a fresh identical state per block. Setup, network I/O, signing, sender
+recovery and result destruction are outside the timer. The timer includes
+state snapshot, upload, dispatch, compilation, readback, gas accounting,
+receipts, bloom and root computation. A session persists across blocks.
+This low-level benchmark lowers the minimum to one to expose crossover costs.
+
+Each workload emits one 32-byte log per transaction. The log case only emits
+the input. Storage also writes the input to a slot keyed by the caller.
+Compute performs 1,024 multiply-add loop iterations. Hash chains 128
+KECCAK256 calls over 1 KiB. The benchmark rejects failed transactions,
+fallbacks, incomplete execution and discrepancies in gas, bloom, state
+root, receipts root or transactions root. It alternates which path goes
+first, records two warmup pairs and uses ten measured pairs per case.
+
+### M4 Pro results
+
+On a shared Apple M4 Pro Mac mini with 64 GiB, macOS 26.6.2, Zig 0.15.2
+and GPU Zig 0.17.1, all 288 pairs across [run 1](block-m4pro.csv) and
+[run 2](block-m4pro-repeat.csv) matched. Metal supplied 74,496 contract
+results with zero fallbacks. These synthetic blocks measure parallel calls
+to a single contract. They do not predict throughput for general blocks.
+
+Times are warm median milliseconds for run 1. Each speedup is the median of
+the paired CPU/Metal ratios, with the middle 50% in parentheses for run 1.
+The script also prints nearest-rank p95, the maximum of ten measured samples.
+
+| Workload | Calls | CPU ms | Metal ms | Run 1 speedup (Q1–Q3) | Run 2 speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Log | 8 | 0.16 | 0.94 | 0.17× (0.13–0.18) | 0.11× |
+| Log | 256 | 3.29 | 4.29 | 0.75× (0.73–0.84) | 0.68× |
+| Log | 512 | 6.69 | 7.64 | 0.92× (0.84–0.94) | 0.99× |
+| Storage | 8 | 0.11 | 1.29 | 0.08× (0.08–0.09) | 0.08× |
+| Storage | 256 | 4.11 | 5.02 | 0.83× (0.78–0.87) | 0.79× |
+| Storage | 512 | 8.62 | 8.97 | 0.98× (0.94–1.04) | 0.90× |
+| Compute | 8 | 0.22 | 7.04 | 0.03× (0.03–0.03) | 0.04× |
+| Compute | 256 | 6.57 | 4.61 | 1.53× (1.25–1.64) | 1.60× |
+| Compute | 512 | 15.14 | 7.43 | 1.99× (1.86–2.29) | 2.42× |
+| Hash | 8 | 4.47 | 12.99 | 0.35× (0.34–0.38) | 0.22× |
+| Hash | 256 | 147.74 | 26.60 | 5.79× (4.36–6.97) | 6.18× |
+| Hash | 512 | 301.18 | 30.08 | 9.98× (7.76–12.33) | 9.86× |
+
+Cold costs matter. The first eight-call log block took 152 ms on Metal in
+run 1. The first 256-call compute block took 4.22 seconds with compilation
+and 8.47 ms on the repeat run. The straight-line hash case took 33.90 ms
+and 40.07 ms on its first 256-call blocks. Keep CPU execution for small
+batches, cheap calls and one-off workloads where compilation dominates.
 
 ## Turn on comparisons
 
@@ -92,7 +205,7 @@ off the checks, remove `gpuShadow` or set it to false and restart. To remove
 the Metal dependency entirely, rebuild with `zig build`. No storage
 migration is required.
 
-## What is checked
+## What shadow mode checks
 
 - Mining, `testing_buildBlockV1` and local `engine_getPayload` builds submit
   the batch after pre-transaction system calls on the selected parent state.

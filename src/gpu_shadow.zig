@@ -1,5 +1,4 @@
-//! Diagnostic GPU execution for closed, in-memory development chains.
-//! Only the CPU path can modify node state or construct canonical receipts.
+//! Shared Metal session for local execution and optional CPU comparisons.
 const std = @import("std");
 const abi = @import("gpu_abi.zig");
 const packing = @import("gpu_snapshot.zig");
@@ -10,11 +9,17 @@ const mini = @import("guillotine_mini");
 const processor = @import("tx_processor.zig");
 const enabled = @import("zevm_build_options").gpu_metal;
 
-extern fn zevm_metal_submit_v1(handle: *?*anyopaque, block: *const abi.Block) u8;
+extern fn zevm_metal_submit_v2(handle: *?*anyopaque, block: *const abi.Block, promote: bool) u8;
 extern fn zevm_metal_finish_logs_v1(handle: *?*anyopaque, out: [*]abi.Result, count: usize, visitor: *const abi.LogVisitor) u8;
 extern fn zevm_metal_close_v1(handle: ?*anyopaque) void;
 
 pub const Shadow = struct {
+    mode: enum { shadow, execute } = .shadow,
+    /// Low-level callers can force small batches. The node sets its own threshold.
+    min_calls: usize = 1,
+    /// Contract messages consumed by the block builder and batches sent back to the CPU.
+    executed: u64 = 0,
+    fallbacks: u64 = 0,
     handle: ?*anyopaque = null,
     checked: u64 = 0,
     mismatches: u64 = 0,
@@ -34,7 +39,7 @@ pub const Shadow = struct {
         fork: primitives.Hardfork,
     ) ?Pending {
         if (items.len == 0) return null;
-        return self.submit(a, sm, items, ctx, fork) catch |err| {
+        return self.submit(a, sm, items, ctx, fork, true) catch |err| {
             self.skip(err);
             return null;
         };
@@ -45,13 +50,14 @@ pub const Shadow = struct {
         log.warn(.gpu, "GPU shadow skipped ({s}), keeping CPU execution", .{@errorName(err)});
     }
 
-    fn submit(
+    pub fn submit(
         self: *Shadow,
         allocator: std.mem.Allocator,
         sm: *state_manager.StateManager,
         items: []const processor.ExecutionTx,
         ctx: mini.BlockContext,
         fork: primitives.Hardfork,
+        promote: bool,
     ) !Pending {
         if (!enabled) return error.GpuMetalNotBuilt;
         if (sm.journaled_state.fork_backend != null) return error.IncompleteState;
@@ -84,7 +90,7 @@ pub const Shadow = struct {
         };
         const results = try allocator.alloc(abi.Result, items.len);
         errdefer allocator.free(results);
-        if (zevm_metal_submit_v1(&self.handle, &block) != 0) return error.MetalSubmitFailed;
+        if (zevm_metal_submit_v2(&self.handle, &block, promote) != 0) return error.MetalSubmitFailed;
         return .{ .shadow = self, .results = results };
     }
 };
@@ -100,17 +106,22 @@ pub const Pending = struct {
         allocator.free(self.results);
     }
 
+    pub fn finish(self: *Pending, visitor: *const abi.LogVisitor) !void {
+        if (!enabled or self.finished) return error.NoPendingBatch;
+        self.finished = true;
+        switch (zevm_metal_finish_logs_v1(&self.shadow.handle, self.results.ptr, self.results.len, visitor)) {
+            0 => {},
+            1 => return error.GpuRefused,
+            else => return error.MetalExecutionFailed,
+        }
+    }
+
     pub fn check(self: *Pending, receipts: []const primitives.Receipt.Receipt) void {
         if (!enabled or self.finished) return;
-        self.finished = true;
         const shadow = self.shadow;
         var events = LogCheck{ .receipts = receipts };
         const visitor = abi.LogVisitor{ .context = &events, .visit = LogCheck.visit };
-        switch (zevm_metal_finish_logs_v1(&shadow.handle, self.results.ptr, self.results.len, &visitor)) {
-            0 => {},
-            1 => return shadow.skip(error.GpuRefused),
-            else => return shadow.skip(error.MetalExecutionFailed),
-        }
+        self.finish(&visitor) catch |err| return shadow.skip(err);
         if (self.results.len != receipts.len) return shadow.skip(error.CpuFilteredCandidates);
         events.finish();
         if (events.mismatch == receipts.len) return shadow.skip(error.InvalidLogIndex);
@@ -184,8 +195,10 @@ fn transaction(a: std.mem.Allocator, item: *const processor.ExecutionTx) !abi.Tr
         .create = tx.to == null,
         .nonce = tx.nonce,
         .gas = tx.gas_limit,
-        .fee = packing.word(item.max_fee_per_gas orelse tx.gas_price),
-        .tip = packing.word(item.max_priority_fee_per_gas orelse tx.gas_price),
+        // The pool also populates caps on legacy and access-list envelopes.
+        // Only type 2 uses them for pricing in the transaction processor.
+        .fee = packing.word(if (kind == 2) item.max_fee_per_gas orelse tx.gas_price else tx.gas_price),
+        .tip = packing.word(if (kind == 2) item.max_priority_fee_per_gas orelse 0 else tx.gas_price),
         .value = packing.word(tx.value),
         .data = .from(tx.data),
         .access = .from(access),

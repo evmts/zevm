@@ -877,3 +877,35 @@ test "GPU shadow configuration is explicit and disabled by default" {
     defer a.free(bad);
     try std.testing.expectError(error.InvalidConfig, config.load(a, &.{ "--config", bad }));
 }
+
+test "GPU execution is explicit, mutually exclusive with shadow, and requires Metal" {
+    const a = std.testing.allocator;
+    var defaults = try config.load(a, &.{});
+    defer defaults.deinit(a);
+    try std.testing.expect(!(try expectTrusted(defaults)).toNodeConfig().gpu_execute);
+    try std.testing.expectEqual(256, (try expectTrusted(defaults)).toNodeConfig().gpu_min_calls);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTmpFile(a, &tmp, "execute.json",
+        \\{"mode":{"trusted":{"inMemory":true,"gpuExecute":true,"gpuMinCalls":12}}}
+    );
+    defer a.free(path);
+    var app = try config.load(a, &.{ "--config", path });
+    defer app.deinit(a);
+    var node = (try expectTrusted(app)).toNodeConfig();
+    try std.testing.expect(node.gpu_execute and !node.gpu_shadow);
+    try std.testing.expectEqual(12, node.gpu_min_calls);
+    const invalid = try writeTmpFile(a, &tmp, "invalid-minimum.json",
+        \\{"mode":{"trusted":{"gpuMinCalls":0}}}
+    );
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidConfig, config.load(a, &.{ "--config", invalid }));
+    if (!@import("zevm_build_options").gpu_metal) {
+        try std.testing.expectError(error.GpuMetalNotBuilt, node_runtime.NodeRuntime.init(a, node));
+    } else {
+        node.datadir = "unused";
+        try std.testing.expectError(error.GpuRequiresLocalState, node_runtime.NodeRuntime.init(a, node));
+    }
+    node.gpu_shadow = true;
+    try std.testing.expectError(error.ConflictingGpuModes, node_runtime.NodeRuntime.init(a, node));
+}

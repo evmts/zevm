@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:2283 (estimateGasWithOptions)
+;; --- src/rpc/handlers/simulation.zig:2328 (estimateGasWithOptions)
 ;;   | fn estimateGasWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,
@@ -61,7 +61,7 @@
 ;;   |     clearLastSimulationRpcError();
 ;;   |     return high;
 ;;   | }
-;; --- src/rpc/handlers/simulation.zig:770 (accessListProbe)
+;; --- src/rpc/handlers/simulation.zig:780 (accessListProbe)
 ;;   | fn accessListProbe(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     rt: anytype,

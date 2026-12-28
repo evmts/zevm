@@ -92,7 +92,7 @@ fn transaction(a: std.mem.Allocator, src: *const abi.Transaction) !gpu.types.Tra
     };
 }
 
-fn submit(handle: *?*Session, input: *const abi.Block) !void {
+fn submit(handle: *?*Session, input: *const abi.Block, promote: bool) !void {
     const count = input.transactions.len;
     if (count == 0 or count > 65536) return error.InvalidBatch;
     if (handle.*) |old| {
@@ -111,6 +111,9 @@ fn submit(handle: *?*Session, input: *const abi.Block) !void {
     const txs = try a.alloc(gpu.types.Transaction, count);
     for (txs, input.transactions.itemsView()) |*dst, *src| dst.* = try transaction(a, src);
     try engine.load(accounts);
+    // load drains prior work and resets compiler records. Straight-line
+    // programs can use the prebuilt interpreter without a cold JIT stall.
+    engine.core.options.promote_hot_contracts = promote;
     try engine.submit(try engine.encode(txs), .{
         .number = input.number,
         .timestamp = input.timestamp,
@@ -165,8 +168,32 @@ fn finish(session: *Session, out: [*]abi.Result, count: usize, visitor: ?*const 
     }
 }
 
+// Read the complete nonzero storage projection before the next submit.
+// Account existence, balances, nonces and bytecode never cross back into zEVM.
+export fn zevm_metal_storage_v1(handle: ?*Session, visitor: *const abi.StorageVisitor) u8 {
+    const session = handle orelse return 2;
+    if (session.pending != 0) return 2;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const accounts = session.engine.dump(arena.allocator()) catch return 2;
+    for (accounts) |*entry| {
+        for (entry.storage) |slot| {
+            var key: abi.Word = undefined;
+            var value: abi.Word = undefined;
+            std.mem.writeInt(u256, &key, slot.key, .big);
+            std.mem.writeInt(u256, &value, slot.value, .big);
+            visitor.visit(visitor.context, &entry.address, &key, &value);
+        }
+    }
+    return 0;
+}
+
 export fn zevm_metal_submit_v1(handle: *?*Session, input: *const abi.Block) u8 {
-    submit(handle, input) catch {
+    return zevm_metal_submit_v2(handle, input, true);
+}
+
+export fn zevm_metal_submit_v2(handle: *?*Session, input: *const abi.Block, promote: bool) u8 {
+    submit(handle, input, promote) catch {
         zevm_metal_close_v1(handle.*);
         handle.* = null;
         return 2;

@@ -235,9 +235,15 @@ pub const ResetForkMode = union(enum) {
     replace: ForkConfig,
 };
 
+/// Small batches cost more to submit than to run on the CPU.
+pub const DEFAULT_GPU_MIN_CALLS = 256;
+
 pub const NodeConfig = struct {
     /// Compare mining and local payload previews with Guillotine Metal. Only the CPU commits state.
     gpu_shadow: bool = false,
+    /// Use Metal results for eligible local blocks. Mutually exclusive with gpu_shadow.
+    gpu_execute: bool = false,
+    gpu_min_calls: u32 = DEFAULT_GPU_MIN_CALLS,
     fork_follow: bool = false,
     mode: Mode = .trusted,
     chain_id: u64 = DEFAULT_CHAIN_ID,
@@ -1336,7 +1342,10 @@ pub const NodeRuntime = struct {
 
     pub fn init(allocator: std.mem.Allocator, config_opt: ?NodeConfig) !NodeRuntime {
         const config = config_opt orelse NodeConfig{};
-        if (config.gpu_shadow) {
+        if (config.gpu_shadow and config.gpu_execute) return error.ConflictingGpuModes;
+        if (config.gpu_execute and (config.gpu_min_calls == 0 or config.gpu_min_calls > 65536))
+            return error.InvalidGpuMinimum;
+        if (config.gpu_shadow or config.gpu_execute) {
             if (!zevm_build_options.gpu_metal) return error.GpuMetalNotBuilt;
             if (config.mode != .trusted or config.datadir != null or config.fork_url != null or
                 config.evm_backend == .external or config.post_quantum.enable_pq_precompiles)
@@ -1689,7 +1698,12 @@ pub const NodeRuntime = struct {
         return .{
             .allocator = allocator,
             .platform = services,
-            .gpu_shadow = if (config.gpu_shadow) .{} else null,
+            .gpu_shadow = if (config.gpu_execute)
+                .{ .mode = .execute, .min_calls = config.gpu_min_calls }
+            else if (config.gpu_shadow)
+                .{}
+            else
+                null,
             .evm_backend = config.evm_backend,
             .inspector = config.inspector,
             .block_hooks = config.block_hooks,

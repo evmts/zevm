@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/block_builder.zig:885 (executionPayloadRlpSize)
+;; --- src/block_builder.zig:929 (executionPayloadRlpSize)
 ;;   | pub fn executionPayloadRlpSize(
 ;;   |     header_size: usize,
 ;;   |     transactions: []const primitives.BlockBody.TransactionData,
@@ -22,17 +22,17 @@
 ;;   |     }
 ;;   |     return blockRlpSize(blockRlpFixedPayloadSize(withdrawals, header_size), payload);
 ;;   | }
-;; --- src/block_builder.zig:879 (blockRlpSize)
+;; --- src/block_builder.zig:923 (blockRlpSize)
 ;;   | fn blockRlpSize(fixed_payload_size: usize, transactions_payload_size: usize) usize {
 ;;   |     return rlpItemSize(fixed_payload_size +| rlpItemSize(transactions_payload_size));
 ;;   | }
-;; --- src/block_builder.zig:963 (rlpItemSize)
+;; --- src/block_builder.zig:1007 (rlpItemSize)
 ;;   | fn rlpItemSize(payload_size: usize) usize {
 ;;   |     if (payload_size < 56) return payload_size + 1;
 ;;   |     const length_bytes: usize = (@as(usize, @bitSizeOf(usize)) - @clz(payload_size) + 7) / 8;
 ;;   |     return payload_size +| (1 + length_bytes);
 ;;   | }
-;; --- src/block_builder.zig:969 (rlpBytesSize)
+;; --- src/block_builder.zig:1013 (rlpBytesSize)
 ;;   | fn rlpBytesSize(bytes: []const u8) usize {
 ;;   |     if (bytes.len == 1 and bytes[0] < 0x80) return 1;
 ;;   |     return rlpItemSize(bytes.len);
