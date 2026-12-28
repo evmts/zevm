@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
+import { checkFullClientOptions } from "./full-client-options.mjs";
 
 const dir = await mkdtemp(join(tmpdir(), "zevm-index-smoke-"));
 try {
@@ -64,6 +65,8 @@ exports.nodeDestroy = () => {};
     sdk.createFullClient({ datadir: "/tmp/zevm", ...options }).close();
     assert.deepEqual(configs.pop(), { chain_id: 31337, datadir: "/tmp/zevm", ...expected }, name);
   }
+
+  checkFullClientOptions(sdk.createFullClient, configs);
 
   // Class accessors and non-enumerable settings are valid FullClientOptions.
   // The path that passes validation must be the path the addon actually sees.
