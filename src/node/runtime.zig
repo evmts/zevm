@@ -1513,7 +1513,15 @@ pub const NodeRuntime = struct {
             try genesis.seedDevGenesisState(&state, &managed_accounts, config.initial_balance, fork_backend != null);
             break :blk managed_accounts.len;
         };
-        const genesis_state_root = try block_builder.computeStateRoot(allocator, &state);
+        // The first mined block needs this trie. Building it here instead of a
+        // throwaway one hashes the dev accounts once. Every later round diffs all
+        // accounts against it, so a changed account is still rehashed.
+        var genesis_trie = account_trie_cache.AccountTrieCache.init(allocator);
+        errdefer genesis_trie.deinit();
+        const seed_trie = config.mode == .trusted and fork_backend == null and genesis_alloc_path == null and chain_rlp_path == null;
+        const genesis_state_root = try block_builder.computeStateRootWithCaches(allocator, &state, .{
+            .account_trie_cache = if (seed_trie) &genesis_trie else null,
+        });
         if (genesis_alloc_path) |path| {
             const genesis_state_root_hex = std.fmt.bytesToHex(genesis_state_root, .lower);
             log.info(.startup, "genesis_allocation_loaded path={s} account_count={} state_root=0x{s}", .{
@@ -1741,7 +1749,7 @@ pub const NodeRuntime = struct {
             .state = state,
             .reusable_evm = .{},
             .storage_trie_cache = storage_trie_cache,
-            .account_trie_cache = account_trie_cache.AccountTrieCache.init(allocator),
+            .account_trie_cache = genesis_trie,
             .blockchain = blockchain,
             .owned_block_bodies = owned_block_bodies,
             .genesis_alloc_path = owned_genesis_alloc_path,
