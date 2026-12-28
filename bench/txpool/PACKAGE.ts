@@ -7,6 +7,7 @@ const suite = benchSuite({
     "src/bn254_fast.zig",
     "src/modexp256.zig",
     "src/native_precompiles.zig",
+    "src/fuzz/byte_input.zig",
     "src/platform/native/io.zig",
     "src/platform/native/stack_fallback.zig",
     "src/secp256k1_c.zig",
