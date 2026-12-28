@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/p2p/snap_storage_sync.zig:202 (refreshContractAccount)
+;; --- src/p2p/snap_storage_sync.zig:203 (refreshContractAccount)
 ;;   | fn refreshContractAccount(
 ;;   |     syncer: anytype,
 ;;   |     arena: std.mem.Allocator,
@@ -26,7 +26,7 @@
 ;;   |     try syncer.host.node.kv.write(&.{.{ .column = .accounts, .key = &account_hash, .value = slim_rlp }}, false);
 ;;   |     return acct.storage_root;
 ;;   | }
-;; --- src/p2p/snap_storage_sync.zig:214 (applyStorageReply)
+;; --- src/p2p/snap_storage_sync.zig:215 (applyStorageReply)
 ;;   | fn applyStorageReply(
 ;;   |     syncer: anytype,
 ;;   |     state_root: [32]u8,
@@ -41,7 +41,7 @@
 ;;   |     const slot_lists = res.ranges.slots;
 ;;   |     const n = @min(tasks.len, slot_lists.len);
 ;;   |     var cont: ?StorageContinuation = null;
-;;   |     var all_ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+;;   |     var all_ops = std.ArrayList(kv_mod.Op).empty;
 ;;   |     var total_slots_written: usize = 0;
 ;;   |     for (0..n) |i| {
 ;;   |         var task = tasks[i];

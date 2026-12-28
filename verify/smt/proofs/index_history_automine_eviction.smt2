@@ -20,7 +20,7 @@
 ;;   |         return TxSubmissionError.MiningFailed;
 ;;   |     };
 ;;   | }
-;; --- src/node/runtime.zig:2409 (nextBlockTimestamp)
+;; --- src/node/runtime.zig:2410 (nextBlockTimestamp)
 ;;   |     pub fn nextBlockTimestamp(self: *NodeRuntime, parent_timestamp: u64) !u64 {
 ;;   |         const minimum = std.math.add(u64, parent_timestamp, 1) catch return error.InvalidParams;
 ;;   |         if (self.next_block_timestamp) |timestamp| {

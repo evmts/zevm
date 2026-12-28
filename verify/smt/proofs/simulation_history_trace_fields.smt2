@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:435 (handleDebugTraceCall)
+;; --- src/rpc/handlers/simulation.zig:437 (handleDebugTraceCall)
 ;;   | pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, params: ?std.json.Value) !std.json.Value {
 ;;   |     const items = try paramsArrayItems(params);
 ;;   |     if (items.len < 2 or items.len > 3) return error.InvalidParams;
@@ -57,12 +57,12 @@
 ;;   |     const payload = TraceResponse{ .tracer = &tracer, .result = result };
 ;;   |     const json = try std.json.Stringify.valueAlloc(allocator, payload, .{});
 ;;   |     defer allocator.free(json);
-;;   |     // Keep numeric token ownership in the returned Value. Zig 0.15 parses
+;;   |     // Keep numeric token ownership in the returned Value. Zig parses
 ;;   |     // numbers into scalars without freeing their token allocation otherwise.
 ;;   |     // ResponseEnvelope frees number_string and serializes it as a JSON number.
 ;;   |     return std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{ .allocate = .alloc_always, .parse_numbers = false });
 ;;   | }
-;; --- src/rpc/handlers/simulation.zig:622 (TraceResponse.jsonStringify)
+;; --- src/rpc/handlers/simulation.zig:624 (TraceResponse.jsonStringify)
 ;;   |     pub fn jsonStringify(self: @This(), writer: anytype) !void {
 ;;   |         try writer.beginObject();
 ;;   |         try writer.objectField("gas");
@@ -108,7 +108,7 @@
 ;;   |                 try writer.beginArray();
 ;;   |                 var offset: usize = 0;
 ;;   |                 while (offset < memory.len) : (offset += 32) {
-;;   |                     var word = [_]u8{0} ** 32;
+;;   |                     var word = @as([32]u8, @splat(0));
 ;;   |                     const size = @min(32, memory.len - offset);
 ;;   |                     @memcpy(word[0..size], memory[offset..][0..size]);
 ;;   |                     var text: [64]u8 = undefined;

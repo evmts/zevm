@@ -81,7 +81,7 @@ pub fn record(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var images = std.array_hash_map.String([]const u8){};
+    var images = std.array_hash_map.String([]const u8).empty;
     // Older pre-images win, so fold dropped changesets (ascending) first.
     if (t.base < t.old_head) try foldAbove(allocator, arena, db, batch, &images, t.base);
     for (changes.accounts.items) |change| {

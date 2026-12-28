@@ -23,7 +23,7 @@
 ;;   |     const entries = cache.undo_log.items[mark..];
 ;;   | 
 ;;   |     var inserts_only = true;
-;;   |     var maps = std.AutoArrayHashMapUnmanaged(primitives.Address, bool){};
+;;   |     var maps = std.array_hash_map.Auto(primitives.Address, bool).empty;
 ;;   |     defer maps.deinit(allocator);
 ;;   |     for (entries) |entry| {
 ;;   |         switch (entry) {
@@ -44,7 +44,7 @@
 ;;   |     if (inserts_only and maps.count() == 0) {
 ;;   |         try diff.slots.ensureUnusedCapacity(allocator, entries.len);
 ;;   |     }
-;;   |     var seen = std.AutoHashMapUnmanaged(SlotKey, void){};
+;;   |     var seen = std.AutoHashMapUnmanaged(SlotKey, void).empty;
 ;;   |     defer seen.deinit(allocator);
 ;;   |     for (entries) |entry| {
 ;;   |         const write = switch (entry) {

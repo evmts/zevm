@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/config.zig:592 (resolveTrusted)
+;; --- src/config.zig:593 (resolveTrusted)
 ;;   | fn resolveTrusted(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     options: cli.Options,

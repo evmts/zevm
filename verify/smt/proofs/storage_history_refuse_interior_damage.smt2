@@ -12,12 +12,12 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/database/kv/db.zig:184 (replayWal)
+;; --- src/database/kv/db.zig:185 (replayWal)
 ;;   |     fn replayWal(self: *Db) !void {
-;;   |         const size = try self.wal_file.getEndPos();
+;;   |         const size = try self.wal_file.length(native_io.handle());
 ;;   |         const bytes = try self.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.FileTooBig);
 ;;   |         defer self.allocator.free(bytes);
-;;   |         if ((try self.wal_file.preadAll(bytes, 0)) != bytes.len) return error.UnexpectedEndOfFile;
+;;   |         if ((try self.wal_file.readPositionalAll(native_io.handle(), bytes, 0)) != bytes.len) return error.UnexpectedEndOfFile;
 ;;   |         var keep_len: usize = 0;
 ;;   |         var batch_start: usize = 0;
 ;;   |         var scanner = wal.Scanner.init(bytes);
@@ -39,7 +39,7 @@
 ;;   |             if (wal.lastCommitAfter(bytes, keep_len)) |last| {
 ;;   |                 if (last > self.seq + 1) return error.CorruptKvWal;
 ;;   |             }
-;;   |             try self.wal_file.setEndPos(keep_len);
+;;   |             try self.wal_file.setLength(native_io.handle(), keep_len);
 ;;   |             try durable.syncFile(self.wal_file, self.options.full_sync);
 ;;   |         }
 ;;   |         self.wal_len = keep_len;

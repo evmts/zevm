@@ -12,20 +12,20 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/database/kv/db.zig:89 (open)
+;; --- src/database/kv/db.zig:90 (open)
 ;;   |     pub fn open(allocator: std.mem.Allocator, path: []const u8, options: Options) !Db {
 ;;   |         std.debug.assert(options.max_tables >= 2 and options.max_tables < merge_iter.max_sources);
-;;   |         try std.fs.cwd().makePath(path);
-;;   |         var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-;;   |         errdefer dir.close();
+;;   |         try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
+;;   |         var dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{ .iterate = true });
+;;   |         errdefer dir.close(native_io.handle());
 ;;   |         // Recovery deletes stray tables and truncates the log, so the lock comes first.
-;;   |         const wal_file = dir.createFile(wal_name, .{
+;;   |         const wal_file = dir.createFile(native_io.handle(), wal_name, .{
 ;;   |             .read = true,
 ;;   |             .truncate = false,
 ;;   |             .lock = .exclusive,
 ;;   |             .lock_nonblocking = true,
 ;;   |         }) catch |err| return if (err == error.WouldBlock) error.DataDirLocked else err;
-;;   |         errdefer wal_file.close();
+;;   |         errdefer wal_file.close(native_io.handle());
 ;;   |         // Make the log's directory entry durable before any batch relies on it.
 ;;   |         try durable.syncDir(dir);
 ;;   |         var db = Db{
@@ -40,29 +40,29 @@
 ;;   |         try db.recover();
 ;;   |         return db;
 ;;   |     }
-;; --- src/node/datadir_lock.zig:28 (acquire)
+;; --- src/node/datadir_lock.zig:29 (acquire)
 ;;   |     pub fn acquire(path: []const u8) !DatadirLock {
 ;;   |         if (comptime builtin.target.cpu.arch.isWasm()) return error.DataDirUnsupportedMode;
 ;;   |         std.debug.assert(path.len > 0);
-;;   |         try std.fs.cwd().makePath(path);
-;;   |         var dir = try std.fs.cwd().openDir(path, .{});
-;;   |         defer dir.close();
-;;   |         const file = dir.createFile(file_name, .{
+;;   |         try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
+;;   |         var dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{});
+;;   |         defer dir.close(native_io.handle());
+;;   |         const file = dir.createFile(native_io.handle(), file_name, .{
 ;;   |             .truncate = false,
 ;;   |             .lock = .exclusive,
 ;;   |             .lock_nonblocking = true,
 ;;   |         }) catch |err| return onUnavailable(err, path);
 ;;   |         return .{ .file = file };
 ;;   |     }
-;; --- src/node/datadir_lock.zig:42 (release)
+;; --- src/node/datadir_lock.zig:43 (release)
 ;;   |     pub fn release(self: *DatadirLock) void {
 ;;   |         if (comptime builtin.target.cpu.arch.isWasm()) return;
 ;;   |         const file = self.file orelse return;
-;;   |         file.close();
+;;   |         file.close(native_io.handle());
 ;;   |         self.file = null;
 ;;   |     }
-;; --- src/node/datadir_lock.zig:51 (onUnavailable)
-;;   | fn onUnavailable(err: std.fs.File.OpenError, path: []const u8) !DatadirLock {
+;; --- src/node/datadir_lock.zig:52 (onUnavailable)
+;;   | fn onUnavailable(err: std.Io.File.OpenError, path: []const u8) !DatadirLock {
 ;;   |     switch (err) {
 ;;   |         error.WouldBlock => {
 ;;   |             log.warn(.startup, "datadir_locked path={s} lock_file={s} hint=stop_the_node_that_owns_it", .{

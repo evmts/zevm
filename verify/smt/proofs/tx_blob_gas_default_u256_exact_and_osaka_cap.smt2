@@ -22,6 +22,7 @@
 ;;   |     if (adapter) |a| a.clearHostError();
 ;;   | 
 ;;   |     const hardfork = options.hardfork_override orelse resolveHardfork(block_ctx);
+;;   |     if (adapter) |a| a.empty_accounts_exist = hardfork.isBefore(.SPURIOUS_DRAGON);
 ;;   |     if (!options.skip_transaction_gas_limit_validation) try validateTransactionGasLimit(tx.gas_limit, hardfork);
 ;;   |     // Only caller-supplied overrides reach the EVM, plus the Hardhat
 ;;   |     // console.log sink when the host adapter carries the node buffer. An

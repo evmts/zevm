@@ -35,7 +35,7 @@
 ;;   |         else
 ;;   |             0;
 ;;   |         const estimated_ops = disconnected_tx_hashes.len + orphan_count * 2 + new_canonical.len * 2 + total_tx_puts + 3;
-;;   |         var ops = try std.ArrayListUnmanaged(kv_mod.Op).initCapacity(arena, estimated_ops);
+;;   |         var ops = try std.ArrayList(kv_mod.Op).initCapacity(arena, estimated_ops);
 ;;   |         const loc_buf = try arena.alloc([12]u8, total_tx_puts);
 ;;   |         var loc_cursor: usize = 0;
 ;;   | 

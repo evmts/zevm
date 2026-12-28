@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/config.zig:592 (resolveTrusted)
+;; --- src/config.zig:593 (resolveTrusted)
 ;;   | fn resolveTrusted(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     options: cli.Options,

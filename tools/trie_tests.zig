@@ -141,7 +141,7 @@ fn runCase(parent_allocator: std.mem.Allocator, case: std.json.Value, secure: bo
     if (expected_bytes.len != 32) return TrieTestError.InvalidFixture;
     const expected: [32]u8 = expected_bytes[0..32].*;
 
-    var entries = std.array_hash_map.String([]const u8){};
+    var entries = std.array_hash_map.String([]const u8).empty;
     switch (input) {
         .array => |pairs| for (pairs.items) |pair| {
             if (pair != .array or pair.array.items.len != 2) return TrieTestError.InvalidFixture;

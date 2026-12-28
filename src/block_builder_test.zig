@@ -1409,6 +1409,64 @@ test "pre-Byzantium receipts carry the intermediate state root instead of a stat
     try std.testing.expectEqualSlices(u8, &receipts_root, &result.receipts_root);
 }
 
+/// CALL(gas, target, value, 0, 0, 0, 0); POP. `gas` fits two bytes.
+fn callThenPop(comptime target: primitives.Address, comptime value: u8, comptime gas: u16) [36]u8 {
+    return [_]u8{ 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, value, 0x73 } ++ target.bytes ++ [_]u8{ 0x61, gas >> 8, gas & 0xff, 0xf1, 0x50 };
+}
+
+test "a failed nested call leaves empty accounts as they were before Spurious Dragon" {
+    const allocator = std.testing.allocator;
+    const sender = comptime primitives.Address.fromU256(0x100);
+    const outer = comptime primitives.Address.fromU256(0x200);
+    const inner = comptime primitives.Address.fromU256(0x300);
+    const target = comptime primitives.Address.fromU256(0x400);
+    const funds: u256 = 1_000_000;
+    const context = blockContextWithGasLimit(1_000_000);
+
+    inline for (.{ 0, 1 }) |value| {
+        // `inner` calls `target` and then fails, which undoes that call.
+        const inner_code = callThenPop(target, value, 1_000) ++ [_]u8{0xfe};
+        inline for (.{ false, true }) |calls_target_again| {
+            const outer_code = callThenPop(inner, 0, 60_000) ++ (if (calls_target_again) callThenPop(target, 0, 1_000) else [0]u8{});
+            var gas_used: [2]u64 = undefined;
+            for ([_]bool{ false, true }, &gas_used) |target_exists, *gas| {
+                var sm = try state_manager.StateManager.init(allocator, null);
+                defer sm.deinit();
+                try sm.setBalance(sender, funds);
+                try sm.setCode(outer, &outer_code);
+                try sm.setCode(inner, &inner_code);
+                try sm.setBalance(inner, 1);
+                if (target_exists) try sm.setBalance(target, 0);
+
+                var adapter = host_adapter.HostAdapter{ .state = &sm };
+                const txs = [_]tx_processor.ExecutionTx{.{
+                    .caller = sender,
+                    .tx = makeLegacyTx(.{ .to = outer, .value = 0, .data = &.{}, .gas_limit = 300_000, .gas_price = 1, .nonce = 0 }),
+                }};
+                var result = try block_builder.buildBlockWithOptions(allocator, &sm, adapter.hostInterface(), &txs, context, .{ .fork = .homestead });
+                defer result.deinit(allocator);
+                gas.* = result.gas_used;
+
+                // Build the expected state by hand, so it shares no undo logic.
+                var expected = try state_manager.StateManager.init(allocator, null);
+                defer expected.deinit();
+                try expected.setBalance(sender, funds - result.gas_used);
+                try expected.setNonce(sender, 1);
+                try expected.setCode(outer, &outer_code);
+                try expected.setCode(inner, &inner_code);
+                try expected.setBalance(inner, 1);
+                try expected.setBalance(context.block_coinbase, 5 * std.math.pow(u256, 10, 18) + result.gas_used);
+                if (target_exists or calls_target_again) try expected.setBalance(target, 0);
+                const expected_root = try block_builder.computeStateRootForFork(allocator, &expected, .homestead);
+                try std.testing.expectEqualSlices(u8, &expected_root, &result.state_root);
+            }
+            // Only a surviving call to an absent account pays for creating it.
+            const creation_gas: u64 = if (calls_target_again) 25_000 else 0;
+            try std.testing.expectEqual(creation_gas, gas_used[0] - gas_used[1]);
+        }
+    }
+}
+
 test "Byzantium and later receipts keep the status code" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();

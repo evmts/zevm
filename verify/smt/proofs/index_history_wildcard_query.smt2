@@ -116,7 +116,7 @@
 ;;   |                         return try allocator.dupe(IndexedLog, slice[0..take]);
 ;;   |                     }
 ;;   |                     if (compiled.mayMatch(range.bloom, filter)) {
-;;   |                         var results = std.ArrayListUnmanaged(IndexedLog){};
+;;   |                         var results: std.ArrayList(IndexedLog) = .empty;
 ;;   |                         errdefer results.deinit(allocator);
 ;;   |                         for (self.logs.items[range.start..range.end]) |entry| {
 ;;   |                             if (matchesFilter(entry, filter)) {
@@ -131,7 +131,7 @@
 ;;   |             return try allocator.alloc(IndexedLog, 0);
 ;;   |         }
 ;;   | 
-;;   |         var results = std.ArrayListUnmanaged(IndexedLog){};
+;;   |         var results: std.ArrayList(IndexedLog) = .empty;
 ;;   |         errdefer results.deinit(allocator);
 ;;   | 
 ;;   |         // Contiguous binary search + linear scan over sorted block_entries (zero HashMap lookups, zero per-block hashing!)

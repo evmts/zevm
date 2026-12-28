@@ -12,7 +12,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/release_metadata.zig:516 (validateReleaseTupleValue)
+;; --- src/release_metadata.zig:511 (validateReleaseTupleValue)
 ;;   | pub fn validateReleaseTupleValue(tuple: ReleaseTuple) ReleaseMetadataError!void {
 ;;   |     if (!isValidReleaseIdentifier(tuple.releaseIdentifier)) return error.MalformedReleaseIdentifier;
 ;;   |     if (!isGitRevision(tuple.zevmGitRevision)) return error.MalformedGitRevision;
@@ -26,7 +26,7 @@
 ;;   |         return error.ReleaseIdentifierMismatch;
 ;;   |     }
 ;;   | }
-;; --- src/release_metadata.zig:376 (validateReleaseTupleJson)
+;; --- src/release_metadata.zig:371 (validateReleaseTupleJson)
 ;;   | pub fn validateReleaseTupleJson(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     json_bytes: []const u8,
@@ -88,7 +88,7 @@
 ;;   |         return error.ValueMismatch;
 ;;   |     }
 ;;   | }
-;; --- src/release_metadata.zig:438 (validateLightDefaultCheckpointsJson)
+;; --- src/release_metadata.zig:433 (validateLightDefaultCheckpointsJson)
 ;;   | pub fn validateLightDefaultCheckpointsJson(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     json_bytes: []const u8,

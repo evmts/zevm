@@ -2475,6 +2475,7 @@ fn executeOnceWithOptions(
     var execution_block_ctx = block_ctx;
     if (!tx.has_fee_fields) execution_block_ctx.block_base_fee = 0;
     const fork = rt.hardforkForBlockContext(execution_block_ctx);
+    adapter.empty_accounts_exist = fork.isBefore(.SPURIOUS_DRAGON);
     // Pass caller-supplied precompile overrides directly without adding an
     // implicit 0x01 entry (voltaire's native ECRECOVER already accepts high-s,
     // and an implicit override would shadow moves or let 0x01 bytecode win).

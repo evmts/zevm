@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Charge the right gas for calls to existing empty accounts before Spurious Dragon, in blocks and in `eth_call`, `eth_estimateGas` and `debug_traceCall`. Every call to such an account paid the 25,000 gas new-account cost.
+- Return the correct point from BN254 multiplication (`0x07`) for scalars whose second GLV half is negative.
 - Run eligible local contract batches on Apple GPUs with [experimental Metal execution](./tools/metal/README.md). The block builder uses device gas, status, logs and storage changes, and retries unsupported batches on CPU.
 - Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
 - Reject invalid numeric fork heights, cache sizes and history retention in the JavaScript bindings before JSON encoding can silently select native defaults.

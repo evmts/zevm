@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/release_metadata.zig:500 (validateReleaseAssetNames)
+;; --- src/release_metadata.zig:495 (validateReleaseAssetNames)
 ;;   | pub fn validateReleaseAssetNames(asset_names: []const []const u8) ReleaseMetadataError!void {
 ;;   |     var release_tuple_count: usize = 0;
 ;;   |     var light_defaults_count: usize = 0;

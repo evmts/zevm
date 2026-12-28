@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/otel.zig:70 (exportOtlpJsonPage)
+;; --- src/otel.zig:72 (exportOtlpJsonPage)
 ;;   | pub fn exportOtlpJsonPage(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     service_version: []const u8,
@@ -28,13 +28,13 @@
 ;;   | 
 ;;   |     const base_wall_ns: u64 = if (snap.wall_origin_ns > 0) snap.wall_origin_ns else blk: {
 ;;   |         if (builtin.os.tag == .wasi or builtin.target.cpu.arch.isWasm()) break :blk 0;
-;;   |         const ts = std.time.nanoTimestamp();
+;;   |         const ts = native_io.nanoTimestamp();
 ;;   |         break :blk if (ts > 0) @intCast(@min(ts, std.math.maxInt(u64))) else 0;
 ;;   |     };
 ;;   | 
-;;   |     var out = std.ArrayList(u8){};
-;;   |     errdefer out.deinit(allocator);
-;;   |     const w = out.writer(allocator);
+;;   |     var out: std.Io.Writer.Allocating = .init(allocator);
+;;   |     defer out.deinit();
+;;   |     const w = &out.writer;
 ;;   | 
 ;;   |     try w.writeAll("{\"resourceSpans\":[{\"resource\":{\"attributes\":[" ++
 ;;   |         "{\"key\":\"service.name\",\"value\":{\"stringValue\":\"zevm\"}}," ++
@@ -77,7 +77,7 @@
 ;;   | 
 ;;   |     try w.writeAll("]}]}]}");
 ;;   |     return .{
-;;   |         .json = try out.toOwnedSlice(allocator),
+;;   |         .json = try out.toOwnedSlice(),
 ;;   |         .max_span_id = max_id,
 ;;   |         .span_count = emitted,
 ;;   |         .has_more = has_more,

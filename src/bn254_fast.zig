@@ -108,9 +108,14 @@ fn initCombTables() void {
     }
 }
 
-/// Division-free exact GLV scalar decomposition matching `crypto.bn254.G1.decomposeScalar`:
-/// produces `k1, k2 < 2^128` such that `k ≡ k1 - λ·k2 (mod FR_MOD)`.
-pub inline fn decomposeScalarFast(s: u256) struct { k1: u128, k2: u128 } {
+/// Division-free GLV scalar decomposition: produces `k1, k2 < 2^128` such that
+/// `k ≡ k1 - λ·k2 (mod FR_MOD)`.
+///
+/// Rounding both quotients down keeps `k1` nonnegative, but `k2` can be as low
+/// as `1 - V2_Y`. Adding the lattice vector `(V1_X, V1_Y)` then gives an equivalent
+/// pair that is nonnegative and still below `2^128`. `shifted` reports that case,
+/// which the pinned `crypto.bn254.G1.decomposeScalar` cannot represent.
+pub inline fn decomposeScalarFast(s: u256) struct { k1: u128, k2: u128, shifted: bool } {
     std.debug.assert(s < FR_MOD);
     const k: u512 = s;
     const r: u512 = FR_MOD;
@@ -119,12 +124,17 @@ pub inline fn decomposeScalarFast(s: u256) struct { k1: u128, k2: u128 } {
     var c2: u512 = (k * @as(u512, BARRETT_B2)) >> 256;
     if ((c2 + 1) * r <= k * @as(u512, V1_Y)) c2 += 1;
 
-    const k1_i: i512 = @as(i512, @intCast(k)) -
+    var k1_i: i512 = @as(i512, @intCast(k)) -
         @as(i512, @intCast(c1)) * @as(i512, V1_X) -
         @as(i512, @intCast(c2)) * @as(i512, V2_X);
-    const k2_i: i512 = @as(i512, @intCast(c2)) * @as(i512, V2_Y) -
+    var k2_i: i512 = @as(i512, @intCast(c2)) * @as(i512, V2_Y) -
         @as(i512, @intCast(c1)) * @as(i512, V1_Y);
-    return .{ .k1 = @intCast(k1_i), .k2 = @intCast(k2_i) };
+    const shifted = k2_i < 0;
+    if (shifted) {
+        k1_i += V1_X;
+        k2_i += V1_Y;
+    }
+    return .{ .k1 = @intCast(k1_i), .k2 = @intCast(k2_i), .shifted = shifted };
 }
 
 inline fn combMask(k: u128, bit: u7) u8 {
@@ -208,7 +218,11 @@ pub fn ecMulInto(input: []const u8, out: *[64]u8) error{InvalidPoint}!void {
         return;
     }
     const pt = crypto.bn254.G1.initUnchecked(&xm, &ym, &crypto.bn254.FpMont.ONE);
-    const res = pt.mulByInt(s, 4);
+    // The pinned Voltaire split cannot represent a negative second half, so
+    // multiply by the negated scalar instead. Its second half is positive because
+    // k2(FR_MOD - s) = V1_Y - V2_Y - k2(s). Voltaire revisions from e6a88be7
+    // return signed halves and do not need this.
+    const res = if (decomposeScalarFast(s).shifted) pt.mulByInt(FR_MOD - s, 4).neg() else pt.mulByInt(s, 4);
     writeAffineResult(&res, out);
 }
 
@@ -259,14 +273,13 @@ test "bn254_fast matches Voltaire G1.mul across generator, negated generator, ar
         }
     }
 
-    // 2. 64 random 256-bit scalars on G1 + exact scalar decomposition equivalence
+    // 2. 64 random 256-bit scalars on G1 + scalar recomposition
     for (0..64) |_| {
         const s = rand.int(u256);
         const s_mod = if (s >= FR_MOD) s % FR_MOD else s;
         const d_fast = decomposeScalarFast(s_mod);
-        const d_ref = crypto.bn254.G1.decomposeScalar(s_mod);
-        try std.testing.expectEqual(d_ref.k1, d_fast.k1);
-        try std.testing.expectEqual(d_ref.k2, d_fast.k2);
+        const lambda: u512 = 4407920970296243842393367215006156084916469457145843978461;
+        try std.testing.expectEqual(@as(u512, d_fast.k1) % FR_MOD, (s_mod + lambda * d_fast.k2) % FR_MOD);
 
         var in_buf = @as([96]u8, @splat(0));
         in_buf[31] = 1;
@@ -297,4 +310,60 @@ test "bn254_fast matches Voltaire G1.mul across generator, negated generator, ar
     try std.testing.expectError(error.InvalidPoint, ecMulInto(&bad, &arb_fast));
     std.mem.writeInt(u256, bad[0..32], FP_MOD, .big);
     try std.testing.expectError(error.InvalidPoint, ecMulInto(&bad, &arb_fast));
+}
+
+/// Double-and-add over the raw scalar bits. Shares no scalar split with the
+/// code under test.
+fn referenceMul(point: crypto.bn254.G1, scalar: u256) crypto.bn254.G1 {
+    var acc = crypto.bn254.G1.INFINITY;
+    var bit: usize = 256;
+    while (bit > 0) {
+        bit -= 1;
+        acc = acc.double();
+        if ((scalar >> @as(u8, @intCast(bit))) & 1 == 1) acc = acc.add(&point);
+    }
+    return acc;
+}
+
+/// The smallest scalar whose first GLV quotient is `c`. It leaves almost no
+/// remainder for `v1`, so the second half of the split is negative.
+fn negativeHalfScalar(c: u128) u256 {
+    std.debug.assert(c > 0 and c < V2_Y);
+    return @intCast((@as(u512, c) * FR_MOD + V2_Y - 1) / V2_Y);
+}
+
+test "bn254_fast multiplies by scalars whose second GLV half is negative" {
+    var prng = std.Random.DefaultPrng.init(0x254_0007);
+    const rand = prng.random();
+    const generator = crypto.bn254.G1.GENERATOR;
+    const points = [_]crypto.bn254.G1{ generator, generator.neg(), generator.mulByInt(5, 4).toAffine() };
+
+    var shifted: usize = 0;
+    for (0..96) |i| {
+        const c = switch (i) {
+            0 => 1,
+            1 => V2_Y - 1,
+            else => 1 + rand.int(u128) % (V2_Y - 1),
+        };
+        const edge = negativeHalfScalar(c);
+        for ([_]u256{ edge, FR_MOD - edge, edge + FR_MOD, edge - 1 }) |raw| {
+            const s = raw % FR_MOD;
+            shifted += @intFromBool(decomposeScalarFast(s).shifted);
+            for (points) |point| {
+                const affine = point.toAffine();
+                var input: [96]u8 = undefined;
+                std.mem.writeInt(u256, input[0..32], affine.x.toStandardRepresentation(), .big);
+                std.mem.writeInt(u256, input[32..64], affine.y.toStandardRepresentation(), .big);
+                std.mem.writeInt(u256, input[64..96], raw, .big);
+                var actual: [64]u8 = undefined;
+                try ecMulInto(&input, &actual);
+                var expected: [64]u8 = undefined;
+                const reference = referenceMul(point, raw);
+                writeAffineResult(&reference, &expected);
+                try std.testing.expectEqualSlices(u8, &expected, &actual);
+            }
+        }
+    }
+    // Each of the 96 scalars and its unreduced form must take the new branch.
+    try std.testing.expect(shifted >= 2 * 96);
 }

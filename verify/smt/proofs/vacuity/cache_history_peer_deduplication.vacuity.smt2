@@ -19,7 +19,7 @@
 ;;   |         std.debug.assert(self.hashes.count() <= max_entries);
 ;;   |         return true;
 ;;   |     }
-;; --- src/p2p/peer.zig:364 (rememberTx)
+;; --- src/p2p/peer.zig:366 (rememberTx)
 ;;   |     fn rememberTx(self: *Peer, raw: []const u8) void {
 ;;   |         var hash: [32]u8 = undefined;
 ;;   |         std.crypto.hash.sha3.Keccak256.hash(raw, &hash, .{});
@@ -38,11 +38,11 @@
 ;;   |             try peer.sendEth(.new_block_hashes, bytes);
 ;;   |             peer.announced_head = self.head_hash;
 ;;   |         }
-;;   |         var types = std.ArrayListUnmanaged(u8).empty;
+;;   |         var types = std.ArrayList(u8).empty;
 ;;   |         defer types.deinit(allocator);
-;;   |         var sizes = std.ArrayListUnmanaged(u32).empty;
+;;   |         var sizes = std.ArrayList(u32).empty;
 ;;   |         defer sizes.deinit(allocator);
-;;   |         var hashes = std.ArrayListUnmanaged([32]u8).empty;
+;;   |         var hashes = std.ArrayList([32]u8).empty;
 ;;   |         defer hashes.deinit(allocator);
 ;;   |         {
 ;;   |             peer.write_mutex.lock();

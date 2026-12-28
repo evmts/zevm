@@ -84,19 +84,19 @@
 ;;   |             break :blk .{ .array = copy };
 ;;   |         },
 ;;   |         .object => |obj| blk: {
-;;   |             var copy = std.json.ObjectMap.init(arena);
+;;   |             var copy: std.json.ObjectMap = .empty;
 ;;   |             var it = obj.iterator();
 ;;   |             while (it.next()) |e| {
 ;;   |                 const k = e.key_ptr.*;
 ;;   |                 // Always normalize/hash long or punctuation-bearing keys at every depth.
 ;;   |                 const out_key = formatPathKey(arena, k, false);
 ;;   |                 if (isSensitiveKey(k)) {
-;;   |                     try copy.put(out_key, .{ .string = "[REDACTED]" });
+;;   |                     try copy.put(arena, out_key, .{ .string = "[REDACTED]" });
 ;;   |                 } else if (in_envelope_error and std.mem.eql(u8, k, "code") and
 ;;   |                     (e.value_ptr.* == .integer or e.value_ptr.* == .float or e.value_ptr.* == .number_string))
 ;;   |                 {
 ;;   |                     // Preserve strictly an immediate numeric `error.code` under top-level envelope `error`.
-;;   |                     try copy.put(out_key, e.value_ptr.*);
+;;   |                     try copy.put(arena, out_key, e.value_ptr.*);
 ;;   |                 } else {
 ;;   |                     const child_is_env_err = is_envelope_root and
 ;;   |                         std.mem.eql(u8, k, "error") and e.value_ptr.* == .object;
@@ -109,7 +109,7 @@
 ;;   |                         false,
 ;;   |                         child_is_env_err,
 ;;   |                     );
-;;   |                     try copy.put(out_key, child_val);
+;;   |                     try copy.put(arena, out_key, child_val);
 ;;   |                 }
 ;;   |             }
 ;;   |             break :blk .{ .object = copy };
