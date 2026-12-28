@@ -615,6 +615,11 @@ pub fn commitMinedBlock(
     else
         0;
 
+    // A consensus client sends its blocks again after a crash. Nothing does
+    // that on a chain this node mines alone, so state cannot wait in a RAM
+    // layer there. One sync covers the block and its state. Any other layer
+    // belongs to a consensus block and keeps the usual reorg window.
+    const mines_alone = host.node.flat.layers.count() == 0;
     _ = try host.node.commitBlock(&rt.state, .{
         .block_number = block.header.number,
         .block_hash = block.hash,
@@ -631,10 +636,8 @@ pub fn commitMinedBlock(
         .logs_bloom = block.header.logs_bloom,
         .total_difficulty = parent_td +| block.header.difficulty,
         .tx_hashes = tx_hashes,
-    }, true);
-    // A consensus client sends its blocks again after a crash. Nothing does
-    // that for a mined block, so its state cannot wait in a RAM layer.
-    try host.node.flushHead(true);
+    }, !mines_alone);
+    if (mines_alone) try host.node.flushHead(true);
     rt.head_block_number = block.header.number;
 }
 

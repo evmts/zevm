@@ -68,6 +68,25 @@ test "crash recovery: a mined block and its state survive an unclean shutdown" {
     }
 }
 
+test "crash recovery: mining beside a staged consensus block evicts no layer" {
+    if (comptime !runtime_full.enabled) return;
+    const allocator = std.testing.allocator;
+    var chain = try fixtures.produceChain(allocator, 1, 1, fixtures.base_coinbase);
+    defer chain.deinit();
+    var datadir = try fixtures.TmpDatadir.init(allocator);
+    defer datadir.deinit(allocator);
+    var rt = try fixtures.openFull(allocator, datadir.path);
+    defer rt.deinit();
+
+    const staged = try rt.importEnginePayloadBlock(chain.at(1), null);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, staged.status);
+    try rt.mineBlocks(1, 12);
+    try std.testing.expectEqual(@as(u64, 0), rt.full.?.node.flat.persistedMarker().number);
+    const promoted = try rt.setEngineCanonicalHead(chain.at(1).hash);
+    try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
+    try fixtures.expectCanonical(&rt, chain.at(1));
+}
+
 test "crash recovery: forkchoiceUpdated to the pre-crash head heals without a peer" {
     if (comptime !runtime_full.enabled) return;
     const allocator = std.testing.allocator;
