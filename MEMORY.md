@@ -11,13 +11,13 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 219 |
-| Audited `(file, scope)` entries | 1745 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4796 |
+| Audited `(file, scope)` entries | 1749 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4801 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 72 / 1745 (4%) |
-| Scopes with `[FUZZ]` evidence | 1077 / 1745 (61%) |
-| Scopes with `[TEST]` evidence | 1745 / 1745 (100%) |
-| Scopes with an `[ARG]` safety argument | 1745 / 1745 (100%) |
+| Scopes with `[FV]` evidence | 72 / 1749 (4%) |
+| Scopes with `[FUZZ]` evidence | 1077 / 1749 (61%) |
+| Scopes with `[TEST]` evidence | 1749 / 1749 (100%) |
+| Scopes with an `[ARG]` safety argument | 1749 / 1749 (100%) |
 | Scopes whose argument a reviewer wrote by hand | 237 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 

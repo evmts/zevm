@@ -1529,10 +1529,12 @@ pub const NodeRuntime = struct {
         // accounts against it, so a changed account is still rehashed.
         var genesis_trie = account_trie_cache.AccountTrieCache.init(allocator);
         errdefer genesis_trie.deinit();
-        const seed_trie = config.mode == .trusted and fork_backend == null and genesis_alloc_path == null and chain_rlp_path == null;
-        const genesis_state_root = try block_builder.computeStateRootWithCaches(allocator, &state, .{
-            .account_trie_cache = if (seed_trie) &genesis_trie else null,
-        });
+        // The light-only build never mines, so it leaves the incremental trie out.
+        const seed_trie = !zevm_build_options.light_only_wasm and config.mode == .trusted and fork_backend == null and genesis_alloc_path == null and chain_rlp_path == null;
+        const genesis_state_root = if (seed_trie)
+            try block_builder.computeStateRootWithCaches(allocator, &state, .{ .account_trie_cache = &genesis_trie })
+        else
+            try block_builder.computeStateRoot(allocator, &state);
         if (genesis_alloc_path) |path| {
             const genesis_state_root_hex = std.fmt.bytesToHex(genesis_state_root, .lower);
             log.info(.startup, "genesis_allocation_loaded path={s} account_count={} state_root=0x{s}", .{

@@ -29,7 +29,7 @@
 ;;   |     if (std.mem.eql(u8, text, "earliest")) return 0;
 ;;   |     return parseQuantityString(u64, text);
 ;;   | }
-;; --- src/node/runtime.zig:4588 (readStateAtBlock)
+;; --- src/node/runtime.zig:4609 (readStateAtBlock)
 ;;   |     pub fn readStateAtBlock(self: *NodeRuntime, block_number: u64) !*state_manager.StateManager {
 ;;   |         if (block_number > self.head_block_number) return error.InvalidParams;
 ;;   |         if (block_number == self.head_block_number) return &self.state;
