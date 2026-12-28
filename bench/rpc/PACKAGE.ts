@@ -175,6 +175,7 @@ const suite = benchSuite({
     "src/rpc/dev_runtime.zig",
     "src/rpc/dispatch_wiring.zig",
     "src/rpc/dispatcher.zig",
+    "src/rpc/json_source.zig",
     "src/rpc/handlers/block_query_handlers.zig",
     "src/rpc/handlers/debug_raw.zig",
     "src/rpc/handlers/debug_trace.zig",

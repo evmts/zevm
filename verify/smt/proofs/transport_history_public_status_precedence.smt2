@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/server.zig:893 (handleRequest)
+;; --- src/rpc/server.zig:894 (handleRequest)
 ;;   | fn handleRequest(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     handlers: *const dispatcher.HandlerRegistry,
@@ -160,11 +160,11 @@
 ;;   |     });
 ;;   |     return keep_alive;
 ;;   | }
-;; --- src/rpc/server.zig:1194 (isRootTarget)
+;; --- src/rpc/server.zig:1195 (isRootTarget)
 ;;   | fn isRootTarget(target: []const u8) bool {
 ;;   |     return std.mem.eql(u8, target, "/");
 ;;   | }
-;; --- src/rpc/server.zig:1198 (isJsonContentType)
+;; --- src/rpc/server.zig:1199 (isJsonContentType)
 ;;   | fn isJsonContentType(content_type: ?[]const u8) bool {
 ;;   |     const raw_content_type = content_type orelse return false;
 ;;   |     var parts = std.mem.splitScalar(u8, raw_content_type, ';');
@@ -172,7 +172,7 @@
 ;;   | 
 ;;   |     return std.ascii.eqlIgnoreCase(media_type, "application/json");
 ;;   | }
-;; --- src/rpc/server.zig:852 (respondEarlyAndClose)
+;; --- src/rpc/server.zig:853 (respondEarlyAndClose)
 ;;   | fn respondEarlyAndClose(
 ;;   |     request: *std.http.Server.Request,
 ;;   |     status: std.http.Status,
