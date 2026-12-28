@@ -4935,10 +4935,6 @@ pub const NodeRuntime = struct {
         self.historical_prestate_dirty = false;
     }
 
-    fn initReplayState(self: *NodeRuntime) !state_manager.StateManager {
-        return self.initReplayStateWithBackend(null);
-    }
-
     fn initReplayStateWithBackend(
         self: *NodeRuntime,
         backend: ?*state_manager.ForkBackend,
@@ -4958,7 +4954,8 @@ pub const NodeRuntime = struct {
     }
 
     fn materializeCanonicalStateAndIndexes(self: *NodeRuntime, block_number: u64) !CanonicalMaterialization {
-        var historical = try self.initReplayState();
+        // The result becomes the live state, so a fork must keep its upstream.
+        var historical = try self.initReplayStateWithBackend(self.fork_backend);
         errdefer historical.deinit();
 
         var receipt_index = receipt_index_mod.ReceiptIndex.init(self.allocator);
@@ -5558,6 +5555,8 @@ pub const NodeRuntime = struct {
                     return err;
                 };
             } else {
+                // Replay can read accounts that the fork cache no longer holds.
+                self.enableSynchronousForkReads();
                 var materialized = self.materializeCanonicalStateAndIndexes(head_block.header.number) catch |err| {
                     if (previous_head_hash) |hash| {
                         self.blockchain.setCanonicalHead(hash) catch |rollback_err| {
@@ -6108,6 +6107,20 @@ pub const NodeRuntime = struct {
                 log.warn(.fork, "fork upstream response rejected kind={s} error={s}", .{ @tagName(request.kind), @errorName(err) });
                 return self.forkReadError(fork_cfg, err);
             };
+            // A storage proof carries the account too, and replaces its entry.
+            if (request.kind != .code) self.fundForkedDevAccount(backend, request.address);
+        }
+    }
+
+    /// The upstream has state for the dev accounts, because their keys are
+    /// public. Replace only the balance. A CREATE address needs the real nonce.
+    fn fundForkedDevAccount(self: *NodeRuntime, backend: *state_manager.ForkBackend, address: primitives.Address) void {
+        // A genesis file decides its own balances.
+        if (self.genesis_alloc_path != null) return;
+        for (self.managed_accounts) |account| {
+            if (!std.mem.eql(u8, &account.address.bytes, &address.bytes)) continue;
+            if (backend.account_cache.cache.getPtr(address)) |cached| cached.balance = self.initial_balance;
+            return;
         }
     }
 

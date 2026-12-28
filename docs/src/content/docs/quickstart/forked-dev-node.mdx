@@ -55,7 +55,13 @@ curl -s -X POST http://127.0.0.1:8545 \
 
 `zevm_metadata` reports whether forking is enabled and includes `forkUrl` and `forkBlockNumber`.
 
-## 3. Validate Local Overlay Behavior
+## 3. Use The Dev Accounts
+
+The ten dev accounts keep their upstream nonce, code and storage. Only the balance is local, unless you start with a genesis file. Their keys are public, so live networks have state for them. On mainnet, account 0 delegates to other code with EIP-7702, and a plain transfer to it runs that code.
+
+The first read of each account asks the upstream. Startup makes no account requests.
+
+## 4. Validate Local Overlay Behavior
 
 Take a snapshot:
 
