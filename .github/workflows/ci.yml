@@ -19,8 +19,9 @@ permissions:
 
 concurrency:
   # Manual qualification must not cancel the push check required for publishing.
+  # Neither may the next push to main: publishing needs a run that finished there.
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   ZIG_VERSION: "0.15.2"
