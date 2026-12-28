@@ -10,6 +10,10 @@ const zevm_build_options = @import("zevm_build_options");
 pub const HostAdapter = struct {
     state: *state_manager.StateManager,
     host_error: ?HostError = null,
+    /// True when executing a fork before Spurious Dragon (EIP-161), where an
+    /// account with no nonce, balance or code can still be in the state. The
+    /// transaction processor and RPC simulation set it from the fork.
+    empty_accounts_exist: bool = false,
     balance_change_allocator: ?std.mem.Allocator = null,
     balance_changes: ?*std.ArrayList(BalanceChange) = null,
     /// Node console-log buffer. When set, EVM calls to the Hardhat console
@@ -197,13 +201,23 @@ pub const HostAdapter = struct {
     /// `nonce > 0`, `balance > 0`, or it has code. Bare cache presence is not
     /// existence: reads of a forked account and zero-value writes both create
     /// cache entries for accounts that are not in the state.
+    ///
+    /// With `empty_accounts_exist`, an empty account in the state also exists.
+    /// Without a fork backend the caches are the state, so an entry in any of
+    /// them counts. A fork backend cannot tell an empty account from an absent
+    /// one, so there the EIP-161 rule still decides.
     pub fn accountExists(self: *HostAdapter, address: primitives.Address) Error!bool {
         if (!zevm_build_options.light_only_wasm and self.state.hasBackend()) {
             const presence = self.state.accountPresence(address) catch |err|
                 return hostErrorToError(mapStateReadError(err));
-            return presence == .non_empty;
+            return presence == .non_empty or (presence == .empty and self.empty_accounts_exist);
         }
         const journal = &self.state.journaled_state;
+        if (self.empty_accounts_exist and journal.fork_backend == null) {
+            return journal.account_cache.has(address) or
+                journal.contract_cache.cache.contains(address) or
+                journal.storage_cache.cache.contains(address);
+        }
         const account = journal.getAccount(address) catch |err| return hostErrorToError(mapStateReadError(err));
         if (account.nonce != 0 or account.balance != 0) return true;
 

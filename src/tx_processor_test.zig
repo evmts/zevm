@@ -111,6 +111,45 @@ test "EIP-3860 rejects oversized creation transactions from Shanghai" {
     }
 }
 
+test "CALL pays for a new account only when the account is absent" {
+    const sender = primitives.Address.fromU256(0x100);
+    const contract = primitives.Address.fromU256(0x300);
+    const target = primitives.Address.fromU256(0x400);
+    // CALL(50000, 0x400, 0, 0, 0, 0, 0); STOP
+    const code = [_]u8{ 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x61, 0x04, 0x00, 0x61, 0xc3, 0x50, 0xf1, 0x00 };
+    const cases = [_]struct { fork: guillotine_mini.Hardfork, extra: u64 }{
+        .{ .fork = .FRONTIER, .extra = 25_000 },
+        .{ .fork = .HOMESTEAD, .extra = 25_000 },
+        .{ .fork = .TANGERINE_WHISTLE, .extra = 25_000 },
+        // EIP-161 charges only when the call also transfers value.
+        .{ .fork = .SPURIOUS_DRAGON, .extra = 0 },
+        .{ .fork = .BYZANTIUM, .extra = 0 },
+    };
+    for (cases) |case| {
+        var used: [2]u64 = undefined;
+        for ([_]bool{ false, true }, &used) |target_exists, *gas| {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try sm.setBalance(sender, 1_000_000);
+            try sm.setCode(contract, &code);
+            if (target_exists) try sm.setBalance(target, 0);
+            var receipt = try tx_processor.processTransactionWithOptions(
+                std.testing.allocator,
+                &sm,
+                adapter.hostInterface(),
+                sender,
+                makeLegacyTx(.{ .to = contract, .value = 0, .data = &.{}, .gas_limit = 200_000, .gas_price = 1, .nonce = 0 }),
+                defaultBlockContext(),
+                .{ .hardfork_override = case.fork },
+            );
+            defer receipt.deinit(std.testing.allocator);
+            gas.* = @intCast(receipt.gas_used);
+        }
+        try std.testing.expectEqual(case.extra, used[0] - used[1]);
+    }
+}
+
 test "resolveHardfork follows block number and timestamp schedule" {
     var ctx = defaultBlockContext();
 
