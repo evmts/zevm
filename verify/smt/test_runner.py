@@ -36,6 +36,25 @@ class GateHistory(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
 
+    def test_integer_queries_require_z3_even_when_bitwuzla_is_installed(self):
+        # Auto mode prefers Bitwuzla. Neither integer logic is supported by that solver.
+        integers = [t for t in suite.THEOREMS if t.logic in ("QF_LIA", "QF_NIA")]
+        jobs = suite.build_jobs(integers, self.tmp, 8)
+        self.assertIn("block_length_prefix_inverse", [t.name for t in integers])
+        self.assertEqual(len(jobs), len(integers) + sum(bool(t.hyps) for t in integers))
+        for label, _, _, _, solver in jobs:
+            with self.subTest(query=label):
+                self.assertEqual(solver, "z3")
+
+    def test_gpu_gas_settlement_uses_z3_for_proof_and_vacuity(self):
+        # The proof exceeds the gate's 30-second deadline on Bitwuzla 0.11.1.
+        name = "gpu_final_gas_settlement"
+        jobs = suite.build_jobs([t for t in suite.THEOREMS if t.name == name], self.tmp, 30)
+        self.assertEqual(
+            [(label, solver) for label, _, _, _, solver in jobs],
+            [(name, "z3"), (f"{name} [vacuity]", "z3")],
+        )
+
     def test_z3_error_after_expected_result_is_not_a_proof(self):
         path = self.tmp / "query.smt2"
         for answer, assertion in [("unsat", "(assert false)"), ("sat", "(assert true)")]:
