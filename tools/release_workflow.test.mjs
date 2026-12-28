@@ -77,14 +77,14 @@ test("cross-compilation wrappers preserve argv and emit exactly one Zig target",
   }
 });
 
-function driver(t) {
+function driver(t, version = manifest.version) {
   const dir = workspace(t);
   const scripts = path.join(dir, "npm/zevm/scripts");
   const tarballs = path.join(dir, "zig-out/tarballs");
   fs.mkdirSync(scripts, { recursive: true });
   fs.mkdirSync(tarballs, { recursive: true });
-  fs.writeFileSync(path.join(scripts, "../package.json"), JSON.stringify(manifest));
-  const filename = name => name.slice(1).replace("/", "-") + "-" + manifest.version + ".tgz";
+  fs.writeFileSync(path.join(scripts, "../package.json"), JSON.stringify({ ...manifest, version }));
+  const filename = name => name.slice(1).replace("/", "-") + "-" + version + ".tgz";
   for (const name of names) fs.writeFileSync(path.join(tarballs, filename(name)), name);
   const script = path.join(scripts, "release-tarballs.cjs");
   fs.copyFileSync(path.join(root, "npm/zevm/scripts/release-tarballs.cjs"), script);
@@ -95,7 +95,12 @@ function driver(t) {
     'const responses = JSON.parse(process.env.REPLIES);',
     'let lookups = 0;',
     'global.fetch = async url => {',
-    '  const name = decodeURIComponent(new URL(url).pathname.split("/")[1]);',
+    '  const [name, wanted] = new URL(url).pathname.split("/").slice(1).map(decodeURIComponent);',
+    '  if (wanted !== process.env.VERSION) {',
+    '    const current = JSON.parse(process.env.TAGGED)[name + "@" + wanted];',
+    '    if (current === "offline") return {ok:false, status:503};',
+    '    return current ? {ok:true, status:200, json:async () => ({version:current})} : {status:404};',
+    '  }',
     '  const state = responses[lookups++];',
     '  if (state === "missing") return {status:404};',
     '  if (state === "offline") return {ok:false, status:503};',
@@ -109,17 +114,19 @@ function driver(t) {
     '      "npm_config_//registry.npmjs.org/:_authToken" in env)}));',
     '};',
   ].join("\n"));
-  return (responses, token = "") => {
+  // `tagged` maps "name@dist-tag" to the version npm serves for it.
+  return (responses, token = "", tagged = {}, refused = null) => {
     const result = spawnSync(process.execPath, ["--require", mock, script, "publish"], {
       cwd: dir, encoding: "utf8", timeout: 10_000,
       env: { PATH: dir, HOME: dir, GITHUB_ACTIONS: "true", NODE_AUTH_TOKEN: token,
         NPM_TOKEN: token, "npm_config_//registry.npmjs.org/:_authToken": token,
-        NPM_CONFIG_USERCONFIG: "blank-config", REPLIES: JSON.stringify(responses) },
+        NPM_CONFIG_USERCONFIG: "blank-config", REPLIES: JSON.stringify(responses),
+        VERSION: version, TAGGED: JSON.stringify(tagged) },
     });
     const uploads = result.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
-    const failed = responses.some(state => state === "different" || state === "offline");
+    const failed = refused !== null || responses.some(state => state === "different" || state === "offline");
     assert.equal(result.status, failed ? 1 : 0, result.stderr);
-    if (failed) assert.match(result.stderr, /already exists with different content|registry lookup returned 503/);
+    if (failed) assert.match(result.stderr, refused ?? /already exists with different content|registry lookup returned 503/);
     const expected = failed ? [] : names.filter((_, i) => responses[i] === "missing").map(filename);
     assert.deepEqual(uploads.map(({ args }) => path.basename(args[1])), expected);
     for (const { bin, args, lookups, config, stripped } of uploads) {
@@ -162,6 +169,32 @@ test("offline publish retries validate the entire set before the first upload an
     states[i % names.length] = i < names.length ? "different" : "offline";
     run(states);
   }
+});
+
+test("a publish never moves a dist-tag to a lower version", t => {
+  const missing = names.map(() => "missing");
+  const onlyMain = names.map(name => name === manifest.name ? "missing" : "same");
+  const all = (tag, version) => Object.fromEntries(names.map(name => [name + "@" + tag, version]));
+  const lower = /is not newer than/;
+  for (const [version, tag, current, refused] of [
+    ["0.3.0", "latest", "0.2.0", null],
+    ["0.3.1", "latest", "0.3.2", lower],
+    ["0.10.0", "latest", "0.9.9", null],
+    ["0.9.9", "latest", "0.10.0", lower],
+    ["1.0.0-beta.10", "beta", "1.0.0-beta.9", null],
+    ["1.0.0-beta.9", "beta", "1.0.0-beta.10", lower],
+    ["0.3.0", "latest", "offline", /registry lookup returned 503/],
+  ]) {
+    const run = driver(t, version);
+    run(missing, "", all(tag, current), refused);
+    run(onlyMain, "", all(tag, current), refused);
+    // One package that npm already serves at a higher version stops the set.
+    if (refused) run(missing, "", { [names[0] + "@" + tag]: current }, refused);
+  }
+  // A prerelease does not compare itself with `latest`, and a finished
+  // release has nothing left to upload.
+  driver(t, "0.3.0-beta.1")(missing, "", all("latest", "0.3.0"));
+  driver(t, "0.3.1")(names.map(() => "same"), "", all("latest", "0.3.2"));
 });
 
 test("Windows source extraction uses the selected revision and omits deployment state", (t) => {

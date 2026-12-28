@@ -317,7 +317,7 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for the local workflow, native dependen
 
 ## npm release
 
-Run `gh workflow run release.yml --ref main` to build all 11 platform addons and the browser WASM, validate their tarballs, and test installation. The workflow retains the 12 tarballs as the `npm-tarballs` artifact. To publish, dispatch with `-f publish=true` or push the matching version tag (for this release, `v0.3.0`) on a main commit. Publication requires successful CI on that commit and uploads the platform packages first.
+Run `gh workflow run release.yml --ref main` to build all 11 platform addons and the browser WASM, validate their tarballs, and test installation. The workflow retains the 12 tarballs as the `npm-tarballs` artifact. To publish, dispatch with `-f publish=true` or push the matching version tag (for this release, `v0.3.0`) on a main commit. A dispatch releases the newest main commit. A tag can release an earlier one whose CI already passed. Publication requires successful CI on that commit and a version higher than the one npm serves, and it uploads the platform packages first.
 
 Configure the npm trusted publisher on each package for `evmts/zevm`, workflow `release.yml`, environment `npm`. Publishing requires GitHub Actions OIDC for all 12 packages. The publisher checks registry integrity before resuming a partial publication.
 

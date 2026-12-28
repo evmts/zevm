@@ -117,18 +117,18 @@ The RPC compatibility run exercises every `ethereum/rpc-compat` transcript selec
 
 ## npm Release Workflow
 
-`.github/workflows/release.yml` publishes `@evmts/zevm`, its native platform packages, and the browser WebAssembly module. A pushed `v*` tag or a manual dispatch starts it. Its first job fails unless the commit is the tip of `main`.
+`.github/workflows/release.yml` publishes `@evmts/zevm`, its native platform packages, and the browser WebAssembly module. A pushed `v*` tag or a manual dispatch starts it. Its first job fails unless the commit is on `main`. The commit does not have to be the newest one, because `main` moves while a release builds. A dispatch releases the commit that is newest when it starts. To release an earlier commit whose CI already passed, push the tag on it.
 
 ```text
 prepare ─┬▶ native (11-target matrix) ─┬▶ pack ─▶ publish (npm) ─▶ github-release
          └▶ wasm ──────────────────────┘
 ```
 
-- `prepare` requires the tip of `main` and runs `node npm/zevm/scripts/verify-release.cjs`
+- `prepare` requires a commit on `main` (`tools/require_commit_on_main.sh`) and runs `node npm/zevm/scripts/verify-release.cjs`
 - `native` checks out Voltaire and Guillotine Mini at the `native-dependencies.json` pins into `.deps/`, builds `zig build npm-platform-artifacts -Dtarget=<triple> -Doptimize=ReleaseSafe` on each platform's runner, and runs the addon smoke scripts: directly on macOS, glibc Linux, and Windows, in an Alpine container for musl, and in a FreeBSD VM for FreeBSD
 - `wasm` runs `zig build wasm` and the browser smoke scripts
 - `pack` stages the 11 addons and the WebAssembly module, packs 12 tarballs, installs them offline, and uploads them as the `npm-tarballs` artifact
-- `publish` runs for a tag or a dispatch with `publish=true`, waits for a successful `CI` run on the same `main` commit, and publishes the platform tarballs before the main package in the `npm` environment. Configure each package for npm trusted publishing through GitHub Actions OIDC with the `evmts/zevm` repository and `release.yml` workflow.
+- `publish` runs for a tag or a dispatch with `publish=true`, checks again that the commit is on `main`, waits for a successful `CI` run on it, and publishes the platform tarballs before the main package in the `npm` environment. It uploads nothing if npm already serves an equal or higher version under the same dist-tag, so an older commit cannot move `latest` back. Configure each package for npm trusted publishing through GitHub Actions OIDC with the `evmts/zevm` repository and `release.yml` workflow.
 - `github-release` runs for a tag, generates `release-tuple.json` and `light-default-checkpoints.json` with `zig build release-metadata`, and creates the GitHub release for the tag with those two assets; it refuses to change a release that already exists
 
 The workflow publishes no CLI binaries, C libraries, or container images. The release platform set is `optionalDependencies` in `npm/zevm/package.json`: `darwin-arm64`, `darwin-x64`, `freebsd-arm64`, `freebsd-x64`, `linux-arm64-gnu`, `linux-arm64-musl`, `linux-x64-gnu`, `linux-x64-musl`, `win32-arm64-msvc`, `win32-ia32-msvc`, and `win32-x64-msvc`. `verify-release.cjs`, `stage-artifacts.cjs`, and `publish-all.cjs` read that list, so a package directory under `npm/platforms/` that is not listed is never verified, staged, or published.

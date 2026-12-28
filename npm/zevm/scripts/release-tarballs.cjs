@@ -52,6 +52,14 @@ function pack() {
   }
 }
 
+// The version npm serves for `name` at a version or dist-tag, or null.
+async function lookup(name, version) {
+  const response = await fetch("https://registry.npmjs.org/" + encodeURIComponent(name) + "/" + version);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(name + " registry lookup returned " + response.status);
+  return response.json();
+}
+
 async function publish() {
   const tag = main.version.split("-")[1]?.split(".")[0] || "latest";
   // Check the complete set before uploading the first package. On a retry,
@@ -60,13 +68,18 @@ async function publish() {
   for (const pkg of packages) {
     const file = path.join(directory, filename(pkg.name));
     const integrity = "sha512-" + createHash("sha512").update(fs.readFileSync(file)).digest("base64");
-    const url = "https://registry.npmjs.org/" + encodeURIComponent(pkg.name) + "/" + main.version;
-    const response = await fetch(url);
-    if (response.status === 404) pending.push(file);
-    else {
-      if (!response.ok) throw new Error(pkg.name + " registry lookup returned " + response.status);
-      assert.equal((await response.json()).dist.integrity, integrity, pkg.name + " already exists with different content");
+    const published = await lookup(pkg.name, main.version);
+    if (published) {
+      assert.equal(published.dist.integrity, integrity, pkg.name + " already exists with different content");
+      continue;
     }
+    // Any commit on main can be released, so an older one could publish a
+    // version that was skipped and move the tag back. Numeric collation orders
+    // 0.10.0 after 0.9.0 and beta.10 after beta.9.
+    const current = (await lookup(pkg.name, tag))?.version;
+    if (current && main.version.localeCompare(current, "en", { numeric: true }) <= 0)
+      throw new Error(`${pkg.name} ${main.version} is not newer than ${current}, which npm serves as ${tag}`);
+    pending.push(file);
   }
   const publishEnv = { ...process.env };
   delete publishEnv.NODE_AUTH_TOKEN;
