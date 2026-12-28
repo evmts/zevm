@@ -11,7 +11,7 @@ const pending = 2;
 const primitives = @import("primitives");
 
 const upstream_url = "http://upstream.test/";
-const replay_hash = "0x" ++ "12" ** 32;
+const replay_hash = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("12".*))));
 const funded = "0x00000000000000000000000000000000000000aa";
 const contract = "0x00000000000000000000000000000000000000cc";
 // PUSH1 0 SLOAD PUSH1 0 MSTORE PUSH1 32 PUSH1 0 RETURN: returns slot 0.
@@ -212,12 +212,12 @@ test "fork_root_test strict step ABI preserves the hash through replay and repor
 
 test "enable_pq_precompiles exposes the NTT precompile to eth_call" {
     const call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":" ++
-        "\"0x0000000000000000000000000000000000000203\",\"data\":\"0x0000" ++ "00" ** 1024 ++ "\"},\"latest\"]}";
+        "\"0x0000000000000000000000000000000000000203\",\"data\":\"0x0000" ++ (std.mem.asBytes(&@as([1024][2]u8, @splat("00".*)))) ++ "\"},\"latest\"]}";
     const enabled = embedded_node.zevm_node_create("{\"enable_pq_precompiles\":true}") orelse return error.TestUnexpectedResult;
     defer embedded_node.zevm_node_destroy(enabled);
     const on = try rpcResult(enabled, call);
     defer on.deinit();
-    try std.testing.expectEqualStrings("0x" ++ "00" ** 1024, on.value.object.get("result").?.string);
+    try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([1024][2]u8, @splat("00".*)))), on.value.object.get("result").?.string);
 
     const disabled = embedded_node.zevm_node_create("{}") orelse return error.TestUnexpectedResult;
     defer embedded_node.zevm_node_destroy(disabled);
@@ -288,7 +288,7 @@ test "forked step ABI probes a mutating request so a paused attempt leaves no si
     const send = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"eth_sendTransaction\",\"params\":[{{\"from\":\"0x{s}\",\"to\":\"{s}\",\"value\":\"0x5\"}}]}}", .{ &dev_hex, contract });
     const sent = try drive(rt, &upstream, send);
     defer std.testing.allocator.free(sent.body);
-    if (std.mem.indexOf(u8, sent.body, "\"result\":\"0x") == null) {
+    if (std.mem.find(u8, sent.body, "\"result\":\"0x") == null) {
         std.debug.print("unexpected response: {s}\n", .{sent.body});
         return error.TestUnexpectedResult;
     }
@@ -302,7 +302,7 @@ test "forked step ABI probes a mutating request so a paused attempt leaves no si
     const dev_nonce = try std.fmt.bufPrint(&buf, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"eth_getTransactionCount\",\"params\":[\"0x{s}\",\"latest\"]}}", .{&dev_hex});
     const nonce_outcome = try drive(rt, &upstream, dev_nonce);
     defer std.testing.allocator.free(nonce_outcome.body);
-    try std.testing.expect(std.mem.indexOf(u8, nonce_outcome.body, "\"result\":\"0x1\"") != null);
+    try std.testing.expect(std.mem.find(u8, nonce_outcome.body, "\"result\":\"0x1\"") != null);
 }
 
 test "anvil_reset enables forking on a local node through the step ABI" {
@@ -352,7 +352,7 @@ test "forked step ABI reports upstream failures and guards misuse" {
         defer embedded_node.zevm_node_free_response(ptr, len);
         if (status == pending) continue;
         try std.testing.expectEqual(@as(c_int, ok), status);
-        try std.testing.expect(std.mem.indexOf(u8, bytes, "\"error\"") != null);
+        try std.testing.expect(std.mem.find(u8, bytes, "\"error\"") != null);
         break;
     }
 }
@@ -497,8 +497,8 @@ fn moveAllPrecompiles(comptime last: u8) []const u8 {
 }
 
 test "PQ precompiles answer the same through eth_call and eth_simulateV1, with caller precompile overrides" {
-    const ntt_input = "\"0x0000" ++ "00" ** 1024 ++ "\"";
-    const ntt_output = "0x" ++ "00" ** 1024;
+    const ntt_input = "\"0x0000" ++ (std.mem.asBytes(&@as([1024][2]u8, @splat("00".*)))) ++ "\"";
+    const ntt_output = "0x" ++ (std.mem.asBytes(&@as([1024][2]u8, @splat("00".*))));
     const ntt_call = "{\"to\":\"0x0000000000000000000000000000000000000203\",\"data\":" ++ ntt_input ++ "}";
     const moves = comptime moveAllPrecompiles(0x11);
     const node = embedded_node.zevm_node_create("{\"hardfork\":\"osaka\",\"enable_pq_precompiles\":true}") orelse
@@ -578,7 +578,7 @@ test "an Amsterdam node executes Amsterdam rules in eth_call, receipts, logs, an
         const slotnum = try rpcResult(node, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"data\":\"0x4b60005260206000f3\"},\"latest\"]}");
         defer slotnum.deinit();
         if (case.amsterdam) {
-            try std.testing.expectEqualStrings("0x" ++ "00" ** 32, (try rpcOk(slotnum)).string);
+            try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))), (try rpcOk(slotnum)).string);
         } else {
             try std.testing.expect(slotnum.value.object.get("error") != null);
         }
@@ -601,7 +601,7 @@ test "an Amsterdam node executes Amsterdam rules in eth_call, receipts, logs, an
         if (case.amsterdam) {
             const log = logs[0].object;
             try std.testing.expectEqualStrings("0xfffffffffffffffffffffffffffffffffffffffe", log.get("address").?.string);
-            try std.testing.expectEqualStrings("0x" ++ "00" ** 31 ++ "7b", log.get("data").?.string);
+            try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "7b", log.get("data").?.string);
         }
         const query = try std.fmt.allocPrint(
             allocator,
@@ -640,7 +640,7 @@ fn sendAndMine(node: *node_runtime.NodeRuntime, from: []const u8, to: []const u8
     const allocator = std.testing.allocator;
     const send = try std.fmt.allocPrint(
         allocator,
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendTransaction\",\"params\":[{{\"from\":\"{s}\",\"to\":\"{s}\",\"value\":\"{s}\",\"gas\":\"0x30d40\"}}]}}",
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_sendTransaction\",\"params\":[{{\"from\":\"{s}\",\"to\":\"{s}\",\"value\":\"{s}\",\"gas\":\"0x493e0\"}}]}}",
         .{ from, to, value },
     );
     defer allocator.free(send);

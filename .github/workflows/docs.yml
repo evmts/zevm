@@ -45,7 +45,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2.2.1
         with:
-          version: "0.15.2"
+          version: "0.17.1"
 
       - name: Check docs Worker imports without deploying
         working-directory: cloudflare/zevm-docs-worker

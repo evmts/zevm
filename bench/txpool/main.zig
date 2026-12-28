@@ -10,7 +10,7 @@ fn makeAddress(seed: u64) primitives.Address {
 }
 
 fn makeTx(sender_id: u64, nonce: u64, gas_price: u256) zevm.txpool.PooledTransaction {
-    var hash: [32]u8 = [_]u8{0} ** 32;
+    var hash: [32]u8 = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, hash[0..8], sender_id, .big);
     std.mem.writeInt(u64, hash[8..16], nonce, .big);
     std.mem.writeInt(u64, hash[16..24], @truncate(gas_price), .big);
@@ -26,10 +26,10 @@ fn makeTx(sender_id: u64, nonce: u64, gas_price: u256) zevm.txpool.PooledTransac
     };
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "txpool");
+    const cfg = try harness.parseArgs(allocator, init.args, "txpool");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 

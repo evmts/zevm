@@ -8,7 +8,7 @@ const pipeline = @import("pipeline.zig");
 
 const account = "\"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266\"";
 const call = "{\"from\":" ++ account ++ ",\"to\":\"0x00000000000000000000000000000000000000b0\"}";
-const zero_hash = "\"0x" ++ "00" ** 32 ++ "\"";
+const zero_hash = "\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) ++ "\"";
 const client = "[{\"code\":\"GE\",\"name\":\"geth\",\"version\":\"1\",\"commit\":\"0x01020304\"}]";
 const transition = "[{\"terminalTotalDifficulty\":\"0x0\",\"terminalBlockHash\":" ++ zero_hash ++
     ",\"terminalBlockNumber\":\"0x0\"}]";
@@ -131,7 +131,7 @@ fn quotedHash(hash: [32]u8) [68]u8 {
 }
 
 fn expectOk(method: []const u8, response: []const u8) !void {
-    if (std.mem.indexOf(u8, response, "\"error\":{") == null) return;
+    if (std.mem.find(u8, response, "\"error\":{") == null) return;
     std.log.err("{s} failed: {s}", .{ method, response });
     return error.RpcFailed;
 }
@@ -140,7 +140,7 @@ test "datadir read-only RPC methods never commit to disk" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path });
     defer rt.deinit();
@@ -154,7 +154,7 @@ test "datadir read-only RPC methods never commit to disk" {
 
     // A sync with nothing to write keeps the sequence, so leave one write
     // pending: any sync a read triggers now has to commit it.
-    const target = primitives.Address{ .bytes = [_]u8{0xc7} ** 20 };
+    const target = primitives.Address{ .bytes = @as([20]u8, @splat(0xc7)) };
     try rt.setBalance(target, 12345);
     const store = rt.disk orelse return error.TestMissingDatadir;
     const seq = (store.meta orelse return error.TestMissingMeta).seq;

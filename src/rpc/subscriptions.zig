@@ -1,6 +1,7 @@
 //! Connection-scoped Ethereum subscriptions. Producers enqueue owned JSON and
 //! never access sockets. The WebSocket connection is the sole writer.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const runtime = @import("../node/runtime.zig");
 const log_index = @import("../log_index.zig");
@@ -69,7 +70,7 @@ pub const Client = struct {
 };
 
 pub const SubscriptionManager = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     head: ?*Client = null,
     next_id: u64 = 1,
 
@@ -381,7 +382,7 @@ const Event = union(enum) {
                 var value = try block_query_handlers.logResponseValue(allocator, block_queries.logResponse(entry));
                 if (rt.execution_api_timestamps) {
                     const block = rt.blockchain.getBlockLocal(entry.block_hash) orelse return error.BlockUnavailable;
-                    try value.object.put("blockTimestamp", .{
+                    try value.object.put(allocator, "blockTimestamp", .{
                         .string = try std.fmt.allocPrint(allocator, "0x{x}", .{block.header.timestamp}),
                     });
                 }
@@ -401,7 +402,7 @@ const Event = union(enum) {
         tx: txpool.PooledTransaction,
     ) !std.json.Value {
         var value = try txpool_handlers.transactionObject(allocator, tx);
-        if (rt.execution_api_timestamps) try value.object.put("blockTimestamp", .null);
+        if (rt.execution_api_timestamps) try value.object.put(allocator, "blockTimestamp", .null);
         return value;
     }
 };
@@ -452,7 +453,7 @@ test "encoded heads and logs reach only matching subscriptions and pending is re
     const logs = try std.json.parseFromSliceLeaky(
         std.json.Value,
         a,
-        "[\"logs\",{\"address\":\"0x" ++ "11" ** 20 ++ "\"}]",
+        "[\"logs\",{\"address\":\"0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("11".*)))) ++ "\"}]",
         .{},
     );
     const pending = try std.json.parseFromSliceLeaky(std.json.Value, a, "[\"newPendingTransactions\"]", .{});
@@ -489,7 +490,7 @@ test "encoded heads and logs reach only matching subscriptions and pending is re
     defer allocator.free(first);
     const second = (try manager.take(&client)).?;
     defer allocator.free(second);
-    try std.testing.expect(std.mem.indexOf(u8, first, "\"subscription\":\"0x1\",\"result\":\"head\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, second, "\"subscription\":\"0x2\",\"result\":\"log\"") != null);
+    try std.testing.expect(std.mem.find(u8, first, "\"subscription\":\"0x1\",\"result\":\"head\"") != null);
+    try std.testing.expect(std.mem.find(u8, second, "\"subscription\":\"0x2\",\"result\":\"log\"") != null);
     try std.testing.expect((try manager.take(&client)) == null);
 }

@@ -166,7 +166,7 @@ fn hexAlloc(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
 
 fn hexKey(hex: *const [64]u8) [32]u8 {
     var out: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch return [_]u8{0} ** 32;
+    _ = std.fmt.hexToBytes(&out, hex) catch return @as([32]u8, @splat(0));
     return out;
 }
 
@@ -229,8 +229,8 @@ test "p2p ecies ecdh agrees and public key matches voltaire" {
     std.mem.writeInt(u256, expected[0..32], voltaire_pub.x, .big);
     std.mem.writeInt(u256, expected[32..64], voltaire_pub.y, .big);
     try std.testing.expectEqualSlices(u8, &expected, &pub_a);
-    try std.testing.expectError(error.InvalidPrivateKey, publicKeyFromPrivate([_]u8{0} ** 32));
-    try std.testing.expectError(error.InvalidPrivateKey, publicKeyFromPrivate([_]u8{0xff} ** 32));
+    try std.testing.expectError(error.InvalidPrivateKey, publicKeyFromPrivate(@as([32]u8, @splat(0))));
+    try std.testing.expectError(error.InvalidPrivateKey, publicKeyFromPrivate(@as([32]u8, @splat(0xff))));
 }
 
 test "p2p ecies sign and recover" {

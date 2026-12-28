@@ -78,8 +78,8 @@ pub const StorageChange = struct {
 
 /// Previous values of everything one commit really changed.
 pub const ChangeSet = struct {
-    accounts: std.ArrayListUnmanaged(AccountChange) = .empty,
-    storage: std.ArrayListUnmanaged(StorageChange) = .empty,
+    accounts: std.ArrayList(AccountChange) = .empty,
+    storage: std.ArrayList(StorageChange) = .empty,
 
     pub fn deinit(self: *ChangeSet, allocator: std.mem.Allocator) void {
         self.accounts.deinit(allocator);
@@ -102,12 +102,12 @@ pub const DiskStateStore = struct {
     storage: std.AutoHashMapUnmanaged(StorageKey, u256) = .empty,
     /// Staged bytecode not yet known to be on disk.
     codes: std.AutoHashMapUnmanaged([32]u8, []u8) = .empty,
-    undo_log: std.ArrayListUnmanaged(Undo) = .empty,
-    checkpoints: std.ArrayListUnmanaged(usize) = .empty,
+    undo_log: std.ArrayList(Undo) = .empty,
+    checkpoints: std.ArrayList(usize) = .empty,
     snapshots: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     next_snapshot_id: u64 = 1,
-    scratch: std.ArrayList(u8) = .{},
-    code_scratch: std.ArrayList(u8) = .{},
+    scratch: std.ArrayList(u8) = .empty,
+    code_scratch: std.ArrayList(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, db: *kv.Db) DiskStateStore {
         return .{ .allocator = allocator, .db = db };
@@ -199,7 +199,7 @@ pub const DiskStateStore = struct {
 
     /// Stages zero for every committed or staged slot of `address`.
     pub fn clearStorage(self: *DiskStateStore, address: primitives.Address) !void {
-        var doomed = std.ArrayListUnmanaged(u256).empty;
+        var doomed = std.ArrayList(u256).empty;
         defer doomed.deinit(self.allocator);
         const prefix = keys.storageOf(address);
         {
@@ -391,7 +391,7 @@ const TestDb = struct {
     fn init(self: *TestDb) !void {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        const path = try self.tmp.dir.realpathAlloc(std.testing.allocator, ".");
+        const path = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
         defer std.testing.allocator.free(path);
         self.db = try kv.Db.open(std.testing.allocator, path, .{});
     }
@@ -417,7 +417,7 @@ test "disk state store satisfies the StateStore contract with journaling" {
     defer env.deinit();
     var store = DiskStateStore.init(allocator, &env.db);
     defer store.deinit();
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
 
     try store.setBalance(alice, 100);
     try store.setNonce(alice, 2);
@@ -450,7 +450,7 @@ test "disk state store commits real changes only and reports their pre-images" {
     defer env.deinit();
     var store = DiskStateStore.init(allocator, &env.db);
     defer store.deinit();
-    const bob = primitives.Address{ .bytes = [_]u8{0xb0} ** 20 };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0xb0)) };
     try store.setBalance(bob, 7);
     try store.setCode(bob, "code");
     try store.setStorage(bob, 9, 99);

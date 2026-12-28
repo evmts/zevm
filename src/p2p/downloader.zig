@@ -14,6 +14,7 @@
 //! Import failures of our own (memory, storage) pause following; they are
 //! never charged to a peer.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const eth68 = @import("eth68.zig");
 const chain = @import("chain.zig");
 const sync_scheduler = @import("sync_scheduler.zig");
@@ -53,10 +54,10 @@ pub const Downloader = struct {
     rt: *runtime_mod.NodeRuntime,
     net: Net,
     sched: sync_scheduler.Scheduler,
-    inbox_mutex: std.Thread.Mutex = .{},
-    inbox: std.ArrayListUnmanaged(Event) = .empty,
+    inbox_mutex: native_io.Mutex = .{},
+    inbox: std.ArrayList(Event) = .empty,
     /// Best known peer head, published for other threads.
-    best_mutex: std.Thread.Mutex = .{},
+    best_mutex: native_io.Mutex = .{},
     best: ?Head = null,
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     blocks_imported: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -149,29 +150,29 @@ pub const Downloader = struct {
     // ---- coordinator thread ----
 
     fn loop(self: *Downloader) void {
-        var actions = std.ArrayListUnmanaged(sync_scheduler.Action).empty;
+        var actions = std.ArrayList(sync_scheduler.Action).empty;
         defer actions.deinit(self.allocator);
         while (!self.stop_requested.load(.seq_cst)) {
             actions.clearRetainingCapacity();
-            const now = std.time.milliTimestamp();
+            const now = native_io.milliTimestamp();
             const busy = self.round(now, &actions) catch |err| blk: {
                 log.warn(.p2p, "downloader_round_failed error={s}", .{@errorName(err)});
                 break :blk false;
             };
             self.execute(actions.items);
             self.publish();
-            if (!busy) std.Thread.sleep(if (self.sched.isSyncing()) syncing_sleep_ns else idle_sleep_ns);
+            if (!busy) native_io.sleep(if (self.sched.isSyncing()) syncing_sleep_ns else idle_sleep_ns);
         }
     }
 
-    fn round(self: *Downloader, now: i64, actions: *std.ArrayListUnmanaged(sync_scheduler.Action)) !bool {
+    fn round(self: *Downloader, now: i64, actions: *std.ArrayList(sync_scheduler.Action)) !bool {
         const drained = try self.drain(now, actions);
         try self.sched.poll(now, actions);
         const imported = try self.importReady(now, actions);
         return drained or imported or actions.items.len > 0;
     }
 
-    fn drain(self: *Downloader, now: i64, actions: *std.ArrayListUnmanaged(sync_scheduler.Action)) !bool {
+    fn drain(self: *Downloader, now: i64, actions: *std.ArrayList(sync_scheduler.Action)) !bool {
         var events = blk: {
             self.inbox_mutex.lock();
             defer self.inbox_mutex.unlock();
@@ -199,7 +200,7 @@ pub const Downloader = struct {
         kind: ResponseKind,
         data: []const u8,
         now: i64,
-        actions: *std.ArrayListUnmanaged(sync_scheduler.Action),
+        actions: *std.ArrayList(sync_scheduler.Action),
     ) !void {
         switch (kind) {
             .headers => {
@@ -286,7 +287,7 @@ pub const Downloader = struct {
         self.best = best;
     }
 
-    fn importReady(self: *Downloader, now: i64, actions: *std.ArrayListUnmanaged(sync_scheduler.Action)) !bool {
+    fn importReady(self: *Downloader, now: i64, actions: *std.ArrayList(sync_scheduler.Action)) !bool {
         var count: usize = 0;
         while (count < max_imports_per_round and !self.stop_requested.load(.seq_cst)) : (count += 1) {
             const item = self.sched.nextImport() orelse break;

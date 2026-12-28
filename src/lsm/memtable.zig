@@ -306,7 +306,7 @@ test "batch linking matches sequential links at intermediate snapshot sequences"
     for ([_]usize{ 512, 1, 31, 32, 33, 512, 128, 256 }) |size| {
         for (nodes[0..size]) |*node| {
             seq += 1;
-            var key = [_]u8{0} ** 12;
+            var key = @as([12]u8, @splat(0));
             std.mem.writeInt(u32, key[8..12], prng.random().intRangeLessThan(u32, 0, 300), .big);
             const len: usize = if (seq % 7 == 0) @intCast(seq % 12) else key.len;
             const value: ?[]const u8 = if (seq % 5 == 0) null else std.mem.asBytes(&seq);

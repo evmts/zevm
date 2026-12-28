@@ -7,7 +7,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/compaction.zig:38 (isMove)
+;; --- src/lsm/compaction.zig:39 (isMove)
 ;;   |     pub fn isMove(self: Plan) bool {
 ;;   |         return self.upper.len == 1 and self.lower.len == 0 and self.upper[0].footer.deletions == 0;
 ;;   |     }

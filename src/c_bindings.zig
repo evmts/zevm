@@ -271,9 +271,9 @@ fn classifySyncError(err: anyerror) c_int {
 }
 
 fn isConsensusVerifierError(err: anyerror) bool {
-    const verifier_errors = @typeInfo(consensus_verifier.ConsensusVerifierError).error_set.?;
+    const verifier_errors = @typeInfo(consensus_verifier.ConsensusVerifierError).error_set.error_names.?;
     inline for (verifier_errors) |verifier_error| {
-        if (err == @field(consensus_verifier.ConsensusVerifierError, verifier_error.name)) return true;
+        if (err == @field(consensus_verifier.ConsensusVerifierError, verifier_error)) return true;
     }
     return false;
 }
@@ -648,13 +648,13 @@ test "failed advances report staleness and preserve synced status and checkpoint
     handle.initial_done = true;
     handle.engine.has_verified_store = true;
     handle.engine.status = .synced;
-    handle.engine.last_checkpoint = [_]u8{0xa5} ** CHECKPOINT_LEN;
+    handle.engine.last_checkpoint = @as([CHECKPOINT_LEN]u8, @splat(0xa5));
     handle.engine.store.optimistic_header.beacon.slot = 123;
 
     for (0..2) |_| try std.testing.expectEqual(ZEVM_ERR_NETWORK, zevm_light_sync_step(ptr));
     try std.testing.expectEqual(ZEVM_STATUS_SYNCED, zevm_light_status(ptr));
     const detail = std.mem.span(zevm_light_last_error(ptr).?);
-    try std.testing.expect(std.mem.indexOf(u8, detail, "consecutive failures 2, last verified optimistic slot 123") != null);
+    try std.testing.expect(std.mem.find(u8, detail, "consecutive failures 2, last verified optimistic slot 123") != null);
     var checkpoint: [CHECKPOINT_LEN]u8 = undefined;
     try std.testing.expectEqual(ZEVM_OK, zevm_light_get_checkpoint(ptr, &checkpoint));
     try std.testing.expectEqual(handle.engine.last_checkpoint.?, checkpoint);
@@ -672,7 +672,7 @@ test "zevm_light_init rejects empty URLs and accepts hoodi" {
 }
 
 test "zevm_light_init_ex stores the custom checkpoint and strict age flag" {
-    const custom = [_]u8{0x7c} ** CHECKPOINT_LEN;
+    const custom = @as([CHECKPOINT_LEN]u8, @splat(0x7c));
     const opaque_handle = zevm_light_init_ex(ZEVM_NETWORK_SEPOLIA, "http://127.0.0.1:1", "http://127.0.0.1:1", &custom, 1) orelse
         return error.TestUnexpectedResult;
     defer zevm_light_shutdown(opaque_handle);
@@ -713,7 +713,7 @@ test "reads reject a null out_len or null out_buf with nonzero len before any ne
 }
 
 test "zevm_light_init_ex rejects an all-zero custom checkpoint" {
-    const zero = [_]u8{0} ** CHECKPOINT_LEN;
+    const zero = @as([CHECKPOINT_LEN]u8, @splat(0));
     try std.testing.expect(zevm_light_init_ex(ZEVM_NETWORK_MAINNET, "http://127.0.0.1:1", "http://127.0.0.1:1", &zero, 0) == null);
 
     var one_set = zero;
@@ -754,7 +754,7 @@ test "setError truncates long messages with prefix and ellipsis" {
     defer zevm_light_shutdown(opaque_handle);
     const handle = handleFromOpaque(opaque_handle).?;
 
-    const long_msg = "x" ** 700;
+    const long_msg = (&@as([700]u8, @splat("x"[0])));
     setError(handle, "prefix:{s}", .{long_msg});
     const out = std.mem.span(zevm_light_last_error(opaque_handle).?);
     try std.testing.expectEqual(MAX_ERROR_LEN - 1, out.len);

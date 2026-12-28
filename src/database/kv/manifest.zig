@@ -5,6 +5,7 @@
 //! ids ordered oldest first. It is written to a temp file, fsynced and renamed,
 //! so a crash leaves either the previous or the next table set, never a mix.
 const std = @import("std");
+const native_io = @import("../../platform/native/io.zig");
 const wal = @import("../wal.zig");
 const durable = @import("durable.zig");
 
@@ -26,7 +27,7 @@ pub const Manifest = struct {
 };
 
 pub fn encode(allocator: std.mem.Allocator, out: *std.ArrayList(u8), manifest: Manifest) !void {
-    var payload = std.ArrayList(u8){};
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
     try payload.ensureUnusedCapacity(allocator, 24 + manifest.tables.len * 8);
     var word: [8]u8 = undefined;
@@ -64,8 +65,8 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Manifest {
 }
 
 /// Returns an empty manifest when the file does not exist (a fresh store).
-pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
-    const bytes = dir.readFileAlloc(allocator, file_name, max_bytes) catch |err| switch (err) {
+pub fn read(allocator: std.mem.Allocator, dir: std.Io.Dir) !Manifest {
+    const bytes = dir.readFileAlloc(native_io.handle(), file_name, allocator, .limited(max_bytes + 1)) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
@@ -73,17 +74,17 @@ pub fn read(allocator: std.mem.Allocator, dir: std.fs.Dir) !Manifest {
     return decode(allocator, bytes);
 }
 
-pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.fs.Dir, manifest: Manifest, full_sync: bool) !void {
-    var bytes = std.ArrayList(u8){};
+pub fn writeAtomic(allocator: std.mem.Allocator, dir: std.Io.Dir, manifest: Manifest, full_sync: bool) !void {
+    var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(allocator);
     try encode(allocator, &bytes, manifest);
     {
-        const tmp = try dir.createFile(tmp_name, .{ .truncate = true });
-        defer tmp.close();
-        try tmp.writeAll(bytes.items);
+        const tmp = try dir.createFile(native_io.handle(), tmp_name, .{ .truncate = true });
+        defer tmp.close(native_io.handle());
+        try tmp.writeStreamingAll(native_io.handle(), bytes.items);
         try durable.syncFile(tmp, full_sync);
     }
-    try dir.rename(tmp_name, file_name);
+    try dir.rename(tmp_name, dir, file_name, native_io.handle());
     try durable.syncDir(dir);
 }
 
@@ -103,6 +104,6 @@ test "manifest roundtrip and corruption detection" {
     try std.testing.expectEqual(@as(u64, 77), loaded.flushed_seq);
     try std.testing.expectEqualSlices(u64, &ids, loaded.tables);
 
-    try tmp.dir.writeFile(.{ .sub_path = file_name, .data = "garbage" });
+    try tmp.dir.writeFile(native_io.handle(), .{ .sub_path = file_name, .data = "garbage" });
     try std.testing.expectError(error.CorruptKvManifest, read(allocator, tmp.dir));
 }

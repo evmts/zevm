@@ -58,7 +58,7 @@ const System = struct {
     a: std.mem.Allocator,
     patterns: []const Pattern,
     tree: layer_tree.LayerTree,
-    live: std.ArrayListUnmanaged(Node) = .empty,
+    live: std.ArrayList(Node) = .empty,
     root: Node,
     next_id: u8 = 1,
 
@@ -83,7 +83,7 @@ const System = struct {
                 const flushed = try self.tree.collectChain(self.a, blockHash(node.id));
                 try require(chain.len == flushed.len);
                 for (chain, flushed) |want, layer| try require(layer.block_hash[0] == want.id);
-                var kept = std.ArrayListUnmanaged(Node).empty;
+                var kept = std.ArrayList(Node).empty;
                 for (self.live.items) |item| {
                     const above = for (try self.path(item)) |step| {
                         if (step.parent == node.id) break true;
@@ -108,7 +108,7 @@ const System = struct {
         const parent = if (parent_index) |i| self.live.items[i] else self.root;
         var used: [max_live]bool = @splat(false);
         for (self.live.items) |node| used[node.slot] = true;
-        const slot = std.mem.indexOfScalar(bool, &used, false).?;
+        const slot = std.mem.findScalar(bool, &used, false).?;
         const id = self.next_id;
         const hash = blockHash(id);
         const world = try self.a.dupe(u8, parent.world);
@@ -142,7 +142,7 @@ const System = struct {
 
     /// Blocks above the persisted one up to `tip`, oldest first.
     fn path(self: *const System, tip: Node) ![]Node {
-        var out = std.ArrayListUnmanaged(Node).empty;
+        var out = std.ArrayList(Node).empty;
         var id = tip.id;
         while (id != self.root.id) {
             const node = for (self.live.items) |node| {
@@ -160,7 +160,7 @@ const System = struct {
 
     /// Canonical text of the forest above `id`. Isomorphic forests encode equally.
     fn encode(self: *const System, id: u8, tip: ?u8) std.mem.Allocator.Error![]const u8 {
-        var parts = std.ArrayListUnmanaged([]const u8).empty;
+        var parts = std.ArrayList([]const u8).empty;
         for (self.live.items) |node| {
             if (node.parent == id) try parts.append(self.a, try self.encode(node.id, tip));
         }
@@ -266,7 +266,7 @@ const System = struct {
 };
 /// Every assignment of writes to slots that touches one or two layers.
 fn makePatterns(a: std.mem.Allocator) ![]Pattern {
-    var list = std.ArrayListUnmanaged(Pattern).empty;
+    var list = std.ArrayList(Pattern).empty;
     const writes = std.enums.values(Write)[1..];
     for (0..max_live) |i| for (writes) |first| {
         var pattern: Pattern = @splat(.none);
@@ -297,7 +297,7 @@ test "LayerTree refines the block state model in every reachable state" {
     defer scratch.deinit();
     const a = arena.allocator();
     const patterns = try makePatterns(a);
-    var states = std.ArrayListUnmanaged(State).empty;
+    var states = std.ArrayList(State).empty;
     var seen = std.StringHashMapUnmanaged(void).empty;
     var forests = std.StringHashMapUnmanaged(void).empty;
     var sizes: [max_live + 1]usize = @splat(0);

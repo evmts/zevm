@@ -191,7 +191,7 @@ fn mul(a: u64, b: u64) Error!u64 {
 const testing = std.testing;
 
 fn testAddress(byte: u8) Address {
-    return .{ .bytes = [_]u8{0} ** 19 ++ [_]u8{byte} };
+    return .{ .bytes = @as([19]u8, @splat(0)) ++ [_]u8{byte} };
 }
 
 test "Amsterdam prices the base, calldata, access list and authorizations" {

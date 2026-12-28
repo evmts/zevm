@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const eof = @import("../eof.zig");
 const difficulty = @import("../difficulty.zig");
@@ -13,7 +14,7 @@ fn readU64(bytes: []const u8, offset: usize) u64 {
     if (offset + 8 <= bytes.len) {
         return std.mem.readInt(u64, bytes[offset..][0..8], .little);
     }
-    var buf = [_]u8{0} ** 8;
+    var buf = @as([8]u8, @splat(0));
     if (offset < bytes.len) {
         const n = bytes.len - offset;
         @memcpy(buf[0..n], bytes[offset..]);
@@ -150,7 +151,7 @@ fn fuzzResolveHardforkMonotonic(_: void, input: []const u8) !void {
 }
 
 fn fuzzSystemContractsFind(_: void, input: []const u8) !void {
-    var addr = primitives.Address{ .bytes = [_]u8{0} ** 20 };
+    var addr = primitives.Address{ .bytes = @as([20]u8, @splat(0)) };
     const n = @min(input.len, 20);
     @memcpy(addr.bytes[0..n], input[0..n]);
 
@@ -234,7 +235,7 @@ fn fuzzContractsStateful(_: void, input: []const u8) !void {
         const code = input[cursor + 3 ..][0..len];
         cursor += 3 + len;
 
-        const key: primitives.Hash.Hash = [_]u8{key_byte} ** 32;
+        const key: primitives.Hash.Hash = @as([32]u8, @splat(key_byte));
         if (op == 0) {
             try contracts.put(allocator, key, code);
             const got = contracts.get(key) orelse return error.TestUnexpectedResult;
@@ -247,7 +248,7 @@ fn fuzzContractsStateful(_: void, input: []const u8) !void {
 }
 
 test "fuzz: eof.validateContainer runtime" {
-    try std.testing.fuzz({}, fuzzEofRuntime, .{
+    try byte_input.fuzz({}, fuzzEofRuntime, .{
         .corpus = &.{
             "",
             &.{ 0xef, 0x00, 0x01, 0x01, 0x00, 0x04, 0x02, 0x00, 0x01, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00 },
@@ -256,66 +257,66 @@ test "fuzz: eof.validateContainer runtime" {
 }
 
 test "fuzz: eof.validateContainer initcode" {
-    try std.testing.fuzz({}, fuzzEofInitcode, .{
+    try byte_input.fuzz({}, fuzzEofInitcode, .{
         .corpus = &.{ "", &.{ 0xef, 0x00, 0x01 } },
     });
 }
 
 test "fuzz: eof.validateWithEip4750Nop" {
-    try std.testing.fuzz({}, fuzzEof4750Nop, .{
+    try byte_input.fuzz({}, fuzzEof4750Nop, .{
         .corpus = &.{ &.{0}, &.{ 1, 0xef, 0x00, 0x01 } },
     });
 }
 
 test "fuzz: difficulty.calcDifficulty invariants" {
-    const z34 = [_]u8{0} ** 34;
-    const m34 = [_]u8{8} ** 34;
-    try std.testing.fuzz({}, fuzzCalcDifficulty, .{
+    const z34 = @as([34]u8, @splat(0));
+    const m34 = @as([34]u8, @splat(8));
+    try byte_input.fuzz({}, fuzzCalcDifficulty, .{
         .corpus = &.{ &z34, &m34 },
     });
 }
 
 test "fuzz: difficulty.forkFromName arbitrary UTF-8" {
-    try std.testing.fuzz({}, fuzzForkFromName, .{
+    try byte_input.fuzz({}, fuzzForkFromName, .{
         .corpus = &.{ "Frontier", "Homestead", "London", "Merge", "Paris", "" },
     });
 }
 
 test "fuzz: hardfork_schedule.BlobSchedule.init invariants" {
-    const z64 = [_]u8{0} ** 64;
-    try std.testing.fuzz({}, fuzzBlobScheduleInit, .{
+    const z64 = @as([64]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzBlobScheduleInit, .{
         .corpus = &.{ "", &z64 },
     });
 }
 
 test "fuzz: hardfork_schedule.resolveHardfork monotonicity" {
-    const z32 = [_]u8{0} ** 32;
-    try std.testing.fuzz({}, fuzzResolveHardforkMonotonic, .{
+    const z32 = @as([32]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzResolveHardforkMonotonic, .{
         .corpus = &.{&z32},
     });
 }
 
 test "fuzz: system_contracts.find lookup" {
-    try std.testing.fuzz({}, fuzzSystemContractsFind, .{
+    try byte_input.fuzz({}, fuzzSystemContractsFind, .{
         .corpus = &.{ "", &system_contracts.BEACON_ROOTS_ADDRESS.bytes },
     });
 }
 
 test "fuzz: precompile_compat.execute ecrecover" {
-    const z136 = [_]u8{0} ** 136;
-    try std.testing.fuzz({}, fuzzPrecompileEcrecover, .{
+    const z136 = @as([136]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzPrecompileEcrecover, .{
         .corpus = &.{ "", &z136 },
     });
 }
 
 test "fuzz: database.Accounts stateful put/get/remove" {
-    try std.testing.fuzz({}, fuzzAccountsStateful, .{
+    try byte_input.fuzz({}, fuzzAccountsStateful, .{
         .corpus = &.{&.{ 0, 1, 5, 2, 1, 0, 1, 1, 0 }},
     });
 }
 
 test "fuzz: database.Contracts stateful put/overwrite/remove" {
-    try std.testing.fuzz({}, fuzzContractsStateful, .{
+    try byte_input.fuzz({}, fuzzContractsStateful, .{
         .corpus = &.{&.{ 0, 1, 2, 0x60, 0x00, 1, 1, 0 }},
     });
 }
@@ -331,9 +332,9 @@ fn fuzzLogRedactUrl(_: void, input: []const u8) !void {
     const redacted = log.redactUrl(&out, input);
     try std.testing.expect(redacted.len > 0);
     if (!std.mem.eql(u8, redacted, "<redacted>")) {
-        try std.testing.expect(std.mem.indexOfScalar(u8, redacted, '@') == null);
-        try std.testing.expect(std.mem.indexOfScalar(u8, redacted, '?') == null);
-        try std.testing.expect(std.mem.indexOfScalar(u8, redacted, '#') == null);
+        try std.testing.expect(std.mem.findScalar(u8, redacted, '@') == null);
+        try std.testing.expect(std.mem.findScalar(u8, redacted, '?') == null);
+        try std.testing.expect(std.mem.findScalar(u8, redacted, '#') == null);
     }
 }
 
@@ -434,68 +435,68 @@ fn fuzzValidateForkOrder(_: void, input: []const u8) !void {
 }
 
 test "fuzz: log.parseLevel arbitrary text" {
-    try std.testing.fuzz({}, fuzzLogParseLevel, .{
+    try byte_input.fuzz({}, fuzzLogParseLevel, .{
         .corpus = &.{ "debug", "info", "warn", "err", "error", "warning", "INVALID", "" },
     });
 }
 
 test "fuzz: log.redactUrl strips credentials and query paths" {
-    try std.testing.fuzz({}, fuzzLogRedactUrl, .{
+    try byte_input.fuzz({}, fuzzLogRedactUrl, .{
         .corpus = &.{ "https://user:secret@rpc.example.com:8545/v2/api_key?token=123", "not-a-url", "" },
     });
 }
 
 test "fuzz: log.sanitizeRpcMethod prevents log injection" {
-    try std.testing.fuzz({}, fuzzLogSanitizeRpcMethod, .{
+    try byte_input.fuzz({}, fuzzLogSanitizeRpcMethod, .{
         .corpus = &.{ "eth_chainId", "debug_traceCall", "eth_call\nforged=1", "" },
     });
 }
 
 test "fuzz: blob_fee.fakeExponential monotonicity and zero-denom saturation" {
-    const z32 = [_]u8{0} ** 32;
-    try std.testing.fuzz({}, fuzzBlobFakeExpMono, .{
+    const z32 = @as([32]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzBlobFakeExpMono, .{
         .corpus = &.{&z32},
     });
 }
 
 test "fuzz: blob_fee.calcBlobBaseFee zero fraction and monotonicity" {
-    const z24 = [_]u8{0} ** 24;
-    try std.testing.fuzz({}, fuzzBlobBaseFeeZeroAndMono, .{
+    const z24 = @as([24]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzBlobBaseFeeZeroAndMono, .{
         .corpus = &.{&z24},
     });
 }
 
 test "fuzz: blob_fee.isBlobReservePriceActive matches Lean reserve_equiv" {
-    const z16 = [_]u8{0} ** 16;
-    try std.testing.fuzz({}, fuzzBlobReserveEquiv, .{
+    const z16 = @as([16]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzBlobReserveEquiv, .{
         .corpus = &.{&z16},
     });
 }
 
 test "fuzz: blob_fee.calcExcessBlobGas matches Lean floor and pre-Cancun theorems" {
-    const z33 = [_]u8{0} ** 33;
-    try std.testing.fuzz({}, fuzzCalcExcessBlobGasInvariants, .{
+    const z33 = @as([33]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzCalcExcessBlobGasInvariants, .{
         .corpus = &.{&z33},
     });
 }
 
 test "fuzz: blob_fee.blobParamsForFork target <= max and positive fraction" {
-    const z9 = [_]u8{0} ** 9;
-    try std.testing.fuzz({}, fuzzMainnetBlobParamsInvariants, .{
+    const z9 = @as([9]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzMainnetBlobParamsInvariants, .{
         .corpus = &.{&z9},
     });
 }
 
 test "fuzz: hardfork_schedule.validateBlobConfig safety bounds" {
-    const z24 = [_]u8{0} ** 24;
-    try std.testing.fuzz({}, fuzzValidateBlobConfigBounds, .{
+    const z24 = @as([24]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzValidateBlobConfigBounds, .{
         .corpus = &.{&z24},
     });
 }
 
 test "fuzz: hardfork_schedule.validateForkOrder rejects out-of-order timestamps" {
-    const z16 = [_]u8{0} ** 16;
-    try std.testing.fuzz({}, fuzzValidateForkOrder, .{
+    const z16 = @as([16]u8, @splat(0));
+    try byte_input.fuzz({}, fuzzValidateForkOrder, .{
         .corpus = &.{&z16},
     });
 }

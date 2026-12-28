@@ -35,7 +35,7 @@ Non-normative summary of `docs/specs/prd.md` section 3.3:
 
 - phase-1 installation contract is source-first with pinned native dependency checkouts
 - canonical build commands are `bash tools/checkout-native.sh`, `zig build --fetch`, and `zig build`
-- minimum Zig version is `0.15.2`
+- minimum Zig version is `0.17.1`
 - the ZEVM-owned `.deps/` directory holds Voltaire and Guillotine Mini for `build.zig.zon` and full Guillotine for 64-bit native builds. `native-dependencies.json` pins all three to full commit IDs
 - reproducibility pin tuple is `(zevmGitRevision, voltaireGitRevision, guillotineGitRevision, guillotineMiniGitRevision, zigVersion)`
 - release metadata uses canonical `releaseIdentifier` naming: tag-based `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`; commit-based `^commit-[0-9a-f]{40}$`

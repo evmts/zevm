@@ -22,7 +22,7 @@ const SenderKey = struct {
 };
 
 fn makeSender(idx: u8) !SenderKey {
-    var key = [_]u8{0} ** 32;
+    var key = @as([32]u8, @splat(0));
     key[0] = 0x55;
     key[31] = idx + 1;
     const crypto = @import("crypto");
@@ -48,8 +48,8 @@ fn signLegacy(
         .value = value,
         .data = data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, sender.priv_key, 1);
     const raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
@@ -142,23 +142,23 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     try sm_seq.setCode(contract, &code);
     try sm_par.setCode(contract, &code);
 
-    var owned_raws = std.ArrayList([]u8){};
+    var owned_raws = std.ArrayList([]u8).empty;
     defer {
         for (owned_raws.items) |r| allocator.free(r);
         owned_raws.deinit(allocator);
     }
-    var inputs = std.ArrayList(parallel_exec.TxInput){};
+    var inputs = std.ArrayList(parallel_exec.TxInput).empty;
     defer {
         for (inputs.items) |*inp| inp.decoded.deinit(allocator);
         inputs.deinit(allocator);
     }
 
-    var nonces = [_]u64{0} ** 8;
-    var signed_hashes = std.ArrayList([32]u8){};
+    var nonces = @as([8]u64, @splat(0));
+    var signed_hashes = std.ArrayList([32]u8).empty;
     defer signed_hashes.deinit(allocator);
     // 1. 8 disjoint contract calls (slots 0..7)
     for (0..8) |i| {
-        var data = [_]u8{0} ** 64;
+        var data = @as([64]u8, @splat(0));
         data[31] = @intCast(i);
         const s = try signLegacy(allocator, senders[i], nonces[i], contract, 0, &data, 100_000, 2_000_000_000);
         nonces[i] += 1;
@@ -174,7 +174,7 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     }
     // 2. 4 conflicting contract calls all hitting slot 0 (including 1 revert!)
     for (0..4) |i| {
-        var data = [_]u8{0} ** 64;
+        var data = @as([64]u8, @splat(0));
         data[31] = 0;
         if (i == 2) data[63] = 1; // revert!
         const s = try signLegacy(allocator, senders[i], nonces[i], contract, 0, &data, 100_000, 2_000_000_000);
@@ -222,7 +222,7 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     // 5. Exercise the early force_serial return with a separate signed call.
     // It emits a log so the ordered path must set both contextual hashes.
     {
-        var data = [_]u8{0} ** 64;
+        var data = @as([64]u8, @splat(0));
         data[31] = 8;
         const s = try signLegacy(allocator, senders[0], nonces[0], contract, 0, &data, 100_000, 2_000_000_000);
         try owned_raws.append(allocator, s.raw);
@@ -240,7 +240,7 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     // and a second call to the same slot must still observe canonical order.
     nonces[0] += 1;
     try appendSignedTx(allocator, &owned_raws, &inputs, senders[4], &nonces[4], senders[0].address, 900, &.{}, 21_000);
-    var same_slot = [_]u8{0} ** 64;
+    var same_slot = @as([64]u8, @splat(0));
     same_slot[31] = 8;
     try appendSignedTx(allocator, &owned_raws, &inputs, senders[0], &nonces[0], contract, 0, &same_slot, 100_000);
     for (inputs.items[signed_hashes.items.len..]) |input| {
@@ -259,8 +259,8 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         .blob_base_fee = 1,
     };
     const cfg = parallel_exec.ParallelConfig{
-        .block_hash = [_]u8{0xab} ** 32,
-        .parent_hash = [_]u8{0xaa} ** 32,
+        .block_hash = @as([32]u8, @splat(0xab)),
+        .parent_hash = @as([32]u8, @splat(0xaa)),
         .block_number = 10,
         .block_gas_limit = 30_000_000,
         .max_block_blob_gas = null,
@@ -275,7 +275,7 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
         .force_parallel = true,
     };
 
-    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
     defer {
         for (seq_receipts.items) |r| r.deinit(allocator);
         seq_receipts.deinit(allocator);
@@ -295,7 +295,7 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
     var adapter = host_adapter.HostAdapter{ .state = &sm_par };
     var touched = std.AutoHashMap(primitives.Address, void).init(allocator);
     defer touched.deinit();
-    var par_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var par_receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
     defer {
         for (par_receipts.items) |r| r.deinit(allocator);
         par_receipts.deinit(allocator);
@@ -350,7 +350,7 @@ test "parallel_exec matches sequential execution bit-for-bit on disjoint, confli
 }
 
 fn makeBlockHash(tag: u8, block_num: u64) [32]u8 {
-    var h = [_]u8{tag} ** 32;
+    var h = @as([32]u8, @splat(tag));
     std.mem.writeInt(u64, h[24..32], block_num, .big);
     return h;
 }
@@ -437,13 +437,13 @@ fn buildFlatBlockInputs(
     inputs: *std.ArrayList(parallel_exec.TxInput),
 ) !void {
     for (0..8) |i| {
-        var data = [_]u8{0} ** 64;
+        var data = @as([64]u8, @splat(0));
         data[31] = @intCast((i + round) % 8);
         const target = if ((i + round) % 2 == 0) contract_a else contract_b;
         try appendSignedTx(allocator, owned_raws, inputs, senders[i], &nonces[i], target, 0, &data, 250_000);
     }
     for (0..4) |i| {
-        var data = [_]u8{0} ** 64;
+        var data = @as([64]u8, @splat(0));
         data[31] = @intCast(round % 4);
         if (i == 2) data[63] = 1;
         const target = if (round % 2 == 0) contract_b else contract_a;
@@ -498,7 +498,7 @@ fn verifyFlatBlockParity(
         .force_parallel = true,
     };
 
-    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
     defer {
         for (seq_receipts.items) |r| r.deinit(allocator);
         seq_receipts.deinit(allocator);
@@ -507,7 +507,7 @@ fn verifyFlatBlockParity(
     const seq_root = try commitFlatBlock(node_seq, sm_seq, block_num, parent_hash, block_hash);
 
     var adapter = host_adapter.HostAdapter{ .state = sm_par };
-    var par_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var par_receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
     defer {
         for (par_receipts.items) |r| r.deinit(allocator);
         par_receipts.deinit(allocator);
@@ -606,16 +606,16 @@ test "parallel_exec across multiple cold FlatDb blocks matches sequential roots 
     var par_reusable = evm_backend.ReusableEvm.init(allocator);
     defer par_reusable.deinit();
 
-    var nonces = [_]u64{0} ** 8;
+    var nonces = @as([8]u64, @splat(0));
     var parent_hash = genesis_hash;
     for (1..5) |block_num| {
         const block_hash = makeBlockHash(0x22, block_num);
-        var owned_raws = std.ArrayList([]u8){};
+        var owned_raws = std.ArrayList([]u8).empty;
         defer {
             for (owned_raws.items) |r| allocator.free(r);
             owned_raws.deinit(allocator);
         }
-        var inputs = std.ArrayList(parallel_exec.TxInput){};
+        var inputs = std.ArrayList(parallel_exec.TxInput).empty;
         defer {
             for (inputs.items) |*inp| inp.decoded.deinit(allocator);
             inputs.deinit(allocator);
@@ -681,17 +681,17 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
         try sm.setCode(contract, &code);
     }
 
-    var owned_raws = std.ArrayList([]u8){};
+    var owned_raws = std.ArrayList([]u8).empty;
     defer {
         for (owned_raws.items) |raw| allocator.free(raw);
         owned_raws.deinit(allocator);
     }
-    var inputs = std.ArrayList(parallel_exec.TxInput){};
+    var inputs = std.ArrayList(parallel_exec.TxInput).empty;
     defer {
         for (inputs.items) |*input| input.decoded.deinit(allocator);
         inputs.deinit(allocator);
     }
-    var nonces = [_]u64{0} ** 8;
+    var nonces = @as([8]u64, @splat(0));
     for (senders, 0..) |sender, i| {
         try appendSignedTx(allocator, &owned_raws, &inputs, sender, &nonces[i], contract, 0, &.{}, 200_000);
         const to = primitives.Address.fromU256(0xE0A00 + i);
@@ -699,8 +699,8 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
     }
 
     const cfg = parallel_exec.ParallelConfig{
-        .block_hash = [_]u8{0xcd} ** 32,
-        .parent_hash = [_]u8{0xcc} ** 32,
+        .block_hash = @as([32]u8, @splat(0xcd)),
+        .parent_hash = @as([32]u8, @splat(0xcc)),
         .block_number = 11,
         .block_gas_limit = 30_000_000,
         .max_block_blob_gas = null,
@@ -725,7 +725,7 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
         .force_parallel = true,
     };
 
-    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
     defer {
         for (seq_receipts.items) |r| r.deinit(allocator);
         seq_receipts.deinit(allocator);
@@ -742,7 +742,7 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
     var par_cfg = cfg;
     par_cfg.reusable_evm = &par_reusable;
     var adapter = host_adapter.HostAdapter{ .state = &sm_par };
-    var par_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    var par_receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
     defer {
         for (par_receipts.items) |r| r.deinit(allocator);
         par_receipts.deinit(allocator);

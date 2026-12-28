@@ -9,7 +9,7 @@ const kv_mod = @import("../platform/kv.zig");
 
 pub const BlockPointer = struct {
     number: u64 = 0,
-    hash: [32]u8 = [_]u8{0} ** 32,
+    hash: [32]u8 = @as([32]u8, @splat(0)),
 };
 
 pub const TxLocation = struct {
@@ -24,7 +24,7 @@ pub const BlockBundle = struct {
     /// A header-only backfill must leave already downloaded payloads intact.
     body_rlp: ?[]const u8,
     receipts_bytes: ?[]const u8,
-    logs_bloom: [256]u8 = [_]u8{0} ** 256,
+    logs_bloom: [256]u8 = @as([256]u8, @splat(0)),
     total_difficulty: u256 = 0,
     tx_hashes: []const [32]u8 = &.{},
     canonical: bool = true,
@@ -35,7 +35,7 @@ pub const BlockBundle = struct {
 pub const CanonicalBlockMeta = struct {
     number: u64,
     hash: [32]u8,
-    logs_bloom: [256]u8 = [_]u8{0} ** 256,
+    logs_bloom: [256]u8 = @as([256]u8, @splat(0)),
     tx_hashes: []const [32]u8 = &.{},
 };
 
@@ -49,7 +49,7 @@ pub const DiskChainStore = struct {
     head: ?BlockPointer = null,
     safe: ?BlockPointer = null,
     finalized: ?BlockPointer = null,
-    scratch: std.ArrayList(u8) = .{},
+    scratch: std.ArrayList(u8) = .empty,
 
     pub fn open(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !DiskChainStore {
         var self = DiskChainStore{ .allocator = allocator, .kv = kv };
@@ -92,7 +92,7 @@ pub const DiskChainStore = struct {
         // addition to the supplied metadata and one location per transaction.
         const tx_count = if (bundle.canonical) bundle.tx_hashes.len else 0;
         const cap = extra_ops.len + 5 + if (bundle.canonical) 3 + tx_count else 0;
-        var ops = try std.ArrayListUnmanaged(kv_mod.Op).initCapacity(self.allocator, cap);
+        var ops = try std.ArrayList(kv_mod.Op).initCapacity(self.allocator, cap);
         defer ops.deinit(self.allocator);
         const tx_locs = try self.allocator.alloc([12]u8, tx_count);
         defer self.allocator.free(tx_locs);
@@ -196,7 +196,7 @@ pub const DiskChainStore = struct {
         else
             0;
         const estimated_ops = disconnected_tx_hashes.len + orphan_count * 2 + new_canonical.len * 2 + total_tx_puts + 3;
-        var ops = try std.ArrayListUnmanaged(kv_mod.Op).initCapacity(arena, estimated_ops);
+        var ops = try std.ArrayList(kv_mod.Op).initCapacity(arena, estimated_ops);
         const loc_buf = try arena.alloc([12]u8, total_tx_puts);
         var loc_cursor: usize = 0;
 
@@ -499,9 +499,9 @@ test "DiskChainStore persists blocks, tx index, blooms, and forkchoice with O(1)
     var store = try DiskChainStore.open(allocator, mem.backend());
     defer store.deinit();
 
-    const h1 = [_]u8{0x11} ** 32;
-    const tx0 = [_]u8{0xaa} ** 32;
-    var bloom = [_]u8{0} ** 256;
+    const h1 = @as([32]u8, @splat(0x11));
+    const tx0 = @as([32]u8, @splat(0xaa));
+    var bloom = @as([256]u8, @splat(0));
     bloom[42] = 0x80;
 
     try store.putBlock(.{
@@ -515,7 +515,7 @@ test "DiskChainStore persists blocks, tx index, blooms, and forkchoice with O(1)
         .tx_hashes = &.{tx0},
         .canonical = true,
     }, true);
-    try store.setForkchoice(.{ .number = 1, .hash = h1 }, .{ .number = 1, .hash = h1 }, .{ .number = 0, .hash = [_]u8{0} ** 32 }, true);
+    try store.setForkchoice(.{ .number = 1, .hash = h1 }, .{ .number = 1, .hash = h1 }, .{ .number = 0, .hash = @as([32]u8, @splat(0)) }, true);
 
     var reopened = try DiskChainStore.open(allocator, mem.backend());
     defer reopened.deinit();
@@ -528,7 +528,7 @@ test "DiskChainStore persists blocks, tx index, blooms, and forkchoice with O(1)
     try std.testing.expectEqual(@as(u32, 0), loc.tx_index);
     try std.testing.expectEqual(@as(u8, 0x80), (try reopened.getLogBloom(1)).?[42]);
 
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try std.testing.expect(try reopened.getBody(1, h1, &buf, allocator));
     try std.testing.expectEqualStrings("body-1", buf.items);
@@ -542,16 +542,16 @@ test "DiskChainStore promoteCanonicalChain handles extensions, reorgs, tx_index 
     var store = try DiskChainStore.open(allocator, mem.backend());
     defer store.deinit();
 
-    const h1 = [_]u8{0x01} ** 32;
-    const h2a = [_]u8{0x2a} ** 32;
-    const h3a = [_]u8{0x3a} ** 32;
-    const h2b = [_]u8{0x2b} ** 32;
-    const tx_old2 = [_]u8{0xa2} ** 32;
-    const tx_old3 = [_]u8{0xa3} ** 32;
-    const tx_new2 = [_]u8{0xb2} ** 32;
-    var bloom_a = [_]u8{0} ** 256;
+    const h1 = @as([32]u8, @splat(0x01));
+    const h2a = @as([32]u8, @splat(0x2a));
+    const h3a = @as([32]u8, @splat(0x3a));
+    const h2b = @as([32]u8, @splat(0x2b));
+    const tx_old2 = @as([32]u8, @splat(0xa2));
+    const tx_old3 = @as([32]u8, @splat(0xa3));
+    const tx_new2 = @as([32]u8, @splat(0xb2));
+    var bloom_a = @as([256]u8, @splat(0));
     bloom_a[1] = 0x11;
-    var bloom_b = [_]u8{0} ** 256;
+    var bloom_b = @as([256]u8, @splat(0));
     bloom_b[1] = 0x22;
 
     try store.putBlock(.{
@@ -620,7 +620,7 @@ test "DiskChainStore promoteCanonicalChain handles extensions, reorgs, tx_index 
     try std.testing.expect((try reopened.getTxLocation(tx_old3)) == null);
     try std.testing.expectEqual(@as(u64, 2), (try reopened.getTxLocation(tx_new2)).?.block_number);
 
-    var hdr = std.ArrayList(u8){};
+    var hdr: std.ArrayList(u8) = .empty;
     defer hdr.deinit(allocator);
     const got_hash = (try reopened.getCanonicalHeader(2, &hdr, allocator)).?;
     try std.testing.expectEqualSlices(u8, &h2b, &got_hash);
@@ -633,14 +633,14 @@ test "snap header keeps body and receipts unavailable until backfill" {
     defer mem.deinit();
     var store = try DiskChainStore.open(a, mem.backend());
     defer store.deinit();
-    const hash = [_]u8{1} ** 32;
+    const hash = @as([32]u8, @splat(1));
     const header = BlockBundle{
         .number = 1,
         .hash = hash,
         .header_rlp = "header",
         .body_rlp = null,
         .receipts_bytes = null,
-        .logs_bloom = [_]u8{7} ** 256,
+        .logs_bloom = @as([256]u8, @splat(7)),
     };
     try store.putBlock(header, false);
     var out: std.ArrayList(u8) = .empty;
@@ -666,8 +666,8 @@ test "sibling reorg clears disconnected safe pointer with no finalized fallback"
     defer mem.deinit();
     var store = try DiskChainStore.open(a, mem.backend());
     defer store.deinit();
-    const before = BlockPointer{ .number = 1, .hash = [_]u8{1} ** 32 };
-    const after = BlockPointer{ .number = 1, .hash = [_]u8{2} ** 32 };
+    const before = BlockPointer{ .number = 1, .hash = @as([32]u8, @splat(1)) };
+    const after = BlockPointer{ .number = 1, .hash = @as([32]u8, @splat(2)) };
     try store.setForkchoice(before, before, null, true);
     try store.promoteCanonicalChain(&.{.{ .number = 1, .hash = after.hash }}, &.{}, 1, after, null, null, true);
     try std.testing.expect(store.safe == null);

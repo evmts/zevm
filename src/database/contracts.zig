@@ -74,7 +74,7 @@ test "Contracts put, overwrite without leaks, get, and remove" {
     var contracts = Contracts.init();
     defer contracts.deinit(allocator);
 
-    var code_hash: primitives.Hash.Hash = [_]u8{0xab} ** 32;
+    var code_hash: primitives.Hash.Hash = @as([32]u8, @splat(0xab));
     try std.testing.expectEqual(@as(?[]const u8, null), contracts.get(code_hash));
 
     try contracts.put(allocator, code_hash, &[_]u8{ 0x60, 0x00, 0x60, 0x00, 0xf3 });

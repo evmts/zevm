@@ -120,7 +120,7 @@ pub fn decodeHello(allocator: std.mem.Allocator, data: []const u8) !RemoteHello 
 pub fn encodeDisconnect(allocator: std.mem.Allocator, reason: DisconnectReason) ![]u8 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
-    try rlp.appendUint(&body, allocator, @intFromEnum(reason));
+    try rlp.appendUint(&body, allocator, @backingInt(reason));
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try rlp.appendList(&out, allocator, body.items);
@@ -140,7 +140,7 @@ pub fn decodeDisconnect(data: []const u8) !DisconnectReason {
     };
     const reason = try reason_item.uint();
     if (reason > 0xff) return error.IntegerTooLarge;
-    return @enumFromInt(@as(u8, @intCast(reason)));
+    return @fromBackingInt(@as(u8, @intCast(reason)));
 }
 
 /// Encodes frame-data: `rlp(code) || data`. Caller owns the result.
@@ -170,7 +170,7 @@ test "p2p rlpx hello roundtrip" {
         .client_id = "zevm/v0.1.0",
         .capabilities = &caps,
         .listen_port = 30303,
-        .node_id = [_]u8{0xab} ** 64,
+        .node_id = @as([64]u8, @splat(0xab)),
     });
     defer allocator.free(encoded);
     var decoded = try decodeHello(allocator, encoded);

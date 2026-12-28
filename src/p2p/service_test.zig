@@ -1,6 +1,7 @@
 //! Live two-node loopback test: real TCP, RLPx, Hello, eth/68 Status, block
 //! sync and transaction gossip between two in-process `NodeRuntime`s.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const service_mod = @import("service.zig");
 const enode = @import("enode.zig");
@@ -17,7 +18,7 @@ fn rpc(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, body: []const
     dispatch_wiring.install(&handlers, rt);
     const response = (try pipeline.handleJsonRpcBytes(allocator, body, &handlers, .{})) orelse return error.NoResponse;
     defer allocator.free(response);
-    if (std.mem.indexOf(u8, response, "\"error\"") != null) {
+    if (std.mem.find(u8, response, "\"error\"") != null) {
         std.log.err("rpc failed {s}: {s}", .{ body, response });
         return error.RpcFailed;
     }
@@ -28,12 +29,12 @@ fn signedTransfer(allocator: std.mem.Allocator) ![]u8 {
         .nonce = 0,
         .gas_price = 10_000_000_000,
         .gas_limit = 21_000,
-        .to = primitives.Address{ .bytes = [_]u8{0xb0} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(0xb0)) },
         .value = 1234,
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const signed = try tx_encoding.signLegacyTransaction(allocator, tx, genesis.DEV_ACCOUNTS[1].private_key, 31337);
     return tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
@@ -65,7 +66,7 @@ fn waitFor(rt: *runtime_mod.NodeRuntime, head: u64, pool_len: usize, svc: *servi
     while (waited_ms < 15_000) : (waited_ms += 20) {
         const p = probe(rt);
         if (p.head >= head and p.pool_len >= pool_len and svc.peerCount() == 1) return;
-        std.Thread.sleep(20 * std.time.ns_per_ms);
+        native_io.sleep(20 * std.time.ns_per_ms);
     }
     return error.Timeout;
 }
@@ -150,7 +151,7 @@ test "p2p service two-node loopback sync and tx gossip" {
 
 test "p2p service parses bootnodes and persists the nodekey" {
     const allocator = std.testing.allocator;
-    const key_hex = "a" ** 128;
+    const key_hex = (&@as([128]u8, @splat("a"[0])));
     const list = try service_mod.parseBootnodes(
         allocator,
         "enode://" ++ key_hex ++ "@127.0.0.1:30303, enode://" ++ key_hex ++ "@10.0.0.2:30304?discport=30305",
@@ -161,7 +162,7 @@ test "p2p service parses bootnodes and persists the nodekey" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     const first = try service_mod.loadOrCreateNodeKey(allocator, path);
     const second = try service_mod.loadOrCreateNodeKey(allocator, path);

@@ -384,10 +384,10 @@ const Session = struct {
     }
 
     fn appendBlockResult(self: *Session, hash: [32]u8, trace: std.json.Value) !void {
-        var obj = std.json.ObjectMap.init(self.allocator);
-        errdefer obj.deinit();
+        var obj: std.json.ObjectMap = .empty;
+        errdefer obj.deinit(self.allocator);
         errdefer wiring.deinitOwnedJsonValue(self.allocator, trace);
-        try obj.ensureTotalCapacity(2);
+        try obj.ensureTotalCapacity(self.allocator, 2);
         const hash_key = try self.allocator.dupe(u8, "txHash");
         errdefer self.allocator.free(hash_key);
         const result_key = try self.allocator.dupe(u8, "result");

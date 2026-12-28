@@ -167,7 +167,7 @@ fn encodeBlock(
     block: primitives.Block.Block,
     requests_hash: ?[32]u8,
 ) ![]u8 {
-    var fields = std.ArrayList([]u8){};
+    var fields: std.ArrayList([]u8) = .empty;
     defer freeEncodedFields(allocator, &fields);
 
     try appendField(allocator, &fields, encodeHeader(allocator, &block.header, requests_hash));
@@ -371,7 +371,7 @@ fn encodeOmmers(
     allocator: std.mem.Allocator,
     ommers: []const primitives.BlockBody.UncleHeader,
 ) ![]u8 {
-    var fields = std.ArrayList([]u8){};
+    var fields: std.ArrayList([]u8) = .empty;
     defer freeEncodedFields(allocator, &fields);
 
     for (ommers) |ommer| {
@@ -402,7 +402,7 @@ fn encodeWithdrawals(
     allocator: std.mem.Allocator,
     withdrawals: []const primitives.BlockBody.Withdrawal,
 ) ![]u8 {
-    var fields = std.ArrayList([]u8){};
+    var fields: std.ArrayList([]u8) = .empty;
     defer freeEncodedFields(allocator, &fields);
 
     for (withdrawals) |withdrawal| {
@@ -416,7 +416,7 @@ fn encodeWithdrawal(
     allocator: std.mem.Allocator,
     withdrawal: primitives.BlockBody.Withdrawal,
 ) ![]u8 {
-    var fields = std.ArrayList([]u8){};
+    var fields: std.ArrayList([]u8) = .empty;
     defer freeEncodedFields(allocator, &fields);
 
     try appendField(allocator, &fields, primitives.Rlp.encode(allocator, withdrawal.index));
@@ -486,7 +486,7 @@ fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            object.deinit();
+            object.deinit(allocator);
         },
         else => {},
     }

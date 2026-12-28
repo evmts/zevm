@@ -6,7 +6,7 @@ const zevm_build_options = @import("zevm_build_options");
 pub const is_test = builtin.is_test;
 
 pub const std_options: std.Options = .{
-    .log_level = if (builtin.mode == .Debug) .debug else .info,
+    .log_level = if (builtin.mode == .debug) .debug else .info,
     .logFn = log_mod.logFn,
 };
 

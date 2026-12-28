@@ -32,7 +32,7 @@ jobs:
 
       - uses: mlugg/setup-zig@v2.2.1
         with:
-          version: "0.15.2"
+          version: "0.17.1"
 
       - name: Run Uphill (SHA-pinned)
         uses: wevm/uphill@f71fba4d199409cbc8bf00d713dab4b24d91b980

@@ -22,7 +22,7 @@
 ;;   |     if (!std.mem.eql(u8, filter[body_len..], &blocked_trailer)) return 0;
 ;;   |     return body_len / block_bytes;
 ;;   | }
-;; --- src/lsm/bloom.zig:95 (mayContainFast)
+;; --- src/lsm/bloom.zig:97 (mayContainFast)
 ;;   | pub inline fn mayContainFast(filter: []const u8, num_blocks: usize, hash: u64) bool {
 ;;   |     if (num_blocks != 0) {
 ;;   |         const off = blockIndex(num_blocks, hash) * block_bytes;
@@ -32,7 +32,7 @@
 ;;   |     }
 ;;   |     return mayContainLegacy(filter, hash);
 ;;   | }
-;; --- src/lsm/bloom.zig:105 (mayContainLegacy)
+;; --- src/lsm/bloom.zig:107 (mayContainLegacy)
 ;;   | fn mayContainLegacy(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
 ;;   |     var probes = LegacyProbes.init(filter, hash);
@@ -42,21 +42,21 @@
 ;;   |     }
 ;;   |     return true;
 ;;   | }
-;; --- src/lsm/bloom.zig:116 (mayContainHash)
+;; --- src/lsm/bloom.zig:118 (mayContainHash)
 ;;   | pub fn mayContainHash(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
 ;;   |     return mayContainFast(filter, blockedBlockCount(filter), hash);
 ;;   | }
-;; --- src/lsm/sstable.zig:89 (open)
-;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.fs.Dir, column: u8, id: u64) !*Table {
+;; --- src/lsm/sstable.zig:90 (open)
+;;   |     pub fn open(allocator: std.mem.Allocator, dir: std.Io.Dir, column: u8, id: u64) !*Table {
 ;;   |         var name: NameBuffer = undefined;
-;;   |         const file = dir.openFile(fileName(&name, id), .{}) catch |err|
+;;   |         const file = dir.openFile(native_io.handle(), fileName(&name, id), .{}) catch |err|
 ;;   |             return if (err == error.FileNotFound) error.Corrupt else err;
-;;   |         errdefer file.close();
-;;   |         const size = try file.getEndPos();
+;;   |         errdefer file.close(native_io.handle());
+;;   |         const size = try file.length(native_io.handle());
 ;;   |         const footer_at = std.math.sub(u64, size, Footer.disk_len) catch return error.Corrupt;
 ;;   |         var footer: Footer = undefined;
-;;   |         if (try file.preadAll(std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
+;;   |         if (try file.readPositionalAll(native_io.handle(), std.mem.asBytes(&footer), footer_at) != @sizeOf(Footer)) return error.Corrupt;
 ;;   |         if (!std.mem.eql(u8, &footer.magic, &magic)) return error.Corrupt;
 ;;   |         const tail_at = std.math.sub(u64, footer_at, footer.bounds_len) catch return error.Corrupt;
 ;;   |         const tail_len = std.math.cast(u32, size - tail_at - block.crc_len) orelse return error.Corrupt;
@@ -96,7 +96,7 @@
 ;;   |         std.debug.assert(block.order(self.min, self.max) != .gt);
 ;;   |         return self;
 ;;   |     }
-;; --- src/lsm/sstable.zig:197 (getCoveredPrefixed)
+;; --- src/lsm/sstable.zig:198 (getCoveredPrefixed)
 ;;   |     pub fn getCoveredPrefixed(
 ;;   |         self: *const Table,
 ;;   |         cache: *block_cache.BlockCache,

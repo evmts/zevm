@@ -40,7 +40,7 @@ pub const AccountRecord = struct {
 
 pub const PersistedMarker = struct {
     number: u64 = 0,
-    hash: [32]u8 = [_]u8{0} ** 32,
+    hash: [32]u8 = @as([32]u8, @splat(0)),
     state_root: [32]u8 = empty_trie_root,
 };
 
@@ -271,8 +271,8 @@ test "slim and full account RLP roundtrip and slot encoding" {
     const contract = AccountRecord{
         .nonce = 1,
         .balance = 0,
-        .storage_root = [_]u8{0xaa} ** 32,
-        .code_hash = [_]u8{0xbb} ** 32,
+        .storage_root = @as([32]u8, @splat(0xaa)),
+        .code_hash = @as([32]u8, @splat(0xbb)),
     };
     try std.testing.expect((try decodeAccount(encodeSlimAccount(&buf_slim, contract))).eql(contract));
 
@@ -282,8 +282,8 @@ test "slim and full account RLP roundtrip and slot encoding" {
 
     const marker = PersistedMarker{
         .number = 19_200_000,
-        .hash = [_]u8{0x12} ** 32,
-        .state_root = [_]u8{0x34} ** 32,
+        .hash = @as([32]u8, @splat(0x12)),
+        .state_root = @as([32]u8, @splat(0x34)),
     };
     const dec = try decodePersistedMarker(&encodePersistedMarker(marker));
     try std.testing.expectEqual(marker.number, dec.number);

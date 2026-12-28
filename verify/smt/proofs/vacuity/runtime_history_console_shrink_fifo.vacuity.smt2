@@ -14,7 +14,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/console_log.zig:48 (record)
+;; --- src/console_log.zig:49 (record)
 ;;   |     pub fn record(self: *ConsoleLogBuffer, calldata: []const u8) void {
 ;;   |         if (self.capacity == 0) return;
 ;;   |         const capped = calldata[0..@min(calldata.len, MAX_ENTRY_BYTES)];
@@ -60,20 +60,20 @@
 ;;   |             self.head = (self.head + 1) % self.slots.items.len;
 ;;   |         }
 ;;   |     }
-;; --- src/console_log.zig:102 (drain)
+;; --- src/console_log.zig:103 (drain)
 ;;   |     pub fn drain(self: *ConsoleLogBuffer) Drained {
 ;;   |         self.mutex.lock();
 ;;   |         defer self.mutex.unlock();
 ;;   |         var entries = self.slots;
 ;;   |         const head = self.head;
 ;;   |         const count = self.count;
-;;   |         self.slots = .{};
+;;   |         self.slots = .empty;
 ;;   |         self.head = 0;
 ;;   |         self.count = 0;
 ;;   | 
 ;;   |         if (count == 0) {
 ;;   |             entries.deinit(self.allocator);
-;;   |             entries = .{};
+;;   |             entries = .empty;
 ;;   |         } else {
 ;;   |             if (head != 0) {
 ;;   |                 std.mem.rotate([]u8, entries.items, head);

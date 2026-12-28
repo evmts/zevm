@@ -1,6 +1,6 @@
 # ZEVM
 
-ZEVM is a high-performance, embeddable Ethereum execution full client and proof-backed light client written in Zig (`0.15.2`), part of the **Tevm** Ethereum stack. One native Zig core runs as an **Ethereum Full Node** (`flat_lsm` + Engine API v1–v5 + devp2p `eth/69`/`eth/68`/`snap/1`), a **Trustless Light Client** (`zevm-light.wasm`), a **Local Dev / Fork Node**, an 11-platform Node.js addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
+ZEVM is a high-performance, embeddable Ethereum execution full client and proof-backed light client written in Zig (`0.17.1`), part of the **Tevm** Ethereum stack. One native Zig core runs as an **Ethereum Full Node** (`flat_lsm` + Engine API v1–v5 + devp2p `eth/69`/`eth/68`/`snap/1`), a **Trustless Light Client** (`zevm-light.wasm`), a **Local Dev / Fork Node**, an 11-platform Node.js addon (`@evmts/zevm`), a browser WebAssembly reactor, a C library (`libzevm`), and a Zig library.
 
 ![ZEVM Architecture: Full Node, Trustless Light Client, and Local Dev / Fork / Embedded](./docs/public/diagrams/architecture-3-modes.svg)
 
@@ -45,7 +45,7 @@ ZEVM is package version `0.3.0` (`build.zig.zon`, `@evmts/zevm`, C ABI) and unde
 
 ### CLI: build from source
 
-There are no prebuilt CLI binaries, Docker images, or installers yet. Building takes one command and needs Zig `0.15.2`, Rust/Cargo, and [jj](https://jj-vcs.dev) (Jujutsu):
+There are no prebuilt CLI binaries, Docker images, or installers yet. Building takes one command and needs Zig `0.17.1`, Rust/Cargo, and [jj](https://jj-vcs.dev) (Jujutsu):
 
 ```bash
 jj git clone https://github.com/evmts/zevm.git
@@ -58,7 +58,7 @@ On Apple silicon, [execute eligible contract batches with Guillotine Metal](./to
 
 `tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) with `jj` into the untracked `.deps/` directory at the commits pinned in `native-dependencies.json`, then runs `zig build` (64-bit native builds default to full Guillotine; pass `-Devm-backend=guillotine-mini` to select the mini interpreter). See [Installation](./docs/quickstart/installation.mdx) and [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-With Zig `0.15.2`, the native Guillotine backend uses both interpreter tiers, the dispatch cache and thread-local Keccak caching. The pinned JIT needs newer Zig mutex and reflection APIs, so this build leaves native code generation off.
+The native Guillotine backend uses both interpreter tiers, the dispatch cache, thread-local Keccak caching and, on AArch64 and x86-64 macOS and Linux, the tier 2 JIT.
 
 ### Node.js and browsers: npm
 
@@ -299,7 +299,7 @@ zig build c-smoke
 zig build npm-smoke
 ```
 
-ZEVM has **117 native Zig fuzz targets** (`110` `std.testing.fuzz` + `7` `t.fuzz` call sites: `114` in `src/` + `3` in `tools/`, `118` entries in `tools/fuzz_ubuntu.sh --list`, plus the multi-threaded `zig build fuzz-campaign` havoc harness and C ABI fuzz targets under `zig build fuzz-c-abi`) across FlatDB, PathTrie, NativeFlatKv LSM, DiskChainStore, Era1, SnapSync, P2P `eth/69`, pre-Merge/DAO consensus, EVM execution, KZG blobs, JSON-RPC, Engine API, light client, and config/CLI/genesis parsing, paired with a **4-layer Guillotine-style formal verification stack** (`zig build verify-formal`, machine-verifiable report in [`verify/verification-report-77116d32.json`](./verify/verification-report-77116d32.json): **254** `ZevmSpec` + **29** Zean Zig-AIR Lean 4.35.0 theorems with 0 `sorry`, 110k Zig↔Lean differential vectors, **121** bit-precise SMT-LIB2 theorems / **201** Bitwuzla+Z3 queries / **90** SHA-256 source pins, **35/35** compiled `ReleaseFast` LLVM 20 IR kernel pairs proved equivalent + UB/poison-free on Bitwuzla, and **1,630** audited memory scopes / **43** FFI boundary symbols):
+ZEVM has **117 native Zig fuzz targets** (`110` `std.testing.fuzz` + `7` `t.fuzz` call sites: `114` in `src/` + `3` in `tools/`, `118` entries in `tools/fuzz_ubuntu.sh --list`, plus the multi-threaded `zig build fuzz-campaign` havoc harness and C ABI fuzz targets under `zig build fuzz-c-abi`) across FlatDB, PathTrie, NativeFlatKv LSM, DiskChainStore, Era1, SnapSync, P2P `eth/69`, pre-Merge/DAO consensus, EVM execution, KZG blobs, JSON-RPC, Engine API, light client, and config/CLI/genesis parsing, paired with a **4-layer Guillotine-style formal verification stack** (`zig build verify-formal`, machine-verifiable report in [`verify/verification-report-77116d32.json`](./verify/verification-report-77116d32.json): **254** `ZevmSpec` + **29** Zean Zig-AIR Lean 4.35.0 theorems with 0 `sorry`, 110k Zig↔Lean differential vectors, **121** bit-precise SMT-LIB2 theorems / **201** Bitwuzla+Z3 queries / **90** SHA-256 source pins, **35/35** compiled `ReleaseFast` LLVM 22 IR kernel pairs proved equivalent + UB/poison-free on Bitwuzla, and **1,630** audited memory scopes / **43** FFI boundary symbols):
 
 ```bash
 zig build verify-formal

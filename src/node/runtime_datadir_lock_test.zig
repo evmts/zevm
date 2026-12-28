@@ -34,21 +34,21 @@ fn mine(rt: *runtime.NodeRuntime) !void {
     ;
     const response = (try pipeline.handleJsonRpcBytes(std.testing.allocator, request, &handlers, .{})).?;
     defer std.testing.allocator.free(response);
-    try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") == null);
+    try std.testing.expect(std.mem.find(u8, response, "\"error\"") == null);
 }
 
 /// Hash of every path and file content below `dir`, independent of walk order.
-fn fingerprint(dir: std.fs.Dir) ![32]u8 {
+fn fingerprint(dir: std.Io.Dir) ![32]u8 {
     const allocator = std.testing.allocator;
     var walker = try dir.walk(allocator);
     defer walker.deinit();
-    var total = [_]u8{0} ** 32;
-    while (try walker.next()) |entry| {
+    var total = @as([32]u8, @splat(0));
+    while (try walker.next(std.testing.io)) |entry| {
         if (std.mem.eql(u8, entry.path, @import("datadir_lock.zig").file_name)) continue;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update(entry.path);
         if (entry.kind == .file) {
-            const bytes = try entry.dir.readFileAlloc(allocator, entry.basename, 256 * 1024 * 1024);
+            const bytes = try entry.dir.readFileAlloc(std.testing.io, entry.basename, allocator, .limited(256 * 1024 * 1024 + 1));
             defer allocator.free(bytes);
             hasher.update(&[_]u8{0});
             hasher.update(bytes);
@@ -64,7 +64,7 @@ test "datadir owner keeps every block while a second node with either engine is 
         for (engines) |second_engine| {
             var tmp = std.testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
-            const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+            const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
             defer std.testing.allocator.free(path);
             {
                 var owner = try open(path, owner_engine);
@@ -86,7 +86,7 @@ test "datadir owner keeps every block while a second node with either engine is 
 test "datadir lock is released when startup fails after taking it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
     {
         var rt = try open(path, .legacy_disk);

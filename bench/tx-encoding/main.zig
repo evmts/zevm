@@ -7,7 +7,7 @@ const harness = @import("harness");
 fn encodeListFromEncoded(allocator: std.mem.Allocator, fields: []const []const u8) ![]u8 {
     var total_len: usize = 0;
     for (fields) |f| total_len += f.len;
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (total_len < 56) {
         try out.append(allocator, 0xc0 + @as(u8, @intCast(total_len)));
@@ -22,10 +22,10 @@ fn encodeListFromEncoded(allocator: std.mem.Allocator, fields: []const []const u
 }
 
 fn buildSignedEip1559(allocator: std.mem.Allocator, priv_key: [32]u8, nonce: u64) ![]u8 {
-    var payload = std.ArrayList(u8){};
+    var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
     // Build canonical EIP-1559 fields for signing
-    var fields = std.ArrayList([]const u8){};
+    var fields: std.ArrayList([]const u8) = .empty;
     defer {
         for (fields.items) |f| allocator.free(f);
         fields.deinit(allocator);
@@ -36,10 +36,10 @@ fn buildSignedEip1559(allocator: std.mem.Allocator, priv_key: [32]u8, nonce: u64
     try fields.append(allocator, try primitives.Rlp.encode(allocator, @as(u64, 1_000_000_000))); // priority fee
     try fields.append(allocator, try primitives.Rlp.encode(allocator, @as(u64, 30_000_000_000))); // max fee
     try fields.append(allocator, try primitives.Rlp.encode(allocator, @as(u64, 100_000))); // gas limit
-    const to_bytes = [_]u8{0xab} ** 20;
+    const to_bytes = @as([20]u8, @splat(0xab));
     try fields.append(allocator, try primitives.Rlp.encode(allocator, to_bytes[0..]));
     try fields.append(allocator, try primitives.Rlp.encode(allocator, @as(u64, 1_000_000_000_000_000)));
-    const calldata = [_]u8{ 0xa9, 0x05, 0x9c, 0xbb } ++ ([_]u8{0x00} ** 12) ++ ([_]u8{0xcd} ** 20) ++ ([_]u8{0x00} ** 31) ++ [_]u8{0x64};
+    const calldata = [_]u8{ 0xa9, 0x05, 0x9c, 0xbb } ++ (@as([12]u8, @splat(0x00))) ++ (@as([20]u8, @splat(0xcd))) ++ (@as([31]u8, @splat(0x00))) ++ [_]u8{0x64};
     try fields.append(allocator, try primitives.Rlp.encode(allocator, calldata[0..]));
     try fields.append(allocator, try allocator.dupe(u8, &[_]u8{0xc0})); // empty access list
 
@@ -68,16 +68,16 @@ fn buildSignedEip1559(allocator: std.mem.Allocator, priv_key: [32]u8, nonce: u64
     return out;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "tx-encoding");
+    const cfg = try harness.parseArgs(allocator, init.args, "tx-encoding");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
-    const priv_key = [_]u8{0x11} ** 32;
-    const to_addr = primitives.Address{ .bytes = [_]u8{0x42} ** 20 };
-    const calldata = [_]u8{ 0xa9, 0x05, 0x9c, 0xbb } ++ ([_]u8{0x12} ** 64);
+    const priv_key = @as([32]u8, @splat(0x11));
+    const to_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x42)) };
+    const calldata = [_]u8{ 0xa9, 0x05, 0x9c, 0xbb } ++ (@as([64]u8, @splat(0x12)));
 
     const unsigned_legacy = primitives.Transaction.LegacyTransaction{
         .nonce = 7,
@@ -87,8 +87,8 @@ pub fn main() !void {
         .value = 1_000_000_000_000_000,
         .data = &calldata,
         .v = 1,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 
     const signed_legacy = try zevm.transaction_encoding.signLegacyTransaction(allocator, unsigned_legacy, priv_key, 1);

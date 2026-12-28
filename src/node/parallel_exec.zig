@@ -74,7 +74,7 @@ pub const WorkerPool = struct {
         for (0..capped) |i| {
             evms[i] = guillotine_backend.ReusableEvm.init(alloc);
             arenas[i] = std.heap.ArenaAllocator.init(alloc);
-            scratches[i] = .{};
+            scratches[i] = .empty;
         }
         self.evms = evms;
         self.arenas = arenas;
@@ -145,7 +145,7 @@ const TxOutcome = struct {
     coinbase_tip: u256 = 0,
     contract_address: ?primitives.Address = null,
     logs: []const SpecLog = &.{},
-    logs_bloom: [256]u8 = [_]u8{0} ** 256,
+    logs_bloom: [256]u8 = @as([256]u8, @splat(0)),
     read_accounts: []const parallel_state.AccountRead = &.{},
     read_storage: []const parallel_state.StorageRead = &.{},
     read_has_storage: []const parallel_state.HasStorageRead = &.{},
@@ -482,8 +482,8 @@ fn runSpeculativeBody(
     const priority: u256 = if (fees.effective_gas_price > fees.base_fee) fees.effective_gas_price - fees.base_fee else 0;
     const coinbase_tip = priority * @as(u256, effective_gas_used);
 
-    var write_accts = std.ArrayListUnmanaged(parallel_state.AccountWrite).empty;
-    var write_slots = std.ArrayListUnmanaged(parallel_state.StorageWrite).empty;
+    var write_accts = std.ArrayList(parallel_state.AccountWrite).empty;
+    var write_slots = std.ArrayList(parallel_state.StorageWrite).empty;
     try spec.publishWrites(&write_accts, &write_slots);
 
     const spec_logs = try copySpecLogs(arena, result.logs);
@@ -999,7 +999,7 @@ fn copySpecLogs(arena: std.mem.Allocator, src: []const guillotine_mini.Log) ![]c
 }
 
 fn computeSpecLogsBloom(logs: []const SpecLog) [256]u8 {
-    var bloom = [_]u8{0} ** 256;
+    var bloom = @as([256]u8, @splat(0));
     for (logs) |ev| {
         addBloom(&bloom, &ev.address.bytes);
         for (ev.topics) |t| addBloom(&bloom, &t);

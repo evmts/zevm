@@ -21,7 +21,7 @@ function fixture(t, { realTimeout = false } = {}) {
   write("src/console_log_fuzz_test.zig", 'test "console fuzz: parse (std.testing.fuzz)" {}\n');
   write("bin/zig", [
     "#!/bin/bash",
-    '[[ "$1" == version ]] && { echo 0.15.2; exit 0; }',
+    '[[ "$1" == version ]] && { echo 0.17.1; exit 0; }',
     '[[ "$*" == *"__warmup_none__"* ]] && exit 0',
     'echo "$@" >> workers',
     "trap 'echo received >> terminated; exit 0' TERM",

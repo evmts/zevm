@@ -320,10 +320,10 @@ test "receipt_index: failed put leaves a previously indexed tx untouched (#53)" 
     var idx = receipt_index.ReceiptIndex.init(allocator);
     defer idx.deinit(allocator);
 
-    const shared = [_]u8{0x42} ** 32;
-    const fresh = [_]u8{0x43} ** 32;
-    const block_a = [_]u8{0xaa} ** 32;
-    const block_b = [_]u8{0xbb} ** 32;
+    const shared = @as([32]u8, @splat(0x42));
+    const fresh = @as([32]u8, @splat(0x43));
+    const block_a = @as([32]u8, @splat(0xaa));
+    const block_b = @as([32]u8, @splat(0xbb));
 
     var ra = try makeReceiptWithLog(testing.allocator, shared, block_a, 1);
     defer ra.deinit(testing.allocator);
@@ -367,9 +367,9 @@ test "receipt_index: re-storing a block replaces its receipts without leaks (#53
     var idx = receipt_index.ReceiptIndex.init(allocator);
     defer idx.deinit(allocator);
 
-    const kept = [_]u8{0x01} ** 32;
-    const dropped = [_]u8{0x02} ** 32;
-    const block_hash = [_]u8{0xcc} ** 32;
+    const kept = @as([32]u8, @splat(0x01));
+    const dropped = @as([32]u8, @splat(0x02));
+    const block_hash = @as([32]u8, @splat(0xcc));
 
     var r_kept = try makeReceiptWithLog(allocator, kept, block_hash, 7);
     defer r_kept.deinit(allocator);
@@ -389,10 +389,10 @@ test "receipt_index: removeBlockReceipts drops the block and its tx entries (#53
     var idx = receipt_index.ReceiptIndex.init(allocator);
     defer idx.deinit(allocator);
 
-    const tx_a = [_]u8{0x0a} ** 32;
-    const tx_b = [_]u8{0x0b} ** 32;
-    const block_a = [_]u8{0xa1} ** 32;
-    const block_b = [_]u8{0xb1} ** 32;
+    const tx_a = @as([32]u8, @splat(0x0a));
+    const tx_b = @as([32]u8, @splat(0x0b));
+    const block_a = @as([32]u8, @splat(0xa1));
+    const block_b = @as([32]u8, @splat(0xb1));
 
     var ra = try makeReceiptWithLog(allocator, tx_a, block_a, 1);
     defer ra.deinit(allocator);

@@ -43,7 +43,7 @@ pub fn computePreviewStateRoot(
     var scratch = flat_layer.BlockLayer.init(
         allocator,
         0,
-        [_]u8{0} ** 32,
+        @as([32]u8, @splat(0)),
         parent_hash,
         flat_codec.empty_trie_root,
     );
@@ -160,13 +160,13 @@ pub fn rewindPersistedBlock(
 
     var restored_accounts = std.AutoHashMapUnmanaged([32]u8, ?flat_codec.AccountRecord).empty;
     var restored_storage = std.AutoHashMapUnmanaged([64]u8, u256).empty;
-    var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)).empty;
     defer {
         var sit = slots_by_acct.valueIterator();
         while (sit.next()) |list| list.deinit(allocator);
         slots_by_acct.deinit(allocator);
     }
-    var history_deletes = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var history_deletes = std.ArrayList(kv_mod.Op).empty;
 
     const prefix = flat_keys.historyBlockPrefix(persisted.number);
     const it = try db.kv.iterate(allocator, .history, &prefix);
@@ -234,9 +234,9 @@ pub fn rewindPersistedBlock(
         }
     }
 
-    var acct_muts = std.ArrayListUnmanaged(path_trie.Mutation).empty;
+    var acct_muts = std.ArrayList(path_trie.Mutation).empty;
     defer acct_muts.deinit(allocator);
-    var acct_rlps = std.ArrayListUnmanaged([]u8).empty;
+    var acct_rlps = std.ArrayList([]u8).empty;
     defer {
         for (acct_rlps.items) |r| allocator.free(r);
         acct_rlps.deinit(allocator);
@@ -265,7 +265,7 @@ pub fn rewindPersistedBlock(
 
     // Build one atomic KV batch restoring accounts, storage, PathTrie nodes,
     // pruning the unwound block's history, and moving `meta.persisted` back.
-    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var ops = std.ArrayList(kv_mod.Op).empty;
 
     var acc_it = restored_accounts.iterator();
     while (acc_it.next()) |entry| {
@@ -406,7 +406,7 @@ fn buildLayerAndRoot(
 
     try stageWipesAndCode(sm, layer, &db.cache);
 
-    var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)).empty;
     defer {
         var it = slots_by_acct.valueIterator();
         while (it.next()) |list| list.deinit(allocator);
@@ -494,7 +494,7 @@ fn stageDirtyStorage(
     sm: *state_manager.StateManager,
     layer: *flat_layer.BlockLayer,
     hashes: *read_cache.ReadCache,
-    slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
+    slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)),
 ) !void {
     // The dirty storage overlay is already grouped by account. Reserve once
     // per group, including zero-valued tombstones but excluding empty maps.
@@ -541,14 +541,14 @@ fn runParallelStorageTries(
     exec: executor_mod.Executor,
     parent_hash: [32]u8,
     layer: *flat_layer.BlockLayer,
-    slots_by_acct: *const std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
+    slots_by_acct: *const std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)),
     storage_roots: *std.AutoHashMapUnmanaged([32]u8, [32]u8),
     account_prefetch_entries: []const DirtyAccount,
 ) !void {
     const count = slots_by_acct.count();
     if (count == 0) return;
 
-    var jobs = try std.ArrayListUnmanaged(StorageJob).initCapacity(allocator, count);
+    var jobs = try std.ArrayList(StorageJob).initCapacity(allocator, count);
     defer {
         for (jobs.items) |*j| j.deinit(allocator);
         jobs.deinit(allocator);
@@ -596,7 +596,7 @@ fn runParallelStorageTries(
         };
     }
 
-    var acct_root_buf = std.ArrayList(u8){};
+    var acct_root_buf = std.ArrayList(u8).empty;
     defer acct_root_buf.deinit(allocator);
     var prefetch_ctx: AccountTriePrefetchCtx = undefined;
     var prefetch: ?path_parallel.IdlePrefetch = null;
@@ -641,7 +641,7 @@ fn stageAccountsAndComputeRoot(
     dirty_entries: []const DirtyAccount,
     storage_roots: *const std.AutoHashMapUnmanaged([32]u8, [32]u8),
 ) ![32]u8 {
-    var acct_muts = try std.ArrayListUnmanaged(path_trie.Mutation).initCapacity(allocator, dirty_entries.len);
+    var acct_muts = try std.ArrayList(path_trie.Mutation).initCapacity(allocator, dirty_entries.len);
     defer acct_muts.deinit(allocator);
     const rlp_bufs = try allocator.alloc([flat_codec.max_account_rlp_len]u8, dirty_entries.len);
     defer allocator.free(rlp_bufs);
@@ -868,7 +868,7 @@ test "computePreviewStateRoot matches commitBlock and preserves the parent and o
 
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
-    const alice = primitives.Address{ .bytes = [_]u8{0xab} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xab)) };
     try sm.setBalance(alice, 42);
     try sm.setStorage(alice, 1, 99);
 
@@ -880,7 +880,7 @@ test "computePreviewStateRoot matches commitBlock and preserves the parent and o
     try std.testing.expectEqual(@as(u256, 99), try sm.getStorage(alice, 1));
     const committed = try commitBlock(allocator, &db, executor_mod.InlineExecutor.executor(), &sm, .{
         .block_number = 1,
-        .block_hash = [_]u8{1} ** 32,
+        .block_hash = @as([32]u8, @splat(1)),
         .parent_hash = parent,
         .expected_state_root = preview,
     });
@@ -898,12 +898,12 @@ test "rewindPersistedBlock atomically restores accounts, storage, wipes, and Pat
     const state_backend = @import("state_backend.zig");
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{0x11} ** 32;
-    const h2a = [_]u8{0x2a} ** 32;
-    const h2b = [_]u8{0x2b} ** 32;
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
-    const bob = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
-    const contract = primitives.Address{ .bytes = [_]u8{0xc3} ** 20 };
+    const h1 = @as([32]u8, @splat(0x11));
+    const h2a = @as([32]u8, @splat(0x2a));
+    const h2b = @as([32]u8, @splat(0x2b));
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
+    const bob = primitives.Address{ .bytes = @as([20]u8, @splat(0xb2)) };
+    const contract = primitives.Address{ .bytes = @as([20]u8, @splat(0xc3)) };
 
     // Block 1: fund alice + contract with 2 storage slots, flush to disk.
     var adapter = state_backend.FlatStateBackend.init(&db, h0);
@@ -977,19 +977,19 @@ test "grouped storage staging preserves final writes and tombstones and skips em
     const allocator = std.testing.allocator;
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
-    const zero = [_]u8{0} ** 32;
+    const zero = @as([32]u8, @splat(0));
     var layer = flat_layer.BlockLayer.init(allocator, 1, zero, zero, zero);
     defer layer.deinit();
-    const a = primitives.Address{ .bytes = [_]u8{1} ** 20 };
-    const b = primitives.Address{ .bytes = [_]u8{2} ** 20 };
-    const c = primitives.Address{ .bytes = [_]u8{3} ** 20 };
-    const d = primitives.Address{ .bytes = [_]u8{4} ** 20 };
+    const a = primitives.Address{ .bytes = @as([20]u8, @splat(1)) };
+    const b = primitives.Address{ .bytes = @as([20]u8, @splat(2)) };
+    const c = primitives.Address{ .bytes = @as([20]u8, @splat(3)) };
+    const d = primitives.Address{ .bytes = @as([20]u8, @splat(4)) };
     const cache = &sm.journaled_state.storage_cache;
     for (0..512) |i| try cache.put(a, i, i + 1);
     try cache.put(a, 7, 0);
     try cache.put(b, 7, 12);
     try cache.put(c, 1, 14);
-    try std.testing.expect(cache.delete(c, 1));
+    try std.testing.expect(try cache.delete(c, 1));
     try std.testing.expectEqual(0, cache.cache.getPtr(c).?.count());
     try cache.put(d, 9, 0);
 
@@ -998,7 +998,7 @@ test "grouped storage staging preserves final writes and tombstones and skips em
     try collectDirtyAddresses(allocator, &sm, &dirty);
     try std.testing.expect(dirty.contains(a) and dirty.contains(b) and !dirty.contains(c));
     try std.testing.expect(dirty.contains(d));
-    var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)).empty;
     defer {
         var lists = groups.valueIterator();
         while (lists.next()) |list| list.deinit(allocator);
@@ -1066,7 +1066,7 @@ test "parallel slot hashing preserves scalar order across uneven partitions and 
     const a = std.testing.allocator;
     var sm = try state_manager.StateManager.init(a, null);
     defer sm.deinit();
-    const zero = [_]u8{0} ** 32;
+    const zero = @as([32]u8, @splat(0));
     const address = primitives.Address{ .bytes = @splat(0x42) };
     const hash = flat_keys.accountHash(address.bytes);
     var reverse = ReverseStorageExecutor{};
@@ -1080,7 +1080,7 @@ test "parallel slot hashing preserves scalar order across uneven partitions and 
         filled = count;
         var layer = flat_layer.BlockLayer.init(a, 1, zero, zero, zero);
         defer layer.deinit();
-        var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+        var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)).empty;
         defer {
             var lists = groups.valueIterator();
             while (lists.next()) |list| list.deinit(a);
@@ -1113,22 +1113,22 @@ test "serial split merge matches staged roots and every node for mixed contracts
     var db = try flat_db.FlatDb.open(a, mem.backend(), .{});
     defer db.deinit();
     const parent = db.persistedMarker().hash;
-    const ah = [_]u8{0x42} ** 32;
-    var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+    const ah = @as([32]u8, @splat(0x42));
+    var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayList(SlotWrite)).empty;
     defer groups.deinit(a);
-    var writes = std.ArrayListUnmanaged(SlotWrite).empty;
+    var writes = std.ArrayList(SlotWrite).empty;
     defer writes.deinit(a);
     for (0..257) |i| try writes.append(a, .{ .slot_hash = flat_keys.slotHash(i), .value = if (i % 13 == 0) 0 else i });
     try groups.put(a, ah, writes);
-    const second = [_]u8{0x43} ** 32;
-    const third = [_]u8{0x44} ** 32;
-    var sparse = std.ArrayListUnmanaged(SlotWrite).empty;
+    const second = @as([32]u8, @splat(0x43));
+    const third = @as([32]u8, @splat(0x44));
+    var sparse = std.ArrayList(SlotWrite).empty;
     defer sparse.deinit(a);
     // A single surviving hashed leaf must be readable during root collapse.
     for (0..129) |i| try sparse.append(a, .{ .slot_hash = flat_keys.slotHash(i), .value = if (i == 12) 99 else 0 });
     try groups.put(a, second, sparse);
     // This small batch cannot split and must stay isolated until the join.
-    try groups.put(a, third, .{ .items = writes.items[0..6], .capacity = 6 });
+    try groups.put(a, third, std.ArrayList(SlotWrite).fromOwnedSlice(writes.items[0..6]));
     var direct = flat_layer.BlockLayer.init(a, 1, ah, parent, parent);
     defer direct.deinit();
     var staged = flat_layer.BlockLayer.init(a, 1, ah, parent, parent);
@@ -1196,7 +1196,7 @@ test "split merge reads the persisted sibling on collapse and respects storage w
     defer sm.deinit();
     const survivor = primitives.Address{ .bytes = @splat(0x17) };
     const cleared = primitives.Address{ .bytes = @splat(0x18) };
-    const parent = [_]u8{0xc7} ** 32;
+    const parent = @as([32]u8, @splat(0xc7));
     const backend = @import("state_backend.zig").FlatStateBackend;
     var adapter = backend.init(&db, db.persistedMarker().hash);
     sm.attachBackend(adapter.backend());

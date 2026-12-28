@@ -139,9 +139,21 @@ for (const [hardfork, amsterdam] of [['osaka', false], ['amsterdam', true]]) {
     const trace = rpc('debug_traceTransaction', [slotnum.transactionHash], handle).result;
     assert.deepEqual([trace.failed, trace.gas], [!amsterdam, Number(slotnum.gasUsed)]);
 
+    // Creating the recipient costs 120 * 1530 state gas in Amsterdam (EIP-2780, EIP-8037).
+    const absent = '0x' + '0'.repeat(36) + 'beed';
+    const created = amsterdam ? 204600 : 21000;
+    assert.equal(Number(rpc('eth_estimateGas', [{ from, to: absent, value: '0x1' }], handle).result), created);
+    if (amsterdam) {
+      const short = mine({ to: absent, value: '0x1', gas: '0x31f37' }); // 204,599
+      assert.deepEqual([short.status, Number(short.gasUsed), short.logs.length], ['0x0', 204599, 0]);
+    }
+    const creation = mine({ to: absent, value: '0x1', gas: '0x31f38' }); // 204,600
+    assert.deepEqual([creation.status, Number(creation.gasUsed)], ['0x1', created]);
+
     assert.equal(rpc('anvil_setBalance', ['0x' + '0'.repeat(36) + 'beef', '0x1'], handle).error, undefined);
     const transfer = mine({ to: '0x' + '0'.repeat(36) + 'beef', value: '0x1' });
     assert.equal(transfer.status, '0x1');
+    assert.equal(Number(transfer.gasUsed), 21000);
     assert.deepEqual(transfer.logs.map((log) => log.address), amsterdam ? ['0x' + 'f'.repeat(39) + 'e'] : []);
   } finally {
     native.nodeDestroy(handle);

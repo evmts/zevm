@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:214 (dispatchMethod)
+;; --- src/rpc/dispatch_wiring.zig:216 (dispatchMethod)
 ;;   | fn dispatchMethod(
 ;;   |     context: ?*anyopaque,
 ;;   |     allocator: std.mem.Allocator,
@@ -48,14 +48,14 @@
 ;;   |     })) try addExecutionApiTimestamps(allocator, rt, &result, null);
 ;;   |     return result;
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:481 (mutatesCanonicalDiskState)
+;; --- src/rpc/dispatch_wiring.zig:483 (mutatesCanonicalDiskState)
 ;;   | fn mutatesCanonicalDiskState(method_name: []const u8) bool {
 ;;   |     if (isReadOnlyMethod(method_name)) return false;
 ;;   |     if (isEngineNewPayloadMethod(method_name)) return false;
 ;;   |     if (isEngineGetPayloadMethod(method_name)) return false;
 ;;   |     return true;
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:473 (isReadOnlyMethod)
+;; --- src/rpc/dispatch_wiring.zig:475 (isReadOnlyMethod)
 ;;   | fn isReadOnlyMethod(method_name: []const u8) bool {
 ;;   |     return read_only_methods.has(method_name);
 ;;   | }

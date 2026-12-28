@@ -612,7 +612,7 @@ export function collectUphillMetrics(repoRoot, changedPaths, config, { runUphill
     const candidates = [process.env.UPHILL_BIN, path.join(process.env.HOME || "", ".uphill/bin/uphill"), "uphill"].filter(Boolean);
     const bin = candidates.find((c) => c === "uphill" || fs.existsSync(c));
     if (bin) {
-      const zvmDir = path.join(process.env.HOME || "", ".zvm/0.15.2");
+      const zvmDir = path.join(process.env.HOME || "", ".zvm/0.17.1");
       const nextPath = fs.existsSync(zvmDir) ? `${zvmDir}:${process.env.PATH || ""}` : process.env.PATH || "";
       const res = spawnSync(bin, ["--compact"], {
         cwd: repoRoot,
@@ -826,9 +826,9 @@ export function collectFormalAndQualification(repoRoot, changedFiles, fileMetric
   for (const relFuzzDir of fuzzDirs) {
     const fuzzDir = path.join(repoRoot, relFuzzDir);
     if (!fs.existsSync(fuzzDir)) continue;
-    for (const f of fs.readdirSync(fuzzDir).filter((x) => x.endsWith(".zig"))) {
+    for (const f of fs.readdirSync(fuzzDir).filter((x) => x.endsWith(".zig") && x !== "byte_input.zig")) {
       const txt = safeReadText(path.join(fuzzDir, f));
-      const stdFuzz = (txt.match(/std\.testing\.fuzz\s*\(/g) || []).length;
+      const stdFuzz = (txt.match(/\b(?:std\.testing|byte_input)\.fuzz\s*\(/g) || []).length;
       const campaignFuzz = stdFuzz > 0 ? 0 : (txt.match(/^\s*pub\s+fn\s+fuzz[A-Za-z0-9_]*\s*\(/gm) || []).length;
       fuzzTargetsTotal += stdFuzz + campaignFuzz;
     }
@@ -956,7 +956,7 @@ export function collectGovernanceAndCi(repoRoot, changedFiles, baseNativePinsTex
     addTarget("//.smithers:wiki-check", "Obsidian wiki links & mythical history check", [".smithers/wiki/**", ".smithers/history/**", ".smithers/coding-project.json", "tools/wiki_sync.mjs"], "fast");
     addTarget("//:factory-tools-test", "Node unit tests for factory, audit & review tooling", ["tools/*.mjs", "tools/changeset_review/**", ".smithers/HOME.mjs", ".smithers/wiki/**", ".smithers/review.config.json"], "fast");
     addTarget("//bench:deps-check", "Exact transitive Zig source soundness for bench PACKAGE.ts", ["src/**/*.zig", "bench/**/*.zig", "bench/**/PACKAGE.ts", "tools/bench_deps_check.mjs"], "fast");
-    addTarget("//:dependency-preflight", "Zig 0.15.2 & build.zig.zon pin validation", zigSourceGlobs, "core");
+    addTarget("//:dependency-preflight", "Zig 0.17.1 & build.zig.zon pin validation", zigSourceGlobs, "core");
     addTarget("//:build", "Build ZEVM CLI binary", zigSourceGlobs, "core");
     addTarget("//:test", "Fast Zig unit, startup-smoke & test-graph suite", zigSourceGlobs, "core");
     addTarget("//:c-smoke", "C ABI static-library smoke test", zigSourceGlobs, "core");

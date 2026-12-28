@@ -37,7 +37,7 @@ pub fn verify(rt: *runtime_mod.NodeRuntime, host: *runtime_full.FullNodeHost) !v
 }
 
 fn verifyChainId(rt: *const runtime_mod.NodeRuntime, host: *runtime_full.FullNodeHost) !void {
-    var value = std.ArrayList(u8){};
+    var value = std.ArrayList(u8).empty;
     defer value.deinit(rt.allocator);
     if (!try host.node.kv.get(.meta, flat_keys.meta_chain_id, &value, rt.allocator)) {
         log.info(.startup, "fullnode_chain_id_not_stored configured={}", .{rt.chain_id});
@@ -68,7 +68,7 @@ fn verifyGenesis(rt: *runtime_mod.NodeRuntime, host: *runtime_full.FullNodeHost)
 /// Only data directories positively identified as dev may change dev settings.
 /// An address in the genesis header does not identify the kind of genesis.
 fn isDevGenesis(rt: *const runtime_mod.NodeRuntime, host: *runtime_full.FullNodeHost) !bool {
-    var value = std.ArrayList(u8){};
+    var value = std.ArrayList(u8).empty;
     defer value.deinit(rt.allocator);
     if (!try host.node.kv.get(.meta, genesis_kind, &value, rt.allocator)) return false;
     return std.mem.eql(u8, value.items, "dev");

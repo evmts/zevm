@@ -96,8 +96,8 @@
 ;;   |     if (records.items.len == 0) return error.MissingField;
 ;;   | 
 ;;   |     var report = Report{ .total_records = records.items.len };
-;;   |     var category_seen = [_]bool{false} ** categories.len;
-;;   |     var release_asset_seen = [_]bool{false} ** release_asset_surface_ids.len;
+;;   |     var category_seen = @as([categories.len]bool, @splat(false));
+;;   |     var release_asset_seen = @as([release_asset_surface_ids.len]bool, @splat(false));
 ;;   | 
 ;;   |     for (records.items, 0..) |record_value, index| {
 ;;   |         const record = switch (record_value) {

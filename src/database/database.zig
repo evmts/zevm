@@ -80,7 +80,7 @@ pub const Database = struct {
 
         // `setCode` and `setStorage` write their own caches without creating
         // an account-cache entry, so collect the union of all three caches.
-        var addresses = std.AutoHashMapUnmanaged(primitives.Address, void){};
+        var addresses = std.AutoHashMapUnmanaged(primitives.Address, void).empty;
         defer addresses.deinit(allocator);
 
         var account_it = self.state.accountIterator();
@@ -257,8 +257,8 @@ test "encodeU256Rlp encodes zero canonically as 0x80" {
 
 test "syncCachedAccountsToTrie keeps EIP-161 empty accounts out of the trie" {
     const allocator = std.testing.allocator;
-    const funded = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const touched = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const funded = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const touched = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     var reference = try Database.init(allocator, null);
     defer reference.deinit(allocator);

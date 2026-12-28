@@ -7,7 +7,7 @@ const harness = @import("harness");
 fn encodeListFromEncoded(allocator: std.mem.Allocator, fields: []const []const u8) ![]u8 {
     var total_len: usize = 0;
     for (fields) |f| total_len += f.len;
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (total_len < 56) {
         try out.append(allocator, 0xc0 + @as(u8, @intCast(total_len)));
@@ -22,7 +22,7 @@ fn encodeListFromEncoded(allocator: std.mem.Allocator, fields: []const []const u
 }
 
 fn encodeChainFixture(allocator: std.mem.Allocator, block_count: usize) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
     var parent_hash = primitives.Hash.ZERO;
@@ -34,7 +34,7 @@ fn encodeChainFixture(allocator: std.mem.Allocator, block_count: usize) ![]u8 {
             .state_root = primitives.State.EMPTY_TRIE_ROOT,
             .transactions_root = primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT,
             .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
-            .logs_bloom = [_]u8{0} ** primitives.BlockHeader.BLOOM_SIZE,
+            .logs_bloom = @as([primitives.BlockHeader.BLOOM_SIZE]u8, @splat(0)),
             .difficulty = 0,
             .number = num,
             .gas_limit = 30_000_000,
@@ -42,7 +42,7 @@ fn encodeChainFixture(allocator: std.mem.Allocator, block_count: usize) ![]u8 {
             .timestamp = 1_700_000_000 + num * 12,
             .extra_data = "zevm-bench",
             .mix_hash = primitives.Hash.ZERO,
-            .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+            .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
             .base_fee_per_gas = 1_000_000_000,
         };
         const header_rlp = try primitives.BlockHeader.rlpEncode(&header, allocator);
@@ -62,10 +62,10 @@ fn encodeChainFixture(allocator: std.mem.Allocator, block_count: usize) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "chain-genesis");
+    const cfg = try harness.parseArgs(allocator, init.args, "chain-genesis");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -151,7 +151,7 @@ pub fn main() !void {
             fn f(c: *Ctx) !void {
                 var bc = try blockchain.Blockchain.init(c.allocator, null);
                 defer bc.deinit();
-                var owned_bodies = std.ArrayList(zevm.chain_import.OwnedBlockBody){};
+                var owned_bodies: std.ArrayList(zevm.chain_import.OwnedBlockBody) = .empty;
                 defer {
                     for (owned_bodies.items) |*b| b.deinit(c.allocator);
                     owned_bodies.deinit(c.allocator);

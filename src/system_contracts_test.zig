@@ -76,7 +76,7 @@ fn blockContext(number: u64, timestamp: u64) guillotine_mini.BlockContext {
         .block_timestamp = timestamp,
         .block_difficulty = 0,
         .block_prevrandao = 0,
-        .block_coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ [_]u8{0} ** 19 },
+        .block_coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ @as([19]u8, @splat(0)) },
         .block_gas_limit = 30_000_000,
         .block_base_fee = 0,
         .blob_base_fee = 0,
@@ -87,8 +87,8 @@ fn blockOptions(config: hardfork_schedule.ChainConfig) block_builder.BuildBlockO
     return .{
         .hardfork_config = config,
         .withdrawals = &.{},
-        .parent_beacon_block_root = [_]u8{0xbe} ** 32,
-        .parent_hash = [_]u8{0x11} ** 32,
+        .parent_beacon_block_root = @as([32]u8, @splat(0xbe)),
+        .parent_hash = @as([32]u8, @splat(0x11)),
         .require_system_contracts = true,
     };
 }
@@ -104,8 +104,8 @@ fn callTx(caller: primitives.Address, to: primitives.Address, value: u256, data:
             .value = value,
             .data = data,
             .v = 0,
-            .r = [_]u8{0} ** 32,
-            .s = [_]u8{0} ** 32,
+            .r = @as([32]u8, @splat(0)),
+            .s = @as([32]u8, @splat(0)),
         },
     };
 }
@@ -291,11 +291,11 @@ test "empty blocks build at the mainnet Prague and Osaka timestamps from a syste
         const slot = case.timestamp % HISTORY_BUFFER_LENGTH;
         try std.testing.expectEqual(@as(u256, case.timestamp), try sm.getStorage(system_contracts.BEACON_ROOTS_ADDRESS, slot));
         try std.testing.expectEqual(
-            std.mem.readInt(u256, &([_]u8{0xbe} ** 32), .big),
+            std.mem.readInt(u256, &(@as([32]u8, @splat(0xbe))), .big),
             try sm.getStorage(system_contracts.BEACON_ROOTS_ADDRESS, slot + HISTORY_BUFFER_LENGTH),
         );
         try std.testing.expectEqual(
-            std.mem.readInt(u256, &([_]u8{0x11} ** 32), .big),
+            std.mem.readInt(u256, &(@as([32]u8, @splat(0x11))), .big),
             try sm.getStorage(system_contracts.HISTORY_STORAGE_ADDRESS, (block_number - 1) % HISTORY_BUFFER_LENGTH),
         );
         // The system calls leave the contracts' code, nonce and balance alone.
@@ -310,8 +310,8 @@ test "empty blocks build at the mainnet Prague and Osaka timestamps from a syste
 test "canonical EIP-4788 and EIP-2935 bytecode writes the same storage as the builder's direct writes" {
     const timestamp: u64 = MAINNET_OSAKA_TIMESTAMP;
     const block_number: u64 = 23_935_694;
-    const root = [_]u8{0x42} ** 32;
-    const parent_hash = [_]u8{0x34} ** 32;
+    const root = @as([32]u8, @splat(0x42));
+    const parent_hash = @as([32]u8, @splat(0x34));
 
     // State A: the builder's direct storage writes.
     var direct = try state_manager.StateManager.init(std.testing.allocator, null);
@@ -379,15 +379,15 @@ test "Osaka block collects EIP-7002 and EIP-7251 requests from the canonical con
     try sm.setBalance(consolidator, 1_000_000_000_000);
 
     // EIP-7002 calldata: validator_pubkey[48] || amount[8, big-endian].
-    const validator_pubkey = [_]u8{0xaa} ** 48;
+    const validator_pubkey = @as([48]u8, @splat(0xaa));
     const amount: u64 = 0x0102030405060708;
     var withdrawal_calldata: [56]u8 = undefined;
     @memcpy(withdrawal_calldata[0..48], &validator_pubkey);
     std.mem.writeInt(u64, withdrawal_calldata[48..56], amount, .big);
 
     // EIP-7251 calldata: source_pubkey[48] || target_pubkey[48].
-    const source_pubkey = [_]u8{0xbb} ** 48;
-    const target_pubkey = [_]u8{0xcc} ** 48;
+    const source_pubkey = @as([48]u8, @splat(0xbb));
+    const target_pubkey = @as([48]u8, @splat(0xcc));
     const consolidation_calldata = source_pubkey ++ target_pubkey;
 
     const transactions = [_]tx_processor.ExecutionTx{
@@ -722,10 +722,10 @@ test "Prague mining rejects an explicit genesis file missing system contract cod
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const file = try tmp.dir.createFile("empty-genesis.json", .{});
-    defer file.close();
-    try file.writeAll("{\"alloc\":{}}");
-    const path = try tmp.dir.realpathAlloc(allocator, "empty-genesis.json");
+    const file = try tmp.dir.createFile(std.testing.io, "empty-genesis.json", .{});
+    defer file.close(std.testing.io);
+    try file.writeStreamingAll(std.testing.io, "{\"alloc\":{}}");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "empty-genesis.json", allocator);
     defer allocator.free(path);
 
     var rt = try runtime.NodeRuntime.init(allocator, .{

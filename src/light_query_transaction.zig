@@ -46,7 +46,7 @@ pub fn fromRpc(
             try j.field(v, key);
         const part = try encodeField(a, key, value);
         try payload.appendSlice(a, part.raw);
-        try out.object.put(key, part.value);
+        try out.object.put(a, key, part.value);
     }
     const list = try listPayload(a, payload.items);
     const raw = if (kind == 0) list else try std.mem.concat(a, u8, &.{ &.{kind}, list });
@@ -57,17 +57,17 @@ pub fn fromRpc(
     const tip = encoding.envelopeMaxPriorityFeePerGas(decoded);
     if (like.gas_price < base_fee or (tip orelse 0) > like.gas_price) return error.ProofVerifyFailed;
     const price = if (tip) |t| base_fee + @min(t, like.gas_price - base_fee) else like.gas_price;
-    try out.object.put("type", try j.quantity(a, kind));
-    try j.putClaim(&out, v, "hash", try j.hex(a, &hash));
-    try j.putClaim(&out, v, "from", try j.hex(a, &sender.bytes));
-    try j.putClaim(&out, v, "blockHash", try j.hex(a, &block_hash));
-    try j.putClaim(&out, v, "blockNumber", try j.quantity(a, number));
-    try j.putClaim(&out, v, "transactionIndex", try j.quantity(a, index));
-    try j.putClaim(&out, v, "gasPrice", try j.quantity(a, price));
-    if (kind != 0) try j.putClaim(&out, v, "v", try j.field(out, "yParity"));
+    try out.object.put(a, "type", try j.quantity(a, kind));
+    try j.putClaim(a, &out, v, "hash", try j.hex(a, &hash));
+    try j.putClaim(a, &out, v, "from", try j.hex(a, &sender.bytes));
+    try j.putClaim(a, &out, v, "blockHash", try j.hex(a, &block_hash));
+    try j.putClaim(a, &out, v, "blockNumber", try j.quantity(a, number));
+    try j.putClaim(a, &out, v, "transactionIndex", try j.quantity(a, index));
+    try j.putClaim(a, &out, v, "gasPrice", try j.quantity(a, price));
+    if (kind != 0) try j.putClaim(a, &out, v, "v", try j.field(out, "yParity"));
     if (kind == 0) {
         if (encoding.envelopeChainId(decoded)) |id| {
-            try j.putClaim(&out, v, "chainId", try j.quantity(a, id));
+            try j.putClaim(a, &out, v, "chainId", try j.quantity(a, id));
         } else try j.checkClaim(v, "chainId", .null);
     }
     return .{ .raw = raw, .hash = hash, .sender = sender, .decoded = decoded, .effective_price = price, .json = out };
@@ -122,7 +122,7 @@ fn encodeObjectList(a: std.mem.Allocator, key: []const u8, v: std.json.Value) an
         for (keys) |name| {
             const part = try encodeField(a, name, try j.field(entry, name));
             try inner.appendSlice(a, part.raw);
-            try obj.object.put(name, part.value);
+            try obj.object.put(a, name, part.value);
         }
         try outer.appendSlice(a, try listPayload(a, inner.items));
         try result.array.append(obj);
@@ -134,9 +134,9 @@ test "light query encodes nested access list as lists and discards unsigned fiel
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const fixture = "[{\"address\":\"0x" ++ "11" ** 20 ++ "\",\"storageKeys\":[],\"untrusted\":true}]";
+    const fixture = "[{\"address\":\"0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("11".*)))) ++ "\",\"storageKeys\":[],\"untrusted\":true}]";
     const v = try std.json.parseFromSliceLeaky(std.json.Value, a, fixture, .{});
     const part = try encodeObjectList(a, "accessList", v);
-    try std.testing.expectEqualSlices(u8, &(.{ 0xd7, 0xd6, 0x94 } ++ [_]u8{0x11} ** 20 ++ .{0xc0}), part.raw);
+    try std.testing.expectEqualSlices(u8, &(.{ 0xd7, 0xd6, 0x94 } ++ @as([20]u8, @splat(0x11)) ++ .{0xc0}), part.raw);
     try std.testing.expect(!part.value.array.items[0].object.contains("untrusted"));
 }

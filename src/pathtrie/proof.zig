@@ -38,7 +38,7 @@ pub fn provePath(allocator: std.mem.Allocator, store: trie.Store, key_hash: [32]
     var node_count: usize = 0;
     errdefer for (node_stack[0..node_count]) |n| allocator.free(n);
 
-    var buf = std.ArrayList(u8){};
+    var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
 
     var depth: usize = 0;
@@ -226,11 +226,11 @@ test "PathTrie provePath generates verifiable inclusion and exclusion proofs inc
     defer store.deinit();
 
     // Empty trie exclusion proof.
-    var empty_proof = try provePath(allocator, store.store(), [_]u8{0x11} ** 32);
+    var empty_proof = try provePath(allocator, store.store(), @as([32]u8, @splat(0x11)));
     defer empty_proof.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), empty_proof.nodes.len);
     try std.testing.expect(empty_proof.value == null);
-    try std.testing.expect((try verifyProof(allocator, node_codec.empty_trie_root, [_]u8{0x11} ** 32, &.{}) == null));
+    try std.testing.expect((try verifyProof(allocator, node_codec.empty_trie_root, @as([32]u8, @splat(0x11)), &.{}) == null));
 
     // Populate 20 keys with mixed short (inline) and long (hashed) values.
     var hashes: [20][32]u8 = undefined;
@@ -260,7 +260,7 @@ test "PathTrie provePath generates verifiable inclusion and exclusion proofs inc
     }
 
     // Absent key must produce a valid exclusion proof.
-    const missing = [_]u8{0xfe} ** 32;
+    const missing = @as([32]u8, @splat(0xfe));
     var miss_proof = try provePath(allocator, store.store(), missing);
     defer miss_proof.deinit(allocator);
     try std.testing.expect(miss_proof.value == null);
@@ -275,10 +275,10 @@ test "reversed proofs and long leaves survive shared prefixes and repeated mutat
     const parallel = @import("parallel.zig");
     var store = parallel.MemPathStore.init(allocator);
     defer store.deinit();
-    const big = [_]u8{0xab} ** 641;
+    const big = @as([641]u8, @splat(0xab));
     var mutations: [66]trie.Mutation = undefined;
     for (mutations[0..64], 0..) |*mutation, i| {
-        var key = [_]u8{0x42} ** 32;
+        var key = @as([32]u8, @splat(0x42));
         key[31] = @intCast(63 - i);
         mutation.* = .{ .key_hash = key, .value = "old" };
     }
@@ -312,8 +312,8 @@ test "failed allocation during long leaf encoding or proof assembly releases all
         fn run(a: std.mem.Allocator) !void {
             var mem = @import("parallel.zig").MemPathStore.init(a);
             defer mem.deinit();
-            const big = [_]u8{0x5a} ** 600;
-            const key = [_]u8{0x11} ** 32;
+            const big = @as([600]u8, @splat(0x5a));
+            const key = @as([32]u8, @splat(0x11));
             const root = try trie.applyMutations(a, mem.store(), &.{
                 .{ .key_hash = key, .value = &big },
                 .{ .key_hash = @splat(0x12), .value = "second" },

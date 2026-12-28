@@ -236,7 +236,7 @@ test "GPU shadow snapshot covers the cache union once and drops only zero slots"
     }
     const result = try snapshot(arena.allocator(), &sm);
     try std.testing.expectEqual(8, result.len);
-    var seen = [_]bool{false} ** 9;
+    var seen = @as([9]bool, @splat(false));
     for (result) |account| {
         const i = account.address[0];
         try std.testing.expect(i > 0 and i <= 8 and !seen[i]);
@@ -277,7 +277,7 @@ test "GPU shadow checks every log address, topic, payload and position" {
             .log_index = null,
             .removed = false,
         };
-        var receipts = [_]primitives.Receipt.Receipt{std.mem.zeroes(primitives.Receipt.Receipt)} ** 3;
+        var receipts = @as([3]primitives.Receipt.Receipt, @splat(std.mem.zeroes(primitives.Receipt.Receipt)));
         receipts[1].logs = &.{ cpu, cpu };
         const event = abi.Log{ .address = address, .topics = .from(topics[0..n]), .data = .from(bytes[0..len]) };
         for (0..10) |variant| {

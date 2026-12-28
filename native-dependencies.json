@@ -1,14 +1,14 @@
 {
   "voltaire": {
     "repository": "evmts/voltaire",
-    "revision": "a5cd094a194c1633eeac255db771835344857c34"
+    "revision": "29c9ee27424e9c69ed88e5cadc21e31215ab76ae"
   },
   "guillotine-mini": {
     "repository": "evmts/guillotine-mini",
-    "revision": "695bd57af9fae624dbdb50965490364071cc9010"
+    "revision": "e12f6d635a4c27cc6e5adad2079c9825e3a0d4e5"
   },
   "guillotine": {
     "repository": "evmts/guillotine",
-    "revision": "840f87e62085cdc1489a619b142b399d15ebc988"
+    "revision": "4a93feefb82cdf67b267ed22625b55d72bcf3583"
   }
 }

@@ -25,7 +25,7 @@ The package needs Node `22.12.0` or newer and does not install the `zevm` CLI. B
 
 ### Prerequisites
 
-- Zig `0.15.2` (`minimum_zig_version` in `build.zig.zon`, `mise.toml`, and the version CI pins)
+- Zig `0.17.1` (`minimum_zig_version` in `build.zig.zon`, `mise.toml`, and the version CI pins)
 - Rust/Cargo for Voltaire's Rust crypto archive
 - [jj](https://jj-vcs.dev) (Jujutsu); the build tooling uses it for every repository operation and never runs `git` directly
 - Node `22.12.0` or newer for N-API package checks
@@ -38,7 +38,7 @@ cd zevm
 bash tools/build.sh
 ```
 
-`tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) into `.deps/` and runs `zig build` with Zig `0.15.2` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
+`tools/build.sh` clones the three pinned native dependencies (`voltaire`, `guillotine`, and `guillotine-mini`) into `.deps/` and runs `zig build` with Zig `0.17.1` (through `mise` when the `zig` on `PATH` is another version). Arguments go to `zig build`, for example `bash tools/build.sh -Doptimize=ReleaseFast`.
 
 The executable is installed to:
 

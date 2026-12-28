@@ -10,6 +10,7 @@
 //! does not meet yet. They skip until `known_bug_repros_enabled` is flipped,
 //! because the first one aborts the whole test binary with a safety panic.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
@@ -184,7 +185,7 @@ fn referenceBlockRlpSize(transactions_payload_len: usize) usize {
 fn encodeRlpList(allocator: std.mem.Allocator, items: []const []const u8) ![]u8 {
     var payload_len: usize = 0;
     for (items) |item| payload_len += item.len;
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     if (payload_len < 56) {
         try out.append(allocator, 0xc0 + @as(u8, @intCast(payload_len)));
@@ -289,8 +290,8 @@ fn randomValidTx(
             .value = random.uintAtMost(u64, 1_000),
             .data = env.data_pool[data_start .. data_start + data_len],
             .v = 27 + random.uintAtMost(u64, 1),
-            .r = [_]u8{0} ** 32,
-            .s = [_]u8{0} ** 32,
+            .r = @as([32]u8, @splat(0)),
+            .s = @as([32]u8, @splat(0)),
         },
     };
     random.bytes(&item.tx.r);
@@ -322,7 +323,7 @@ const Actors = struct {
     senders: [sender_count]primitives.Address,
     recipients: [recipient_count + sender_count]primitives.Address,
     coinbase: primitives.Address,
-    nonces: [sender_count]u64 = [_]u64{0} ** sender_count,
+    nonces: [sender_count]u64 = @as([sender_count]u64, @splat(0)),
     data_pool: [512]u8,
     blob_hashes: [6][32]u8,
 
@@ -348,7 +349,7 @@ const Actors = struct {
             if (random.uintLessThan(u8, 3) == 0) byte.* = 0;
         }
         for (&actors.blob_hashes, 0..) |*hash, index| {
-            hash.* = [_]u8{@as(u8, @intCast(index + 1))} ** 32;
+            hash.* = @as([32]u8, @splat(@as(u8, @intCast(index + 1))));
             hash[0] = 0x01;
         }
         // Prague and later call both request system contracts every block.
@@ -865,8 +866,8 @@ fn sizeGateOptions() block_builder.BuildBlockOptions {
     return .{
         .hardfork_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
         .withdrawals = &.{},
-        .parent_beacon_block_root = [_]u8{0} ** 32,
-        .parent_hash = [_]u8{0x11} ** 32,
+        .parent_beacon_block_root = @as([32]u8, @splat(0)),
+        .parent_hash = @as([32]u8, @splat(0x11)),
     };
 }
 
@@ -927,8 +928,8 @@ test "property: EIP-7934 cap is exact at 8,388,608 bytes on Osaka and absent on 
                 .value = random.int(u256) >> random.int(u8),
                 .data = calldata[0..8_300_000],
                 .v = random.int(u64) >> random.int(u6),
-                .r = [_]u8{0} ** 32,
-                .s = [_]u8{0} ** 32,
+                .r = @as([32]u8, @splat(0)),
+                .s = @as([32]u8, @splat(0)),
             },
         };
         random.bytes(&item.tx.r);
@@ -1033,8 +1034,8 @@ test "property: EIP-7934 exact-fit Osaka block builds, one more byte is rejected
                 .value = 1,
                 .data = calldata[0..data_len],
                 .v = 27,
-                .r = [_]u8{0} ** 32,
-                .s = [_]u8{0} ** 32,
+                .r = @as([32]u8, @splat(0)),
+                .s = @as([32]u8, @splat(0)),
             },
         };
         if (index < tx_count - 1) first_five_size += block_builder.executionTxRlpSize(item.*, 1);
@@ -1510,7 +1511,7 @@ fn keccakLit(comptime bytes: []const u8) [32]u8 {
 /// Header fields are given already RLP-encoded, so a seed can carry a
 /// malformed or non-canonical field.
 const HeaderLit = struct {
-    parent_hash: [32]u8 = [_]u8{0} ** 32,
+    parent_hash: [32]u8 = @as([32]u8, @splat(0)),
     number: []const u8 = &.{0x80},
     gas_limit: []const u8 = &.{ 0x83, 0x0f, 0x42, 0x40 },
     gas_used: []const u8 = &.{0x80},
@@ -1520,17 +1521,17 @@ const HeaderLit = struct {
     tail: []const []const u8 = &.{&.{0x07}},
 };
 
-const hash_lit = rlpStringLit(&([_]u8{0x11} ** 32));
+const hash_lit = rlpStringLit(&(@as([32]u8, @splat(0x11))));
 
 fn headerLit(comptime spec: HeaderLit) []const u8 {
     const fields = [_][]const u8{
         rlpStringLit(&spec.parent_hash),
         rlpStringLit(&primitives.BlockHeader.EMPTY_OMMERS_HASH),
-        rlpStringLit(&([_]u8{0xaa} ** 20)),
+        rlpStringLit(&(@as([20]u8, @splat(0xaa)))),
         hash_lit,
         hash_lit,
         hash_lit,
-        rlpStringLit(&([_]u8{0} ** 256)),
+        rlpStringLit(&(@as([256]u8, @splat(0)))),
         &.{0x80},
         spec.number,
         spec.gas_limit,
@@ -1538,7 +1539,7 @@ fn headerLit(comptime spec: HeaderLit) []const u8 {
         spec.timestamp,
         spec.extra_data,
         hash_lit,
-        rlpStringLit(&([_]u8{0} ** 8)),
+        rlpStringLit(&(@as([8]u8, @splat(0)))),
     };
     return comptime rlpListLit(&fields ++ spec.tail);
 }
@@ -1569,7 +1570,7 @@ const cancun_tail_lit = [_][]const u8{
     hash_lit,
 };
 const prague_tail_lit = cancun_tail_lit ++ [_][]const u8{hash_lit};
-const withdrawal_lit = rlpListLit(&.{ &.{0x01}, &.{0x02}, rlpStringLit(&([_]u8{0xbb} ** 20)), &.{ 0x82, 0x03, 0xe8 } });
+const withdrawal_lit = rlpListLit(&.{ &.{0x01}, &.{0x02}, rlpStringLit(&(@as([20]u8, @splat(0xbb)))), &.{ 0x82, 0x03, 0xe8 } });
 const legacy_tx_lit = rlpListLit(&.{ &.{0x80}, &.{0x01}, &.{ 0x82, 0x52, 0x08 }, &.{0x80}, &.{0x80}, &.{0x80}, &.{0x1b}, &.{0x01}, &.{0x01} });
 const typed_tx_lit = rlpStringLit(&[_]u8{0x02} ++ rlpListLit(&.{ &.{0x01}, &.{0x80}, &.{0x80} }));
 /// Type-3 envelope whose first payload item is a list: the network wrapper
@@ -1599,7 +1600,7 @@ const fuzz_corpus = [_][]const u8{
     // Truncated genesis block.
     genesis_block_lit[0 .. genesis_block_lit.len / 2],
     // Header with 14 fields; block with two and with five body fields.
-    blockLit(rlpListLit(&([_][]const u8{hash_lit} ** 14)), &empty_body_lit),
+    blockLit(rlpListLit(&(@as([14][]const u8, @splat(hash_lit)))), &empty_body_lit),
     blockLit(genesis_header_lit, &.{empty_list_lit}),
     blockLit(genesis_header_lit, &.{ empty_list_lit, empty_list_lit, empty_list_lit, empty_list_lit }),
     // Ommer nested deeper than Voltaire's RLP recursion limit.
@@ -1619,7 +1620,7 @@ const ImportOutcome = struct {
     block_count: usize = 0,
     transaction_count: usize = 0,
     head_block_number: u64 = 0,
-    head_hash: [32]u8 = [_]u8{0} ** 32,
+    head_hash: [32]u8 = @as([32]u8, @splat(0)),
     owned_bodies: usize = 0,
     stored_blocks: usize = 0,
 };
@@ -1657,7 +1658,7 @@ fn importOnce(
 ) anyerror!ImportOutcome {
     var chain = try blockchain_mod.Blockchain.init(allocator, null);
     defer chain.deinit();
-    var owned_block_bodies = std.ArrayList(chain_import.OwnedBlockBody){};
+    var owned_block_bodies: std.ArrayList(chain_import.OwnedBlockBody) = .empty;
     defer {
         for (owned_block_bodies.items) |*body| body.deinit(allocator);
         owned_block_bodies.deinit(allocator);
@@ -1854,5 +1855,5 @@ test "KNOWN-BUG repro (skipped until patched): chain import must reject non-cano
 
 test "fuzz: chain_import.importChainBytesWithOptions never panics, overflows or leaks on arbitrary RLP" {
     try fuzzImportChainBytes({}, &.{});
-    try std.testing.fuzz({}, fuzzImportChainBytes, .{ .corpus = fuzz_corpus[1..] });
+    try byte_input.fuzz({}, fuzzImportChainBytes, .{ .corpus = fuzz_corpus[1..] });
 }

@@ -138,7 +138,7 @@ test "blocking column flush drains each job once and reports worker errors after
         var probe = Probe{};
         try drain(&probe, Probe.visit, &indices, width);
         for (&probe.visits, 0..) |*counter, i| {
-            const visited = std.mem.indexOfScalar(usize, &indices, i) != null;
+            const visited = std.mem.findScalar(usize, &indices, i) != null;
             try std.testing.expectEqual(@as(usize, @intFromBool(visited)), counter.load(.monotonic));
         }
         var failed = Probe{ .fail = true };

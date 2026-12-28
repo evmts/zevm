@@ -2,6 +2,7 @@
 //! between in-process `NodeRuntime`s. Covers multi-peer download, a reorg
 //! onto a longer fork, and Engine-API-triggered ancestor backfill.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const service_mod = @import("service.zig");
 const enode = @import("enode.zig");
@@ -25,7 +26,7 @@ pub fn rpc(rt: *runtime_mod.NodeRuntime, body: []const u8) !void {
     const response = (try pipeline.handleJsonRpcBytes(t.allocator, body, &handlers, .{})) orelse
         return error.NoResponse;
     defer t.allocator.free(response);
-    if (std.mem.indexOf(u8, response, "\"error\"") != null) {
+    if (std.mem.find(u8, response, "\"error\"") != null) {
         std.log.err("rpc failed {s}: {s}", .{ body, response });
         return error.RpcFailed;
     }
@@ -46,12 +47,12 @@ pub fn mineTransfer(rt: *runtime_mod.NodeRuntime, account: usize, nonce: u64, to
         .nonce = nonce,
         .gas_price = 10_000_000_000,
         .gas_limit = 21_000,
-        .to = primitives.Address{ .bytes = [_]u8{to_byte} ** 20 },
+        .to = primitives.Address{ .bytes = @as([20]u8, @splat(to_byte)) },
         .value = 1000 + @as(u256, to_byte),
         .data = &.{},
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
     const key = genesis.DEV_ACCOUNTS[account].private_key;
     const signed = try tx_encoding.signLegacyTransaction(t.allocator, tx, key, 31337);
@@ -83,7 +84,7 @@ pub fn waitHead(rt: *runtime_mod.NodeRuntime, want: u64) !void {
     var waited_ms: u64 = 0;
     while (waited_ms < 60_000) : (waited_ms += 10) {
         if (head(rt) >= want) return;
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        native_io.sleep(10 * std.time.ns_per_ms);
     }
     return error.Timeout;
 }
@@ -92,7 +93,7 @@ pub fn waitPeers(svc: *service_mod.Service, want: usize) !void {
     var waited_ms: u64 = 0;
     while (waited_ms < 15_000) : (waited_ms += 10) {
         if (svc.peerCount() >= want) return;
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        native_io.sleep(10 * std.time.ns_per_ms);
     }
     return error.Timeout;
 }
@@ -133,7 +134,7 @@ pub fn enodeOf(rt: *runtime_mod.NodeRuntime) !enode.Enode {
     return enode.Enode.parse(rt.p2p_enode.?);
 }
 
-const no_key = enode.NodeKey{ .private_key = [_]u8{0} ** 32, .public_key = [_]u8{0} ** 64 };
+const no_key = enode.NodeKey{ .private_key = @as([32]u8, @splat(0)), .public_key = @as([64]u8, @splat(0)) };
 
 test "p2p sync loopback: one node downloads from two peers in disjoint ranges" {
     var node_a = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
@@ -216,7 +217,7 @@ fn waitCounter(counter: *const std.atomic.Value(u64), want: u64) !void {
     var waited_ms: u64 = 0;
     while (waited_ms < 15_000) : (waited_ms += 10) {
         if (counter.load(.seq_cst) >= want) return;
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        native_io.sleep(10 * std.time.ns_per_ms);
     }
     return error.Timeout;
 }
@@ -225,7 +226,7 @@ fn waitPeerCount(svc: *service_mod.Service, want: usize) !void {
     var waited_ms: u64 = 0;
     while (waited_ms < 15_000) : (waited_ms += 10) {
         if (svc.peerCount() == want) return;
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        native_io.sleep(10 * std.time.ns_per_ms);
     }
     return error.Timeout;
 }
@@ -252,7 +253,7 @@ test "p2p sync loopback: two well-behaved peers on different heads keep their he
     defer svc_b.stop();
     // A sees a longer chain on B and recognizes it as another branch.
     try waitCounter(&svc_a.downloader.sessions_diverged, 1);
-    std.Thread.sleep(500 * std.time.ns_per_ms);
+    native_io.sleep(500 * std.time.ns_per_ms);
 
     // A longer, different branch is not authority to switch heads.
     try t.expectEqual(@as(u64, 3), head(&node_a));
@@ -288,7 +289,7 @@ test "p2p sync loopback: a peer goes offline, comes back, and sync resumes" {
     }
     // A is offline. B notices, stays healthy, and reports that it is not syncing.
     try waitPeerCount(svc_b, 0);
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    native_io.sleep(200 * std.time.ns_per_ms);
     try t.expectEqual(@as(u64, 30), head(&node_b));
     try t.expect(!node_b.p2p_syncing.load(.seq_cst));
 
@@ -325,7 +326,7 @@ test "p2p sync loopback: engine import backfills unknown ancestors from peers" {
     const svc_b = try startService(&node_b, &.{try enodeOf(&node_a)}, .{ .node_key = no_key, .auto_sync = false });
     defer svc_b.stop();
     try waitPeers(svc_b, 1);
-    std.Thread.sleep(200 * std.time.ns_per_ms);
+    native_io.sleep(200 * std.time.ns_per_ms);
     try t.expectEqual(@as(u64, 0), head(&node_b));
 
     // What engine_newPayload + engine_forkchoiceUpdated do for A's head block.

@@ -40,7 +40,7 @@ pub const MessageCode = enum(u8) {
 
     /// Absolute RLPx message ID when eth directly follows the base protocol.
     pub fn wireId(self: MessageCode) u64 {
-        return message_id_offset + @intFromEnum(self);
+        return message_id_offset + @backingInt(self);
     }
 };
 

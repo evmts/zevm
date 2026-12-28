@@ -1,5 +1,6 @@
 //! Native OS clock adapter backed by `std.time`.
 const std = @import("std");
+const native_io = @import("io.zig");
 const platform_clock = @import("../clock.zig");
 
 pub const NativeClock = struct {
@@ -18,13 +19,13 @@ pub const NativeClock = struct {
     }
 
     fn nowUnixSeconds(_: *anyopaque) u64 {
-        const now = std.time.timestamp();
+        const now = native_io.timestamp();
         if (now <= 0) return 0;
         return @intCast(now);
     }
 
     fn nowMonotonicNs(_: *anyopaque) i128 {
-        return std.time.nanoTimestamp();
+        return native_io.nanoTimestamp();
     }
 };
 

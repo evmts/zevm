@@ -101,7 +101,7 @@ pub const BlockLayer = struct {
         const gop = try self.wiped_storage.getOrPut(self.allocator, account_hash);
         if (!gop.found_existing) self.approx_bytes += 48;
         // Purge any pre-wipe storage slots already staged in this layer for `account_hash`.
-        var to_remove = std.ArrayListUnmanaged([64]u8).empty;
+        var to_remove = std.ArrayList([64]u8).empty;
         defer to_remove.deinit(self.allocator);
         var sit = self.storage.keyIterator();
         while (sit.next()) |sk| {
@@ -325,17 +325,17 @@ pub const BlockLayer = struct {
 
 test "BlockLayer stores flat diffs, wipes, code, and trie nodes without leaks" {
     const allocator = std.testing.allocator;
-    var layer = BlockLayer.init(allocator, 1, [_]u8{1} ** 32, [_]u8{0} ** 32, [_]u8{2} ** 32);
+    var layer = BlockLayer.init(allocator, 1, @as([32]u8, @splat(1)), @as([32]u8, @splat(0)), @as([32]u8, @splat(2)));
     defer layer.deinit();
 
-    const ah = [_]u8{0xaa} ** 32;
-    const sk = [_]u8{0xaa} ** 32 ++ [_]u8{0xbb} ** 32;
+    const ah = @as([32]u8, @splat(0xaa));
+    const sk = @as([32]u8, @splat(0xaa)) ++ @as([32]u8, @splat(0xbb));
     try layer.putAccount(ah, .{ .nonce = 1, .balance = 50 });
     try layer.putStorage(sk, 111);
     try layer.markStorageWiped(ah);
     try std.testing.expect(layer.storage.get(sk) == null);
     try layer.putStorage(sk, 999);
-    try layer.putCode([_]u8{0xcc} ** 32, "\x60\x00");
+    try layer.putCode(@as([32]u8, @splat(0xcc)), "\x60\x00");
     try layer.putTrieAccount("p1", "node-v1");
     try layer.putTrieAccount("p1", "node-v2");
     try layer.putTrieStorage("sp1", null);
@@ -355,8 +355,8 @@ test "BlockLayer reserved trie storage owns paths, replaces values and accounts 
     const capacity = layer.trie_storage.capacity();
     try std.testing.expectEqual(@as(usize, 0), layer.approx_bytes);
     try std.testing.expectEqual(@as(u32, 0), layer.trie_storage.count());
-    var key = [_]u8{0} ** 33;
-    var value = [_]u8{0} ** 32;
+    var key = @as([33]u8, @splat(0));
+    var value = @as([32]u8, @splat(0));
     for (0..64) |i| {
         key[32] = @intCast(i);
         value[0] = @intCast(i);
@@ -415,8 +415,8 @@ test "BlockLayer handles failed growth, reusing old bytes, moves and empty value
 fn testOversizeFailure(allocator: std.mem.Allocator) !void {
     var layer = BlockLayer.init(allocator, 1, @splat(1), @splat(0), @splat(2));
     defer layer.deinit();
-    const large = [_]u8{13} ** 2048;
-    const long_key = [_]u8{77} ** 128;
+    const large = @as([2048]u8, @splat(13));
+    const long_key = @as([128]u8, @splat(77));
     layer.putTrieAccount("", &large) catch |err| {
         try std.testing.expectEqual(0, layer.trie_accounts.count());
         try std.testing.expect(layer.first == null and layer.extra.first == null);
@@ -445,7 +445,7 @@ test "BlockLayer compacts sparse pages in place and drops individual overflow al
     defer layer.deinit();
     const n = 512;
     var keep: [n]bool = undefined;
-    const value = [_]u8{51} ** 512;
+    const value = @as([512]u8, @splat(51));
     var key: [4]u8 = undefined;
     for (0..n) |i| {
         std.mem.writeInt(u32, &key, @intCast(i), .little);
@@ -453,7 +453,7 @@ test "BlockLayer compacts sparse pages in place and drops individual overflow al
         try layer.putTrieStorage(&key, &value);
         keep[i] = layer.tail != old;
         if (!keep[i]) {
-            try layer.putTrieStorage(&key, &([_]u8{4} ** 513));
+            try layer.putTrieStorage(&key, &(@as([513]u8, @splat(4))));
             try layer.putTrieStorage(&key, null);
         }
     }

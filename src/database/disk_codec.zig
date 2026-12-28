@@ -40,12 +40,12 @@ pub const Writer = struct {
 
     pub fn optHash(self: Writer, value: ?[32]u8) !void {
         try self.flag(value != null);
-        try self.bytes(&(value orelse [_]u8{0} ** 32));
+        try self.bytes(&(value orelse @as([32]u8, @splat(0))));
     }
 
     pub fn optAddress(self: Writer, value: ?primitives.Address) !void {
         try self.flag(value != null);
-        try self.bytes(&(if (value) |a| a.bytes else [_]u8{0} ** 20));
+        try self.bytes(&(if (value) |a| a.bytes else @as([20]u8, @splat(0))));
     }
 
     /// Compact big-endian u256: 1-byte length (0..32) + minimal non-zero bytes.
@@ -220,7 +220,7 @@ fn encodeReceiptV2(
         flags |= RF_HAS_STATUS;
         if (st.success) flags |= RF_STATUS_SUCCESS;
     }
-    var extra: u8 = @intFromEnum(r.type) & RE_TYPE_MASK;
+    var extra: u8 = @backingInt(r.type) & RE_TYPE_MASK;
     if (block_override) extra |= RE_BLOCK_OVERRIDE;
     if (status_gas_override) extra |= RE_STATUS_GAS_OVERRIDE;
 
@@ -289,7 +289,7 @@ fn encodeReceipt(w: Writer, r: primitives.Receipt.Receipt) !void {
     try w.int(u256, if (r.status) |s| s.gas_used else 0);
     try w.optHash(r.root);
     try w.int(u256, r.effective_gas_price);
-    try w.int(u8, @intFromEnum(r.type));
+    try w.int(u8, @backingInt(r.type));
     try w.optInt(u256, r.blob_gas_used);
     try w.optInt(u256, r.blob_gas_price);
 }
@@ -357,7 +357,7 @@ fn decodeReceiptV2(
     const flags = try r.int(u8);
     const extra = try r.int(u8);
     const type_byte = extra & RE_TYPE_MASK;
-    if (type_byte > @intFromEnum(primitives.Receipt.TransactionType.eip7702)) return error.CorruptRecord;
+    if (type_byte > @backingInt(primitives.Receipt.TransactionType.eip7702)) return error.CorruptRecord;
     if ((extra & ~@as(u8, RE_TYPE_MASK | RE_BLOCK_OVERRIDE | RE_STATUS_GAS_OVERRIDE)) != 0) return error.CorruptRecord;
 
     const tx_hash = try r.fixed(32);
@@ -382,7 +382,7 @@ fn decodeReceiptV2(
         logs[filled] = try decodeLogV2(allocator, r, block_number, tx_hash, tx_index);
     }
 
-    const bloom = if ((flags & RF_HAS_BLOOM) != 0) try r.fixed(256) else [_]u8{0} ** 256;
+    const bloom = if ((flags & RF_HAS_BLOOM) != 0) try r.fixed(256) else @as([256]u8, @splat(0));
     const status_gas = if ((extra & RE_STATUS_GAS_OVERRIDE) != 0) try r.compactU256() else gas_used;
     const root: ?[32]u8 = if ((flags & RF_HAS_ROOT) != 0) try r.fixed(32) else null;
     const effective_gas_price = try r.compactU256();
@@ -406,7 +406,7 @@ fn decodeReceiptV2(
             null,
         .root = root,
         .effective_gas_price = effective_gas_price,
-        .type = @enumFromInt(type_byte),
+        .type = @fromBackingInt(@intCast(type_byte)),
         .blob_gas_used = blob_gas_used,
         .blob_gas_price = blob_gas_price,
     };
@@ -471,7 +471,7 @@ fn decodeReceipt(allocator: std.mem.Allocator, r: *Reader) !primitives.Receipt.R
     const root = try r.optHash();
     const effective_gas_price = try r.int(u256);
     const type_byte = try r.int(u8);
-    if (type_byte > @intFromEnum(primitives.Receipt.TransactionType.eip7702)) return error.CorruptRecord;
+    if (type_byte > @backingInt(primitives.Receipt.TransactionType.eip7702)) return error.CorruptRecord;
     return .{
         .transaction_hash = tx_hash,
         .transaction_index = tx_index,
@@ -487,7 +487,7 @@ fn decodeReceipt(allocator: std.mem.Allocator, r: *Reader) !primitives.Receipt.R
         .status = if (has_status) .{ .success = success, .gas_used = status_gas } else null,
         .root = root,
         .effective_gas_price = effective_gas_price,
-        .type = @enumFromInt(type_byte),
+        .type = @fromBackingInt(@intCast(type_byte)),
         .blob_gas_used = try r.optInt(u256),
         .blob_gas_price = try r.optInt(u256),
     };
@@ -687,29 +687,29 @@ fn scanReceiptLogsV2(
 
 test "disk codec receipts roundtrip with logs" {
     const allocator = std.testing.allocator;
-    const topics = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    const topics = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
     const logs = [_]primitives.EventLog.EventLog{.{
-        .address = .{ .bytes = [_]u8{0x11} ** 20 },
+        .address = .{ .bytes = @as([20]u8, @splat(0x11)) },
         .topics = &topics,
         .data = "payload",
         .block_number = 7,
-        .transaction_hash = [_]u8{0x22} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x22)),
         .transaction_index = 0,
         .log_index = 3,
         .removed = false,
     }};
     const receipts = [_]primitives.Receipt.Receipt{.{
-        .transaction_hash = [_]u8{0x22} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x22)),
         .transaction_index = 0,
-        .block_hash = [_]u8{0x33} ** 32,
+        .block_hash = @as([32]u8, @splat(0x33)),
         .block_number = 7,
-        .sender = .{ .bytes = [_]u8{0x44} ** 20 },
+        .sender = .{ .bytes = @as([20]u8, @splat(0x44)) },
         .to = null,
         .cumulative_gas_used = 21_000,
         .gas_used = 21_000,
-        .contract_address = .{ .bytes = [_]u8{0x55} ** 20 },
+        .contract_address = .{ .bytes = @as([20]u8, @splat(0x55)) },
         .logs = &logs,
-        .logs_bloom = [_]u8{0x01} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0x01)),
         .status = .{ .success = true, .gas_used = 21_000 },
         .root = null,
         .effective_gas_price = 7,
@@ -717,7 +717,7 @@ test "disk codec receipts roundtrip with logs" {
         .blob_gas_used = null,
         .blob_gas_price = 9,
     }};
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try encodeReceipts(.{ .allocator = allocator, .out = &buf }, &receipts);
 
@@ -741,20 +741,20 @@ test "disk codec receipts roundtrip with logs" {
 
 test "scanReceiptLogs matches decodeReceipts across multi-receipt payloads" {
     const allocator = std.testing.allocator;
-    const topics_a = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
-    const topics_b = [_][32]u8{[_]u8{0xcc} ** 32};
+    const topics_a = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
+    const topics_b = [_][32]u8{@as([32]u8, @splat(0xcc))};
     const logs0 = [_]primitives.EventLog.EventLog{.{
-        .address = .{ .bytes = [_]u8{0x11} ** 20 },
+        .address = .{ .bytes = @as([20]u8, @splat(0x11)) },
         .topics = &topics_a,
         .data = "first",
         .block_number = 7,
-        .transaction_hash = [_]u8{0x22} ** 32,
+        .transaction_hash = @as([32]u8, @splat(0x22)),
         .transaction_index = 0,
         .log_index = 0,
         .removed = false,
     }};
     const logs1 = [_]primitives.EventLog.EventLog{.{
-        .address = .{ .bytes = [_]u8{0x66} ** 20 },
+        .address = .{ .bytes = @as([20]u8, @splat(0x66)) },
         .topics = &topics_b,
         .data = "second-log",
         .block_number = null,
@@ -765,17 +765,17 @@ test "scanReceiptLogs matches decodeReceipts across multi-receipt payloads" {
     }};
     const receipts = [_]primitives.Receipt.Receipt{
         .{
-            .transaction_hash = [_]u8{0x22} ** 32,
+            .transaction_hash = @as([32]u8, @splat(0x22)),
             .transaction_index = 0,
-            .block_hash = [_]u8{0x33} ** 32,
+            .block_hash = @as([32]u8, @splat(0x33)),
             .block_number = 7,
-            .sender = .{ .bytes = [_]u8{0x44} ** 20 },
-            .to = .{ .bytes = [_]u8{0x77} ** 20 },
+            .sender = .{ .bytes = @as([20]u8, @splat(0x44)) },
+            .to = .{ .bytes = @as([20]u8, @splat(0x77)) },
             .cumulative_gas_used = 21_000,
             .gas_used = 21_000,
             .contract_address = null,
             .logs = &logs0,
-            .logs_bloom = [_]u8{0x01} ** 256,
+            .logs_bloom = @as([256]u8, @splat(0x01)),
             .status = .{ .success = true, .gas_used = 21_000 },
             .root = null,
             .effective_gas_price = 7,
@@ -784,26 +784,26 @@ test "scanReceiptLogs matches decodeReceipts across multi-receipt payloads" {
             .blob_gas_price = null,
         },
         .{
-            .transaction_hash = [_]u8{0x88} ** 32,
+            .transaction_hash = @as([32]u8, @splat(0x88)),
             .transaction_index = 1,
-            .block_hash = [_]u8{0x33} ** 32,
+            .block_hash = @as([32]u8, @splat(0x33)),
             .block_number = 7,
-            .sender = .{ .bytes = [_]u8{0x99} ** 20 },
+            .sender = .{ .bytes = @as([20]u8, @splat(0x99)) },
             .to = null,
             .cumulative_gas_used = 63_000,
             .gas_used = 42_000,
-            .contract_address = .{ .bytes = [_]u8{0x55} ** 20 },
+            .contract_address = .{ .bytes = @as([20]u8, @splat(0x55)) },
             .logs = &logs1,
-            .logs_bloom = [_]u8{0x02} ** 256,
+            .logs_bloom = @as([256]u8, @splat(0x02)),
             .status = null,
-            .root = [_]u8{0xab} ** 32,
+            .root = @as([32]u8, @splat(0xab)),
             .effective_gas_price = 12,
             .type = .eip4844,
             .blob_gas_used = 131_072,
             .blob_gas_price = 9,
         },
     };
-    var buf = std.ArrayList(u8){};
+    var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
     try encodeReceipts(.{ .allocator = allocator, .out = &buf }, &receipts);
 
@@ -811,19 +811,19 @@ test "scanReceiptLogs matches decodeReceipts across multi-receipt payloads" {
         seen: usize = 0,
         fn onLog(self: *@This(), item: RawScannedLog) !bool {
             if (self.seen == 0) {
-                try std.testing.expectEqual([_]u8{0x11} ** 20, item.address.bytes);
+                try std.testing.expectEqual(@as([20]u8, @splat(0x11)), item.address.bytes);
                 try std.testing.expectEqual(@as(u32, 2), item.topic_count);
                 try std.testing.expectEqualSlices(u8, "first", item.data);
                 try std.testing.expectEqual(@as(u64, 7), item.block_number);
-                try std.testing.expectEqual([_]u8{0x22} ** 32, item.transaction_hash);
+                try std.testing.expectEqual(@as([32]u8, @splat(0x22)), item.transaction_hash);
                 try std.testing.expectEqual(@as(u32, 0), item.transaction_index);
                 try std.testing.expect(!item.removed);
             } else if (self.seen == 1) {
-                try std.testing.expectEqual([_]u8{0x66} ** 20, item.address.bytes);
+                try std.testing.expectEqual(@as([20]u8, @splat(0x66)), item.address.bytes);
                 try std.testing.expectEqual(@as(u32, 1), item.topic_count);
                 try std.testing.expectEqualSlices(u8, "second-log", item.data);
                 try std.testing.expectEqual(@as(u64, 7), item.block_number);
-                try std.testing.expectEqual([_]u8{0x88} ** 32, item.transaction_hash);
+                try std.testing.expectEqual(@as([32]u8, @splat(0x88)), item.transaction_hash);
                 try std.testing.expectEqual(@as(u32, 1), item.transaction_index);
                 try std.testing.expect(item.removed);
             }
@@ -848,7 +848,7 @@ test "scanReceiptLogs matches decodeReceipts across multi-receipt payloads" {
     try std.testing.expectEqual(@as(usize, 1), stop.seen);
 
     // Legacy v1 encoded payloads must still decode and scan identically.
-    var v1_buf = std.ArrayList(u8){};
+    var v1_buf = std.ArrayList(u8).empty;
     defer v1_buf.deinit(allocator);
     try encodeReceiptsV1(.{ .allocator = allocator, .out = &v1_buf }, &receipts);
     var v1_reader = Reader.init(v1_buf.items);

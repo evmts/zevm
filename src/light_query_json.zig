@@ -35,8 +35,8 @@ pub fn bytes(a: std.mem.Allocator, v: std.json.Value) ![]const u8 {
     };
 }
 
-pub fn object(a: std.mem.Allocator) std.json.Value {
-    return .{ .object = std.json.ObjectMap.init(a) };
+pub fn object(_: std.mem.Allocator) std.json.Value {
+    return .{ .object = .empty };
 }
 
 pub fn array(a: std.mem.Allocator) std.json.Value {
@@ -45,7 +45,8 @@ pub fn array(a: std.mem.Allocator) std.json.Value {
 
 pub fn project(a: std.mem.Allocator, v: std.json.Value, names: []const []const u8) !std.json.Value {
     var out = object(a);
-    for (names) |name| try out.object.put(name, try field(v, name));
+    errdefer out.object.deinit(a);
+    for (names) |name| try out.object.put(a, name, try field(v, name));
     return out;
 }
 
@@ -86,9 +87,9 @@ pub fn checkClaim(v: std.json.Value, name: []const u8, expected: std.json.Value)
     return error.ProofVerifyFailed;
 }
 
-pub fn putClaim(v: *std.json.Value, source: std.json.Value, name: []const u8, expected: std.json.Value) !void {
+pub fn putClaim(a: std.mem.Allocator, v: *std.json.Value, source: std.json.Value, name: []const u8, expected: std.json.Value) !void {
     try checkClaim(source, name, expected);
-    try v.object.put(name, expected);
+    try v.object.put(a, name, expected);
 }
 
 pub fn clone(a: std.mem.Allocator, v: std.json.Value) std.mem.Allocator.Error!std.json.Value {
@@ -96,7 +97,7 @@ pub fn clone(a: std.mem.Allocator, v: std.json.Value) std.mem.Allocator.Error!st
         .object => |obj| {
             var out = object(a);
             errdefer deinit(a, &out);
-            try out.object.ensureTotalCapacity(obj.count());
+            try out.object.ensureTotalCapacity(a, obj.count());
             var it = obj.iterator();
             while (it.next()) |entry| {
                 const key = try a.dupe(u8, entry.key_ptr.*);
@@ -126,7 +127,7 @@ pub fn deinit(a: std.mem.Allocator, v: *std.json.Value) void {
                 a.free(entry.key_ptr.*);
                 deinit(a, entry.value_ptr);
             }
-            obj.deinit();
+            obj.deinit(a);
         },
         .array => |*arr| {
             for (arr.items) |*item| deinit(a, item);
@@ -143,8 +144,8 @@ test "light query JSON result owns its nested strings and keys" {
     defer arr.array.deinit();
     try arr.array.append(.{ .string = "0x12" });
     var obj = object(a);
-    defer obj.object.deinit();
-    try obj.object.put("logs", arr);
+    defer obj.object.deinit(a);
+    try obj.object.put(a, "logs", arr);
     var copy = try clone(a, obj);
     defer deinit(a, &copy);
     try std.testing.expectEqualStrings("0x12", (try field(copy, "logs")).array.items[0].string);

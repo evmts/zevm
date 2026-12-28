@@ -4,6 +4,7 @@
 //! `ZEVM_LSM_PROP_SEED=<n> zig build fuzz -Dfuzz-filter="property: LSM"`.
 //! `ZEVM_LSM_PROP_CASES=<n>` sets how many seeds to run from there.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const kv = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
 
@@ -71,7 +72,7 @@ fn run(steps: []const Step, background: bool) !void {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     const options = lsm.Options{
         .memtable_bytes = 24 * 1024,
@@ -91,7 +92,7 @@ fn run(steps: []const Step, background: bool) !void {
     var pinned: ?Pin = null;
     defer if (pinned) |pin| pin.iterator.deinit();
     var tag: u32 = 0;
-    var out = std.ArrayList(u8){};
+    var out = std.ArrayList(u8).empty;
     defer out.deinit(allocator);
     var lo_key: [32]u8 = undefined;
     var hi_key: [32]u8 = undefined;
@@ -187,8 +188,8 @@ fn shrink(steps: *[24]Step, background: bool) []Step {
     return steps[0..len];
 }
 
-fn envInt(name: []const u8, default: u64) !u64 {
-    return std.fmt.parseInt(u64, std.posix.getenv(name) orelse return default, 10);
+fn envInt(comptime name: [:0]const u8, default: u64) !u64 {
+    return std.fmt.parseInt(u64, native_io.getenv(name) orelse return default, 10);
 }
 
 test "property: LSM store matches a dense model across batches, compaction, pins and reopen" {

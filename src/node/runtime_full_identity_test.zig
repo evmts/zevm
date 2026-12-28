@@ -61,11 +61,11 @@ fn storeDigest(datadir: []const u8) ![32]u8 {
     defer arena.deinit();
     const allocator = arena.allocator();
     const kv_path = try std.fs.path.join(allocator, &.{ datadir, "kv" });
-    var dir = try std.fs.cwd().openDir(kv_path, .{ .iterate = true });
-    defer dir.close();
-    var names = std.ArrayListUnmanaged([]const u8).empty;
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, kv_path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var names = std.ArrayList([]const u8).empty;
     var walker = try dir.walk(allocator);
-    while (try walker.next()) |entry| {
+    while (try walker.next(std.testing.io)) |entry| {
         if (entry.kind == .file) try names.append(allocator, try allocator.dupe(u8, entry.path));
     }
     std.mem.sort([]const u8, names.items, {}, struct {
@@ -75,7 +75,7 @@ fn storeDigest(datadir: []const u8) ![32]u8 {
     }.less);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     for (names.items) |name| {
-        const bytes = try dir.readFileAlloc(allocator, name, 1 << 30);
+        const bytes = try dir.readFileAlloc(std.testing.io, name, allocator, .limited(1 << 30 + 1));
         var len: [8]u8 = undefined;
         std.mem.writeInt(u64, &len, bytes.len, .big);
         hasher.update(name);
@@ -95,7 +95,7 @@ fn setStoredChainId(config: runtime_mod.NodeConfig, value: ?[]const u8) !void {
 }
 
 fn storedChainId(rt: *runtime_mod.NodeRuntime) !?u64 {
-    var value = std.ArrayList(u8){};
+    var value = std.ArrayList(u8).empty;
     defer value.deinit(std.testing.allocator);
     if (!try rt.full.?.node.kv.get(.meta, flat_keys.meta_chain_id, &value, std.testing.allocator)) return null;
     try std.testing.expectEqual(@as(usize, 8), value.items.len);
@@ -119,11 +119,11 @@ test "flat_lsm datadir refuses another genesis file" {
     const allocator = std.testing.allocator;
     var datadir = try fixtures.TmpDatadir.init(allocator);
     defer datadir.deinit(allocator);
-    try datadir.tmp.dir.writeFile(.{ .sub_path = "a.json", .data = genesis_a });
-    try datadir.tmp.dir.writeFile(.{ .sub_path = "b.json", .data = genesis_b });
-    const path_a = try datadir.tmp.dir.realpathAlloc(allocator, "a.json");
+    try datadir.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.json", .data = genesis_a });
+    try datadir.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.json", .data = genesis_b });
+    const path_a = try datadir.tmp.dir.realPathFileAlloc(std.testing.io, "a.json", allocator);
     defer allocator.free(path_a);
-    const path_b = try datadir.tmp.dir.realpathAlloc(allocator, "b.json");
+    const path_b = try datadir.tmp.dir.realPathFileAlloc(std.testing.io, "b.json", allocator);
     defer allocator.free(path_b);
 
     try expectOpensAt(genesisConfig(datadir.path, path_a), 0);
@@ -139,8 +139,8 @@ test "flat_lsm dev datadir refuses a genesis file" {
     var datadir = try fixtures.TmpDatadir.init(allocator);
     defer datadir.deinit(allocator);
     try seedDevDatadir(datadir.path);
-    try datadir.tmp.dir.writeFile(.{ .sub_path = "a.json", .data = genesis_a });
-    const path_a = try datadir.tmp.dir.realpathAlloc(allocator, "a.json");
+    try datadir.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.json", .data = genesis_a });
+    const path_a = try datadir.tmp.dir.realPathFileAlloc(std.testing.io, "a.json", allocator);
     defer allocator.free(path_a);
 
     try expectRefused(error.DataDirGenesisMismatch, genesisConfig(datadir.path, path_a));
@@ -171,8 +171,8 @@ test "flat_lsm datadir without a stored chain id still refuses another genesis" 
     const allocator = std.testing.allocator;
     var datadir = try fixtures.TmpDatadir.init(allocator);
     defer datadir.deinit(allocator);
-    try datadir.tmp.dir.writeFile(.{ .sub_path = "a.json", .data = genesis_a });
-    const path_a = try datadir.tmp.dir.realpathAlloc(allocator, "a.json");
+    try datadir.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.json", .data = genesis_a });
+    const path_a = try datadir.tmp.dir.realPathFileAlloc(std.testing.io, "a.json", allocator);
     defer allocator.free(path_a);
     try setStoredChainId(genesisConfig(datadir.path, path_a), null);
 
@@ -207,7 +207,7 @@ test "flat_lsm dev datadir reopens after dev genesis settings change" {
 
     // Each setting moves the dev genesis hash. None of them names another
     // chain, and the stored head and state win over all of them.
-    var changed = [_]runtime_mod.NodeConfig{devConfig(datadir.path)} ** 4;
+    var changed = @as([4]runtime_mod.NodeConfig, @splat(devConfig(datadir.path)));
     changed[0].initial_balance += 1;
     changed[1].coinbase_index = 1;
     changed[2].block_gas_limit *= 2;
@@ -249,7 +249,7 @@ test "flat_lsm datadir without a stored block 0 keeps opening" {
         var rt = try runtime_mod.NodeRuntime.init(std.testing.allocator, devConfig(datadir.path));
         defer rt.deinit();
         // `DiskChainStore` keeps the canonical hash of a height under 'c' ++ height.
-        const key = [_]u8{'c'} ++ [_]u8{0} ** 8;
+        const key = [_]u8{'c'} ++ @as([8]u8, @splat(0));
         try rt.full.?.node.kv.write(&.{.{ .column = .headers, .key = &key, .value = null }}, true);
         try std.testing.expect(try rt.full.?.node.chain.getCanonicalHash(0) == null);
     }

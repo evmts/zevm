@@ -2,7 +2,7 @@
 //! Spec: https://github.com/ethereum/devp2p/blob/master/rlpx.md and https://eips.ethereum.org/EIPS/eip-8
 //!
 //! `Handshake` runs the auth/ack exchange over byte buffers; `FrameCodec` encrypts frames;
-//! `Conn` drives both over a blocking `std.net.Stream`; `p2p` encodes the base protocol.
+//! `Conn` drives both over a blocking `native_net.Stream`; `p2p` encodes the base protocol.
 const std = @import("std");
 const ecies = @import("ecies.zig");
 const rlp = @import("rlpx_rlp.zig");
@@ -35,9 +35,9 @@ pub const Role = enum { initiator, recipient };
 
 /// Fields read from a remote auth or ack message.
 pub const Remote = struct {
-    static_public_key: [64]u8 = [_]u8{0} ** 64,
-    ephemeral_public_key: [64]u8 = [_]u8{0} ** 64,
-    nonce: [32]u8 = [_]u8{0} ** 32,
+    static_public_key: [64]u8 = @as([64]u8, @splat(0)),
+    ephemeral_public_key: [64]u8 = @as([64]u8, @splat(0)),
+    nonce: [32]u8 = @as([32]u8, @splat(0)),
     version: u64 = 0,
 };
 

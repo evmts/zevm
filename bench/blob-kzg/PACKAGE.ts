@@ -12,6 +12,8 @@ const suite = benchSuite({
     "src/kzg_verification.zig",
     "src/modexp256.zig",
     "src/native_precompiles.zig",
+    "src/platform/native/io.zig",
+    "src/platform/native/stack_fallback.zig",
     "src/secp256k1_c.zig",
     "src/transaction_encoding.zig",
   ],

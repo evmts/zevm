@@ -38,7 +38,7 @@ pub fn recoverFinalizedLayers(rt: *runtime_mod.NodeRuntime) !void {
 
     // Verify the entire path against the canonical index and the persisted
     // anchor before staging anything. Fail startup if the path is incomplete.
-    var missing = std.ArrayList([32]u8){};
+    var missing = std.ArrayList([32]u8).empty;
     defer missing.deinit(rt.allocator);
     var hash = fin.hash;
     var height = fin.number;
@@ -122,7 +122,7 @@ pub const PersistedRewindSnapshot = if (runtime_full.enabled) struct {
     old_head_hash: [32]u8,
     target_number: u64,
     target_hash: [32]u8,
-    old_blocks: std.ArrayListUnmanaged(chain_import.DecodedBlock) = .empty,
+    old_blocks: std.ArrayList(chain_import.DecodedBlock) = .empty,
     active: bool = true,
 
     pub fn deinit(self: *PersistedRewindSnapshot) void {
@@ -366,8 +366,12 @@ pub fn pruneRamBlocks(rt: *runtime_mod.NodeRuntime, host: *runtime_full.FullNode
         _ = rt.blockchain.block_store.orphans.remove(blk.hash);
         if (rt.blockchain.block_store.canonical_chain.get(blk.header.number)) |ch| {
             if (std.mem.eql(u8, &ch, &blk.hash)) {
-                _ = rt.blockchain.block_store.canonical_chain.remove(blk.header.number);
-                rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+                // Dropping an entry below the head does not move the head, so
+                // keep the cached height instead of forcing a scan.
+                const chain = &rt.blockchain.block_store.canonical_chain;
+                const head_known = !chain.head_dirty and rt.blockchain.block_store.head_number != blk.header.number;
+                _ = chain.remove(blk.header.number);
+                if (head_known) chain.head_dirty = false;
             }
         }
         var removed = rt.owned_block_bodies.swapRemove(i);

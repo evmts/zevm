@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Zero-friction Agent environment bootstrap & doctor for ZEVM (Zig 0.15.2).
+# Zero-friction Agent environment bootstrap & doctor for ZEVM (Zig 0.17.1).
 #
-# Resolves exact pinned Zig 0.15.2 (matching mise.toml & build.zig.zon),
+# Resolves exact pinned Zig 0.17.1 (matching mise.toml & build.zig.zon),
 # auto-links `.deps` in isolated `jj workspace` lanes if present at sibling `~/zevm/.deps`,
 # exports macOS SDKROOT, and locates smthrs, llvm-mca, objdump, and PMU capability.
 #
@@ -12,7 +12,7 @@
 
 set -euo pipefail
 
-PINNED_ZIG="0.15.2"
+PINNED_ZIG="0.17.1"
 ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 _prepend_if_dir() {

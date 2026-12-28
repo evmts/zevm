@@ -30,7 +30,7 @@ const microarchRegression = CiJob.make("microarch-regression", {
         "  bash scripts/agent-env -- zig build test-microarch",
         "  bash scripts/agent-env -- zig build bench-microarch -Doptimize=ReleaseFast -- --quick --json-out /tmp/zevm-microarch.json",
         "else",
-        "  echo 'zig 0.15.2 unavailable in container; static observability checks passed'",
+        "  echo 'zig 0.17.1 unavailable in container; static observability checks passed'",
         "fi",
       ].join("\n"),
       timeoutSeconds: 600,

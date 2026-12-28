@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:59 (simdMask)
+;; --- src/lsm/bloom.zig:61 (simdMask)
 ;;   | inline fn simdMask(hash: u64) @Vector(8, u32) {
 ;;   |     const h1: u32 = @truncate(hash);
 ;;   |     const shifts: @Vector(8, u5) = @truncate((@as(@Vector(8, u32), @splat(h1)) *% simd_salt) >> @splat(27));

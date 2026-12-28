@@ -330,7 +330,7 @@ pub fn fillAndSortHashKeys(comptime T: type, items: []const T, keys: []HashSortK
         }
         return;
     }
-    var counts = [_]usize{0} ** 256;
+    var counts = @as([256]usize, @splat(0));
     for (items) |m| counts[m.key_hash[0]] += 1;
     var starts: [256]usize = undefined;
     var offsets: [256]usize = undefined;

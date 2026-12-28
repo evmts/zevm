@@ -36,13 +36,13 @@ const small = compaction.Options{
 
 const Harness = struct {
     tmp: std.testing.TmpDir,
-    path: []u8,
+    path: [:0]u8,
     store: native_flat_kv.NativeFlatKv,
 
     fn init(self: *Harness, options: compaction.Options) !void {
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        self.path = try self.tmp.dir.realpathAlloc(testing.allocator, ".");
+        self.path = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
         errdefer testing.allocator.free(self.path);
         try self.store.init(testing.allocator, self.path, options);
     }
@@ -64,12 +64,12 @@ const Harness = struct {
     }
 
     fn logBytes(self: *Harness) ![]u8 {
-        return self.tmp.dir.readFileAlloc(testing.allocator, "kv/wal.log", 1 << 26);
+        return self.tmp.dir.readFileAlloc(std.testing.io, "kv/wal.log", testing.allocator, .limited((1 << 26) + 1));
     }
 };
 
 fn expectValue(store: kv.KvBackend, column: kv.Column, key: []const u8, expected: ?[]const u8) !void {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     const found = try store.get(column, key, &out, testing.allocator);
     try testing.expectEqual(expected != null, found);
@@ -114,7 +114,7 @@ fn conformPointOperations(store: kv.KvBackend) !void {
     try store.write(&.{}, true);
 
     // A miss leaves the caller's buffer alone.
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try out.appendSlice(testing.allocator, "kept");
     try testing.expect(!try store.get(.meta, "missing", &out, testing.allocator));
@@ -227,7 +227,7 @@ test "a closed store reports Closed and a second open is refused" {
     try testing.expectError(error.Io, second.init(testing.allocator, h.path, small));
     const store = h.store.backend();
     h.store.deinit();
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     try testing.expectError(error.Closed, store.get(.meta, "k", &out, testing.allocator));
     try testing.expectError(error.Closed, store.write(&.{}, true));
     try testing.expectError(error.Closed, store.iterate(testing.allocator, .meta, ""));
@@ -313,7 +313,7 @@ test "crash: a log torn at any byte of the last batch recovers the batches befor
     defer testing.allocator.free(image);
     for (before + 1..image.len) |len| {
         h.store.deinit();
-        try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image[0..len] });
+        try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal.log", .data = image[0..len] });
         try h.store.init(testing.allocator, h.path, small);
         try testing.expectEqual(@as(u64, len - before), h.store.stats.recovered_torn_bytes);
         try expectNumbered(h.store.backend(), 4);
@@ -335,13 +335,13 @@ test "crash: damage in the middle of the log fails with Corrupt and changes noth
     for ([_]usize{ 4, @sizeOf(wal.FileHeader) + 5, @sizeOf(wal.FileHeader) + 40, image.len / 2 }) |at| {
         image[at] ^= 0x10;
         defer image[at] ^= 0x10;
-        try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image });
+        try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal.log", .data = image });
         try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
         const after = try h.logBytes();
         defer testing.allocator.free(after);
         try testing.expectEqualSlices(u8, image, after);
     }
-    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal.log", .data = image });
     try h.store.init(testing.allocator, h.path, small);
     defer h.store.deinit();
     try expectNumbered(h.store.backend(), 5);
@@ -356,7 +356,7 @@ test "crash: between manifest swap and log reset the old log is skipped" {
     defer testing.allocator.free(image);
     try h.store.flush();
     h.store.deinit();
-    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = image });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal.log", .data = image });
     try h.store.init(testing.allocator, h.path, small);
     try expectNumbered(h.store.backend(), 5);
     try testing.expectEqual(@as(usize, 0), h.store.memtableBytes());
@@ -372,10 +372,10 @@ test "crash: an unlisted table and a half-written manifest are ignored" {
     for (0..5) |i| try writeNumbered(h.store.backend(), @intCast(i), true);
     try h.store.flush();
     h.store.deinit();
-    try h.tmp.dir.writeFile(.{ .sub_path = "kv/accounts/000000000099.sst", .data = "partial" });
-    try h.tmp.dir.writeFile(.{ .sub_path = "kv/MANIFEST.tmp", .data = "partial" });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/accounts/000000000099.sst", .data = "partial" });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/MANIFEST.tmp", .data = "partial" });
     try h.store.init(testing.allocator, h.path, small);
-    try testing.expectError(error.FileNotFound, h.tmp.dir.access("kv/accounts/000000000099.sst", .{}));
+    try testing.expectError(error.FileNotFound, h.tmp.dir.access(std.testing.io, "kv/accounts/000000000099.sst", .{}));
     try writeNumbered(h.store.backend(), 5, true);
     try h.store.flush();
     try expectNumbered(h.store.backend(), 6);
@@ -393,22 +393,22 @@ test "a missing log, a missing table and a damaged data block are Corrupt" {
     var name: [64]u8 = undefined;
     const path = try std.fmt.bufPrint(&name, "kv/accounts/{d:0>12}.sst", .{table});
     {
-        const file = try h.tmp.dir.openFile(path, .{ .mode = .read_write });
-        defer file.close();
-        try file.pwriteAll("\xee", 8);
+        const file = try h.tmp.dir.openFile(std.testing.io, path, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, "\xee", 8);
     }
     try h.store.init(testing.allocator, h.path, small);
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     const store = h.store.backend();
     try testing.expectError(error.Corrupt, store.get(.accounts, &.{ 0, 0, 0, 1 }, &out, testing.allocator));
     try testing.expectError(error.Corrupt, store.iterate(testing.allocator, .accounts, ""));
     h.store.deinit();
 
-    try h.tmp.dir.rename(path, "aside");
+    try h.tmp.dir.rename(path, h.tmp.dir, "aside", std.testing.io);
     try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
-    try h.tmp.dir.rename("aside", path);
-    try h.tmp.dir.deleteFile("kv/wal.log");
+    try h.tmp.dir.rename("aside", h.tmp.dir, path, std.testing.io);
+    try h.tmp.dir.deleteFile(std.testing.io, "kv/wal.log");
     try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
 }
 
@@ -417,7 +417,7 @@ test "every allocation failure leaves the store consistent and leaks nothing" {
     while (fail_at < 4000) : (fail_at += 7) {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const path = try tmp.dir.realpathAlloc(testing.allocator, ".");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", testing.allocator);
         defer testing.allocator.free(path);
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
         var options = small;
@@ -449,7 +449,7 @@ test "a failed manifest swap loses nothing and is retried" {
     const store = h.store.backend();
     for (0..40) |i| try writeNumbered(store, @intCast(i), true);
     // A directory in place of the temporary file makes every publish fail.
-    try h.tmp.dir.makePath("kv/MANIFEST.tmp");
+    try h.tmp.dir.createDirPath(std.testing.io, "kv/MANIFEST.tmp");
     var written: u32 = 40;
     for (0..100) |_| {
         writeNumbered(store, written, true) catch |err| {
@@ -463,7 +463,7 @@ test "a failed manifest swap loses nothing and is retried" {
     try h.reopen();
     try expectNumbered(store, written);
     try testing.expectError(error.Io, h.store.flush());
-    try h.tmp.dir.deleteDir("kv/MANIFEST.tmp");
+    try h.tmp.dir.deleteDir(std.testing.io, "kv/MANIFEST.tmp");
     for (0..40) |_| {
         try writeNumbered(store, written, true);
         written += 1;
@@ -500,7 +500,7 @@ test "bulk trie reset retains the live replacement across a failed manifest and 
     {
         const it = try h.store.backend().iterate(testing.allocator, .trie_accounts, "");
         defer it.deinit();
-        try h.tmp.dir.makePath("kv/MANIFEST.tmp");
+        try h.tmp.dir.createDirPath(std.testing.io, "kv/MANIFEST.tmp");
         if (h.store.resetColumnForBulk(.trie_accounts)) |_| {
             return error.TestUnexpectedResult;
         } else |err| switch (err) {
@@ -509,7 +509,7 @@ test "bulk trie reset retains the live replacement across a failed manifest and 
         }
         try testing.expectEqual(@as(usize, 1), h.store.retired.items.len);
         try expectValue(h.store.backend(), .trie_accounts, "stale", null);
-        try h.tmp.dir.deleteDir("kv/MANIFEST.tmp");
+        try h.tmp.dir.deleteDir(std.testing.io, "kv/MANIFEST.tmp");
         try h.store.resetColumnForBulk(.trie_accounts);
         try testing.expectEqual(@as(usize, 0), h.store.retired.items.len);
         const old = (try it.next()) orelse return error.TestUnexpectedResult;
@@ -545,7 +545,7 @@ test "bulk trie activation takes both columns before manifest failure and preser
         defer dropBulkTables(accounts, installed);
         const storage = try makeBulkTable(&h.store, .trie_storage);
         defer dropBulkTables(storage, installed);
-        try h.tmp.dir.makePath("kv/MANIFEST.tmp");
+        try h.tmp.dir.createDirPath(std.testing.io, "kv/MANIFEST.tmp");
         if (h.store.installBulkTrie(accounts, storage, &installed)) |_| {
             return error.TestUnexpectedResult;
         } else |err| switch (err) {
@@ -553,7 +553,7 @@ test "bulk trie activation takes both columns before manifest failure and preser
             else => return err,
         }
         try testing.expect(installed);
-        try h.tmp.dir.deleteDir("kv/MANIFEST.tmp");
+        try h.tmp.dir.deleteDir(std.testing.io, "kv/MANIFEST.tmp");
     }
     try h.store.flush();
     try h.reopen();
@@ -632,9 +632,9 @@ fn expectSameContents(expected: kv.KvBackend, actual: kv.KvBackend, column: kv.C
         }
         try testing.expect(try got.next() == null);
     }
-    var want = std.ArrayList(u8){};
+    var want: std.ArrayList(u8) = .empty;
     defer want.deinit(testing.allocator);
-    var got = std.ArrayList(u8){};
+    var got: std.ArrayList(u8) = .empty;
     defer got.deinit(testing.allocator);
     for (0..6100) |i| {
         var key: [4]u8 = undefined;
@@ -666,13 +666,13 @@ test "compaction: random churn matches MemKv through flushes, levels and reopens
 }
 
 fn tableFiles(h: *Harness, column: []const u8) !usize {
-    var kv_dir = try h.tmp.dir.openDir("kv", .{});
-    defer kv_dir.close();
-    var dir = try kv_dir.openDir(column, .{ .iterate = true });
-    defer dir.close();
+    const kv_dir = try h.tmp.dir.openDir(std.testing.io, "kv", .{});
+    defer kv_dir.close(std.testing.io);
+    const dir = try kv_dir.openDir(std.testing.io, column, .{ .iterate = true });
+    defer dir.close(std.testing.io);
     var it = dir.iterate();
     var count: usize = 0;
-    while (try it.next()) |_| count += 1;
+    while (try it.next(std.testing.io)) |_| count += 1;
     return count;
 }
 
@@ -682,13 +682,13 @@ test "compaction: levels obey their limits, ascending keys move, deletes reclaim
     defer h.deinit();
     const store = h.store.backend();
     var key: [4]u8 = undefined;
-    const value = "header payload" ** 4;
+    const value = (std.mem.asBytes(&@as([4][14]u8, @splat("header payload".*))));
     for (0..8000) |i| {
         std.mem.writeInt(u32, &key, @intCast(i), .big);
         try store.write(&.{.{ .column = .headers, .key = &key, .value = value }}, false);
     }
     try h.store.flush();
-    const version = h.store.columns[@intFromEnum(kv.Column.headers)].version;
+    const version = h.store.columns[@backingInt(kv.Column.headers)].version;
     var live: usize = 0;
     for (version.levels, 0..) |level, depth| {
         live += level.len;
@@ -714,7 +714,7 @@ test "compaction: levels obey their limits, ascending keys move, deletes reclaim
     try expectScan(store, .headers, "", &.{"\x00=x"});
     try h.reopen();
     try expectScan(store, .headers, "", &.{"\x00=x"});
-    const after = h.store.columns[@intFromEnum(kv.Column.headers)].version;
+    const after = h.store.columns[@backingInt(kv.Column.headers)].version;
     var kept: usize = 0;
     for (after.levels) |level| kept += level.len;
     try testing.expectEqual(kept, try tableFiles(&h, "headers"));
@@ -737,7 +737,7 @@ const Reader = struct {
     }
 
     fn loop(self: *Reader) !void {
-        var gpa = std.heap.GeneralPurposeAllocator(.{
+        var gpa = std.heap.DebugAllocator(.{
             .thread_safe = false,
             .safety = true,
             .stack_trace_frames = 0,
@@ -749,7 +749,7 @@ const Reader = struct {
         }
         const alloc = gpa.allocator();
         var prng = std.Random.DefaultPrng.init(self.seed);
-        var out = std.ArrayList(u8){};
+        var out: std.ArrayList(u8) = .empty;
         defer out.deinit(alloc);
         while (!self.done.load(.acquire) or self.reads < 2000) : (self.reads += 1) {
             var key: [4]u8 = undefined;
@@ -774,7 +774,7 @@ const Reader = struct {
         const generation = std.mem.readInt(u64, &first, .big);
         var key: [4]u8 = undefined;
         std.mem.writeInt(u32, &key, @intCast(generation % 2000), .big);
-        var out = std.ArrayList(u8){};
+        var out = std.ArrayList(u8).empty;
         defer out.deinit(alloc);
         if (!try self.store.get(.accounts, &key, &out, alloc)) return error.KeyLost;
         if (std.mem.readInt(u64, out.items[4..12], .big) < generation) return error.TornBatch;
@@ -784,7 +784,7 @@ const Reader = struct {
 test "four readers see complete batches while a writer flushes and compacts" {
     // Use a leak-checked GPA without per-allocation DWARF stack unwinding so
     // five concurrent threads do not serialize on Debug ELF symbolization.
-    var store_gpa = std.heap.GeneralPurposeAllocator(.{
+    var store_gpa = std.heap.DebugAllocator(.{
         .thread_safe = true,
         .safety = true,
         .stack_trace_frames = 0,
@@ -794,7 +794,7 @@ test "four readers see complete batches while a writer flushes and compacts" {
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const path = try tmp.dir.realpathAlloc(store_alloc, ".");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", store_alloc);
         defer store_alloc.free(path);
         var store_impl: native_flat_kv.NativeFlatKv = undefined;
         try store_impl.init(store_alloc, path, small);
@@ -863,7 +863,7 @@ test "four readers see complete batches while a writer flushes and compacts" {
 }
 
 test "background compaction: concurrent readers, writer, and reopen preserve exact state with zero leaks" {
-    var store_gpa = std.heap.GeneralPurposeAllocator(.{
+    var store_gpa = std.heap.DebugAllocator(.{
         .thread_safe = true,
         .safety = true,
         .stack_trace_frames = 0,
@@ -873,7 +873,7 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const path = try tmp.dir.realpathAlloc(store_alloc, ".");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", store_alloc);
         defer store_alloc.free(path);
 
         var bg_opts = small;
@@ -930,9 +930,9 @@ test "background compaction: concurrent readers, writer, and reopen preserve exa
         var reopened: native_flat_kv.NativeFlatKv = undefined;
         try reopened.init(store_alloc, path, bg_opts);
         defer reopened.deinit();
-        var out_a = std.ArrayList(u8){};
+        var out_a: std.ArrayList(u8) = .empty;
         defer out_a.deinit(store_alloc);
-        var out_z = std.ArrayList(u8){};
+        var out_z: std.ArrayList(u8) = .empty;
         defer out_z.deinit(store_alloc);
         try testing.expect(try reopened.backend().get(.meta, "a", &out_a, store_alloc));
         try testing.expect(try reopened.backend().get(.meta, "z", &out_z, store_alloc));
@@ -945,7 +945,7 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
     const allocator = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
 
     var opts = small;
@@ -966,11 +966,11 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
 
     // 2. Simulate crash mid-rotation (trailing empty rotated segment) AND torn tail on a second segment.
     reopened.deinit();
-    try tmp.dir.writeFile(.{ .sub_path = "kv/wal-000000000099.log", .data = "" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal-000000000099.log", .data = "" });
     try reopened.init(allocator, path, opts);
     try expectNumbered(reopened.backend(), 40);
     // Uncommitted empty trailing segment must have been cleaned up.
-    try testing.expectError(error.FileNotFound, tmp.dir.access("kv/wal-000000000099.log", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "kv/wal-000000000099.log", .{}));
 
     // 3. Simulate crash between WAL rotation and MANIFEST swap:
     //    reopen with large memtable so batches 40..44 stay unflushed in `wal.log`,
@@ -984,9 +984,9 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
 
     // Manually synthesize a rotated segment containing batches 45..47 continuing exact sequence numbers.
     {
-        var kv_dir = try tmp.dir.openDir("kv", .{});
-        defer kv_dir.close();
-        const wal_bytes = try kv_dir.readFileAlloc(allocator, "wal.log", 1 << 20);
+        var kv_dir = try tmp.dir.openDir(std.testing.io, "kv", .{});
+        defer kv_dir.close(std.testing.io);
+        const wal_bytes = try kv_dir.readFileAlloc(std.testing.io, "wal.log", allocator, .limited(1 << 20 + 1));
         defer allocator.free(wal_bytes);
         const hdr = try wal.parseFileHeader(wal_bytes);
         const manifest = @import("manifest.zig");
@@ -996,7 +996,7 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
         while (try r.next()) |_| {}
 
         var seg = try wal.Wal.createSegment(kv_dir, 1, r.applied, false);
-        defer seg.file.close();
+        defer seg.file.close(std.testing.io);
         var next_seq = r.applied + 1;
         for (45..48) |i| {
             var key: [4]u8 = undefined;
@@ -1011,7 +1011,7 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
             try seg.sync(next_seq - 1);
         }
         // Append torn partial bytes at the tail of the rotated segment.
-        try seg.file.pwriteAll("ZWB2partial", seg.len);
+        try seg.file.writePositionalAll(std.testing.io, "ZWB2partial", seg.len);
     }
 
     // Reopen must replay wal.log (40..44) + wal-000000000001.log (45..47), drop torn tail,
@@ -1020,11 +1020,11 @@ test "async flush rotated WAL crash recovery preserves every synced batch across
     defer reopened.deinit();
     try testing.expectEqual(@as(u64, "ZWB2partial".len), reopened.stats.recovered_torn_bytes);
     try expectNumbered(reopened.backend(), 48);
-    try testing.expectError(error.FileNotFound, tmp.dir.access("kv/wal-000000000001.log", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, "kv/wal-000000000001.log", .{}));
 }
 
 test "writer_pending fairness prevents install starvation under saturated concurrent readers" {
-    var store_gpa = std.heap.GeneralPurposeAllocator(.{
+    var store_gpa = std.heap.DebugAllocator(.{
         .thread_safe = true,
         .safety = true,
         .stack_trace_frames = 0,
@@ -1033,7 +1033,7 @@ test "writer_pending fairness prevents install starvation under saturated concur
     {
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
-        const path = try tmp.dir.realpathAlloc(alloc, ".");
+        const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
         defer alloc.free(path);
 
         var opts = small;
@@ -1056,7 +1056,7 @@ test "writer_pending fairness prevents install starvation under saturated concur
             done: *std.atomic.Value(bool),
             reads: u64 = 0,
             fn run(r: *@This()) void {
-                var out = std.ArrayList(u8){};
+                var out = std.ArrayList(u8).empty;
                 defer out.deinit(std.heap.page_allocator);
                 var n: u64 = 0;
                 while (!r.done.load(.acquire)) : (n += 1) {
@@ -1106,8 +1106,8 @@ test "crash: a torn primary WAL before an empty successor is corruption" {
     const image = try h.logBytes();
     defer testing.allocator.free(image);
     const truncated = image[0 .. image.len - 1];
-    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal.log", .data = truncated });
-    try h.tmp.dir.writeFile(.{ .sub_path = "kv/wal-000000000001.log", .data = "" });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal.log", .data = truncated });
+    try h.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "kv/wal-000000000001.log", .data = "" });
     try testing.expectError(error.Corrupt, h.store.init(testing.allocator, h.path, small));
     const after = try h.logBytes();
     defer testing.allocator.free(after);
@@ -1164,9 +1164,9 @@ test "parallel column failure preserves the log for retry and recovery" {
         var buf: @import("sstable.zig").NameBuffer = undefined;
         const id = h.store.next_table_id.load(.acquire) + 2;
         const name = @import("sstable.zig").fileName(&buf, id);
-        for (&h.store.columns) |*column| try column.dir.makeDir(name);
+        for (&h.store.columns) |*column| try column.dir.createDir(std.testing.io, name, .default_dir);
         try testing.expectError(error.Io, h.store.flush());
-        for (&h.store.columns) |*column| try column.dir.deleteDir(name);
+        for (&h.store.columns) |*column| try column.dir.deleteDir(std.testing.io, name);
         try testing.expectEqual(seq, h.store.flushed_seq.load(.acquire));
         try testing.expectEqual(last, h.store.log_file.synced_seq);
         try testing.expectEqual(memory, h.store.memtableBytes());

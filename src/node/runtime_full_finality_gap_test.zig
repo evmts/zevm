@@ -56,21 +56,21 @@ const BatchTap = struct {
 fn copyStoppedDatadir(allocator: std.mem.Allocator, source: []const u8, log_len: u64) !fixtures.TmpDatadir {
     var image = try fixtures.TmpDatadir.init(allocator);
     errdefer image.deinit(allocator);
-    var from = try std.fs.cwd().openDir(source, .{ .iterate = true });
-    defer from.close();
+    var from = try std.Io.Dir.cwd().openDir(std.testing.io, source, .{ .iterate = true });
+    defer from.close(std.testing.io);
     var walker = try from.walk(allocator);
     defer walker.deinit();
     var cut = false;
-    while (try walker.next()) |entry| switch (entry.kind) {
-        .directory => try image.tmp.dir.makePath(entry.path),
+    while (try walker.next(std.testing.io)) |entry| switch (entry.kind) {
+        .directory => try image.tmp.dir.createDirPath(std.testing.io, entry.path),
         .file => {
             if (std.mem.eql(u8, entry.path, @import("datadir_lock.zig").file_name)) continue;
-            try from.copyFile(entry.path, image.tmp.dir, entry.path, .{});
+            try from.copyFile(entry.path, image.tmp.dir, entry.path, std.testing.io, .{});
             if (!std.mem.eql(u8, entry.basename, "wal.log")) continue;
-            const log = try image.tmp.dir.openFile(entry.path, .{ .mode = .read_write });
-            defer log.close();
-            try std.testing.expect(log_len <= try log.getEndPos());
-            try log.setEndPos(log_len);
+            const log = try image.tmp.dir.openFile(std.testing.io, entry.path, .{ .mode = .read_write });
+            defer log.close(std.testing.io);
+            try std.testing.expect(log_len <= try log.length(std.testing.io));
+            try log.setLength(std.testing.io, log_len);
             cut = true;
         },
         else => {},
@@ -214,10 +214,10 @@ test "finality gap: a full disk during forkchoice is retryable and leaves a data
 
         const response = try rpc.forkchoiceUpdated(allocator, head, head, head);
         defer allocator.free(response);
-        completed = std.mem.indexOf(u8, response, "\"VALID\"") != null;
+        completed = std.mem.find(u8, response, "\"VALID\"") != null;
         const node = &rt.full.?.node;
         if (!completed) {
-            try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") != null);
+            try std.testing.expect(std.mem.find(u8, response, "\"error\"") != null);
             // The node still answers from a block whose state it holds.
             try std.testing.expect(node.flat.layers.contains(node.head_hash));
             try std.testing.expectEqual(node.head_number, rt.head_block_number);
@@ -279,14 +279,14 @@ test "finality gap: finality off the head's branch is refused before anything is
 
 /// Hash of every file name and byte below `path`.
 fn datadirDigest(allocator: std.mem.Allocator, path: []const u8) !u64 {
-    var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-    defer dir.close();
+    var dir = try std.Io.Dir.cwd().openDir(std.testing.io, path, .{ .iterate = true });
+    defer dir.close(std.testing.io);
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     var digest: u64 = 0;
-    while (try walker.next()) |entry| {
+    while (try walker.next(std.testing.io)) |entry| {
         if (entry.kind != .file) continue;
-        const bytes = try dir.readFileAlloc(allocator, entry.path, 64 * 1024 * 1024);
+        const bytes = try dir.readFileAlloc(std.testing.io, entry.path, allocator, .limited(64 * 1024 * 1024 + 1));
         defer allocator.free(bytes);
         // Order-independent: directory iteration order is not specified.
         digest ^= std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, entry.path), bytes);

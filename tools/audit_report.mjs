@@ -54,7 +54,7 @@ if (hasFlag("--run") || !fs.existsSync(inputPath)) {
     stdio: "inherit",
     env: {
       ...process.env,
-      PATH: prependZig015(process.env.PATH ?? ""),
+      PATH: prependPinnedZig(process.env.PATH ?? ""),
     },
   });
   if (res.status !== 0) {
@@ -79,8 +79,8 @@ function findUphillBin() {
   return null;
 }
 
-function prependZig015(currentPath) {
-  const zvmZigDir = path.join(process.env.HOME ?? "", ".zvm", "0.15.2");
+function prependPinnedZig(currentPath) {
+  const zvmZigDir = path.join(process.env.HOME ?? "", ".zvm", "0.17.1");
   if (fs.existsSync(path.join(zvmZigDir, "zig"))) {
     return `${zvmZigDir}:${currentPath}`;
   }
@@ -819,7 +819,7 @@ const html = `<!doctype html>
     </div>
     <div class="card stat-card">
       <h3>Pinned Native Siblings</h3>
-      <div class="stat-big">Zig 0.15.2</div>
+      <div class="stat-big">Zig 0.17.1</div>
       <div class="muted small mono">Canonical deterministic pins in native-dependencies.json</div>
       <div class="pin-badges">
         <span class="pin-badge">voltaire ${esc((nativePins?.voltaire?.revision ?? "n/a").slice(0, 8))}</span>

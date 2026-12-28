@@ -115,7 +115,7 @@ for (const page of pages) {
 const llmsLines = [
   "# ZEVM",
   "",
-  "> High-performance Zig Ethereum execution full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM) and proof-backed light client, with C ABI, Node-API, browser WASM, 4-layer formal verification (Lean 4, SMT-LIB2, LLVM 20 IR, Zean), 116 fuzz targets, and Smithers Cloud coding factory.",
+  "> High-performance Zig Ethereum execution full client (Guillotine EVM + Nethermind-inspired FlatDB/PathTrie/LSM) and proof-backed light client, with C ABI, Node-API, browser WASM, 4-layer formal verification (Lean 4, SMT-LIB2, LLVM 22 IR, Zean), 116 fuzz targets, and Smithers Cloud coding factory.",
   "",
   `- Coding Factory: https://smithers.sh/evmts/zevm`,
   `- Public MCP Server: https://smithers.sh/evmts/zevm/mcp`,

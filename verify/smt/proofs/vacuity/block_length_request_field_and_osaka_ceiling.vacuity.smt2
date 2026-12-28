@@ -67,11 +67,11 @@
 ;;   | pub fn validateBlockRlpSize(block_rlp_size: usize, fork: Hardfork) error{BlockRlpSizeExceeded}!void {
 ;;   |     if (atLeast(fork, .osaka) and block_rlp_size > MAX_RLP_BLOCK_SIZE) return error.BlockRlpSizeExceeded;
 ;;   | }
-;; --- src/chain_import.zig:105 (validateBlockRlpSize)
+;; --- src/chain_import.zig:106 (validateBlockRlpSize)
 ;;   | pub fn validateBlockRlpSize(block_rlp_size: u64, hardfork: primitives.Hardfork) error{BlockRlpSizeExceeded}!void {
 ;;   |     if (hardfork.isAtLeast(.OSAKA) and block_rlp_size > MAX_RLP_BLOCK_SIZE) return error.BlockRlpSizeExceeded;
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:2213 (engineBlockRlpSize)
+;; --- src/rpc/dispatch_wiring.zig:2215 (engineBlockRlpSize)
 ;;   | pub fn engineBlockRlpSize(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     header: *const primitives.BlockHeader.BlockHeader,

@@ -63,7 +63,7 @@ pub fn appendEntry(
 
 test "e2store roundtrips version and data entries and rejects malformed framing" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
     try appendEntry(allocator, &buf, EntryType.version, &.{});

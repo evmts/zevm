@@ -8,13 +8,13 @@ test "memaudit: disk state store rejects snapshots invalidated by an earlier rev
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var db = try kv.Db.open(allocator, path, .{});
     defer db.deinit();
     var store = disk_state_store.DiskStateStore.init(allocator, &db);
     defer store.deinit();
-    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const alice = primitives.Address{ .bytes = @as([20]u8, @splat(0xa1)) };
 
     const outer = try store.snapshot();
     try store.setBalance(alice, 1);

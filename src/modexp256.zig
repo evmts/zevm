@@ -76,7 +76,7 @@ inline fn doubleMod(a: Limbs, m: Limbs) Limbs {
 /// CIOS 4-limb Montgomery multiplication: `a * b * R^{-1} mod m`, where `R = 2^256`.
 /// Requires `a < m`, `b < m`, odd `m > 1`, and `n0_inv = -m[0]^{-1} mod 2^64`.
 fn montMul(a: Limbs, b: Limbs, m: Limbs, n0_inv: u64) Limbs {
-    var t = [_]u64{0} ** 5;
+    var t = @as([5]u64, @splat(0));
     inline for (0..4) |i| {
         var c: u128 = 0;
         inline for (0..4) |j| {
@@ -109,7 +109,7 @@ fn montMul(a: Limbs, b: Limbs, m: Limbs, n0_inv: u64) Limbs {
 /// reduction, saving 6 `64x64 -> 128` multiplies per squaring (~77% of modexp).
 fn montSquare(a: Limbs, m: Limbs, n0_inv: u64) Limbs {
     // 8-limb product p = a * a via symmetric off-diagonal sum.
-    var p = [_]u64{0} ** 8;
+    var p = @as([8]u64, @splat(0));
     // Off-diagonal products: a[i] * a[j] for i < j.
     inline for (0..3) |i| {
         var c: u128 = 0;
@@ -205,7 +205,7 @@ pub fn powModOdd(base: u256, exp: u256, modulus: u256) u256 {
 pub fn readBeU256(input: []const u8, start: usize, len: usize) u256 {
     std.debug.assert(len <= 32);
     if (len == 0) return 0;
-    var buf = [_]u8{0} ** 32;
+    var buf = @as([32]u8, @splat(0));
     const dst_off = 32 - len;
     if (start < input.len) {
         const copy_len = @min(len, input.len - start);

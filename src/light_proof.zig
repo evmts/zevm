@@ -341,7 +341,7 @@ fn proofVerificationError(err: anyerror) error{ OutOfMemory, ProofVerifyFailed }
     return if (err == error.OutOfMemory) error.OutOfMemory else error.ProofVerifyFailed;
 }
 
-const ZERO_HASH: [32]u8 = [_]u8{0} ** 32;
+const ZERO_HASH: [32]u8 = @as([32]u8, @splat(0));
 
 fn isEmptyOrAbsentAccount(proof: *const AccountProof) bool {
     const empty_code = std.mem.eql(u8, &proof.code_hash, &ZERO_HASH) or
@@ -619,7 +619,7 @@ test "empty-account proof verifies against empty state root" {
             .resolve = &emptyAccountResolver,
         },
     };
-    const address = primitives.Address{ .bytes = [_]u8{0x42} ** 20 };
+    const address = primitives.Address{ .bytes = @as([20]u8, @splat(0x42)) };
 
     const balance = try readBalance(
         allocator,
@@ -643,8 +643,8 @@ test "empty-account proof verifies against empty state root" {
 
 test "a divergent account leaf proves exclusion only against its authenticated root" {
     const allocator = std.testing.allocator;
-    const present = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
-    const absent = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+    const present = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
+    const absent = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
     const path = [_]u8{0x20} ++ primitives.Hash.keccak256(&present.bytes);
     const value = try primitives.AccountState.AccountState.from(.{ .balance = 1 }).rlpEncode(allocator);
     defer allocator.free(value);
@@ -670,7 +670,7 @@ test "a divergent account leaf proves exclusion only against its authenticated r
 
 test "canonical empty account leaf proves inclusion" {
     const allocator = std.testing.allocator;
-    const present = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
+    const present = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
     const path = [_]u8{0x20} ++ primitives.Hash.keccak256(&present.bytes);
     const value = try primitives.AccountState.AccountState.from(.{}).rlpEncode(allocator);
     defer allocator.free(value);
@@ -695,8 +695,8 @@ test "canonical empty account leaf proves inclusion" {
 
 test "a divergent storage leaf proves a zero slot" {
     const allocator = std.testing.allocator;
-    const present = [_]u8{0} ** 32;
-    const absent = [_]u8{1} ** 32;
+    const present = @as([32]u8, @splat(0));
+    const absent = @as([32]u8, @splat(1));
     // RLP list containing the even-length leaf path and a storage value of 1.
     var leaf = [_]u8{ 0xe3, 0xa1, 0x20 } ++ primitives.Hash.keccak256(&present) ++ [_]u8{1};
     const root = primitives.Hash.keccak256(&leaf);
@@ -744,7 +744,7 @@ test "extractJsonRpcResult accepts error:null and rejects error objects" {
 
 test "resolver failures keep UpstreamRpcFailed and OutOfMemory distinct from MalformedProof" {
     const allocator = std.testing.allocator;
-    const address = primitives.Address{ .bytes = [_]u8{0x42} ** 20 };
+    const address = primitives.Address{ .bytes = @as([20]u8, @splat(0x42)) };
     try std.testing.expectEqual(error.UpstreamTimeout, classifyResolveError(error.UpstreamTimeout));
 
     const upstream_source = ProofSource{
@@ -835,8 +835,8 @@ fn zeroHashAbsentAccountResolver(
 
 test "Geth/Reth 0x00..00 absent account proof verifies exclusion, normalizes hashes, and short-circuits code/storage" {
     const allocator = std.testing.allocator;
-    const present = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
-    const absent = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
+    const present = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
+    const absent = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
 
     // 1. Divergent-leaf exclusion proof with 0x00..00 codeHash and storageHash.
     const path = [_]u8{0x20} ++ primitives.Hash.keccak256(&present.bytes);
@@ -884,7 +884,7 @@ test "Geth/Reth 0x00..00 absent account proof verifies exclusion, normalizes has
 
 test "block_tag validation rejects JSON injection and invalid tags" {
     const allocator = std.testing.allocator;
-    const address = primitives.Address{ .bytes = [_]u8{0x42} ** 20 };
+    const address = primitives.Address{ .bytes = @as([20]u8, @splat(0x42)) };
     const source = ProofSource{
         .url = "fixture://empty-account-proof",
         .resolver = .{ .context = null, .resolve = &emptyAccountResolver },

@@ -3,13 +3,21 @@
 //! Voltaire binding retains exclusive ownership of all proving operations.
 const std = @import("std");
 const crypto = @import("crypto");
-const ckzg = @cImport(@cInclude("ckzg.h"));
+const ckzg = @import("ckzg");
 
 pub const loader = @import("browser_kzg_setup.zig");
 pub const verifyKZGProof = verifyKZGProofThreadSafe;
 pub const verifyBlobKZGProof = crypto.c_kzg.verifyBlobKZGProof;
 
-var lock: std.Thread.RwLock = .{};
+/// Lets threads block on a lock. This file belongs to its own module, so it
+/// cannot import ZEVM's `platform/native/io.zig`. WebAssembly runs one thread and
+/// never waits, so it gets no operating system imports.
+fn lockIo() std.Io {
+    if (comptime @import("builtin").target.cpu.arch.isWasm()) return .failing;
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+var lock: std.Io.RwLock = .init;
 var ready = std.atomic.Value(bool).init(false);
 var generation = std.atomic.Value(u64).init(0);
 var settings: ckzg.KZGSettings = undefined;
@@ -25,15 +33,15 @@ pub fn deinitGeneration() u64 {
 /// Explicit full initialization supersedes the embedded subset. If a
 /// custom file fails to load, preserve the previously usable verifier.
 pub fn init() !void {
-    lock.lock();
-    defer lock.unlock();
+    lock.lockUncancelable(lockIo());
+    defer lock.unlock(lockIo());
     try crypto.kzg_setup.init();
     releaseSubsetLocked();
 }
 
 pub fn initFromFile(allocator: std.mem.Allocator, path: []const u8) !void {
-    lock.lock();
-    defer lock.unlock();
+    lock.lockUncancelable(lockIo());
+    defer lock.unlock(lockIo());
     try crypto.kzg_setup.initFromFile(allocator, path);
     releaseSubsetLocked();
 }
@@ -46,8 +54,8 @@ fn releaseSubsetLocked() void {
 
 pub fn initPointEval() !void {
     if (isInitialized()) return;
-    lock.lock();
-    defer lock.unlock();
+    lock.lockUncancelable(lockIo());
+    defer lock.unlock(lockIo());
     if (isInitialized()) return;
     try loader.load(ckzg, &settings);
     std.debug.assert(settings.g2_values_monomial != null);
@@ -58,8 +66,8 @@ pub fn initPointEval() !void {
 /// Wait for outstanding readers before releasing either setup. Guillotine
 /// uses this generation to honor an explicit unload on an existing EVM.
 pub fn deinit(allocator: std.mem.Allocator) void {
-    lock.lock();
-    defer lock.unlock();
+    lock.lockUncancelable(lockIo());
+    defer lock.unlock(lockIo());
     // Publish the new generation before an existing EVM can observe
     // unloaded settings and try to reinitialize them.
     _ = generation.fetchAdd(1, .acq_rel);
@@ -73,8 +81,8 @@ pub fn verifyKZGProofThreadSafe(
     y: *const crypto.c_kzg.Bytes32,
     proof: *const crypto.c_kzg.KZGProof,
 ) crypto.c_kzg.KZGError!bool {
-    lock.lockShared();
-    defer lock.unlockShared();
+    lock.lockSharedUncancelable(lockIo());
+    defer lock.unlockShared(lockIo());
     // An explicitly loaded full setup, including a host-supplied file,
     // always takes precedence over the embedded verification subset.
     if (!ready.load(.monotonic) or crypto.kzg_setup.isInitialized()) {
@@ -115,7 +123,7 @@ test "KZG point verification matches full setup on nonconstant data and cannot p
     @memset(blob, 0);
     blob[31] = 17;
     blob[63] = 27;
-    var z = [_]u8{0} ** 32;
+    var z = @as([32]u8, @splat(0));
     z[31] = 11;
     try init();
     defer deinit(allocator);
@@ -141,22 +149,22 @@ test "KZG point verification matches full setup on nonconstant data and cannot p
     try std.testing.expectEqualSlices(u8, &commitment, &(try binding.blobToKZGCommitment(blob)));
     z[31] ^= 1;
     try std.testing.expect(try verifyKZGProofThreadSafe(&commitment, &z, &value.y, &value.proof));
-    const malformed = [_]u8{0xff} ** 32;
+    const malformed = @as([32]u8, @splat(0xff));
     try std.testing.expectError(error.BadArgs, verifyKZGProofThreadSafe(&commitment, &malformed, &value.y, &value.proof));
 }
 
 test "KZG point verification concurrent first use" {
     const Worker = struct {
         fn run(success: *bool) void {
-            const infinity = [_]u8{0xc0} ++ [_]u8{0} ** 47;
-            const zero = [_]u8{0} ** 32;
+            const infinity = [_]u8{0xc0} ++ @as([47]u8, @splat(0));
+            const zero = @as([32]u8, @splat(0));
             initPointEval() catch return;
             success.* = verifyKZGProofThreadSafe(&infinity, &zero, &zero, &infinity) catch return;
         }
     };
     deinit(std.testing.allocator);
     defer deinit(std.testing.allocator);
-    var results = [_]bool{false} ** 8;
+    var results = @as([8]bool, @splat(false));
     {
         var threads: [results.len]std.Thread = undefined;
         var started: usize = 0;

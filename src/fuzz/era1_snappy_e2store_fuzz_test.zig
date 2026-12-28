@@ -2,6 +2,7 @@
 //! `era/e2store.zig`, `era/snappy_framed.zig`, `era/era1.zig`, and
 //! `fullnode/era1_import.zig`.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const kv_mod = @import("../platform/kv.zig");
 const executor_mod = @import("../platform/executor.zig");
 const era = @import("../era/root.zig");
@@ -23,7 +24,7 @@ pub fn runE2Store(allocator: std.mem.Allocator, input: []const u8) !void {
 
     // Round-trip synthetic sequence of entries derived from input.
     if (input.len < 4) return;
-    var buf = std.ArrayListUnmanaged(u8).empty;
+    var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
 
     const n: usize = 1 + (input[0] % 6);
@@ -113,7 +114,7 @@ pub fn runEra1SyntheticRoundTrip(allocator: std.mem.Allocator, input: []const u8
     const start_block: u64 = if (input.len > 0) input[0] else 0;
     const count: usize = 1 + (if (input.len > 1) input[1] % 5 else 0);
 
-    var buf = std.ArrayListUnmanaged(u8).empty;
+    var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
     try era.e2store.appendEntry(allocator, &buf, era.EntryType.version, &.{});
 
@@ -131,7 +132,7 @@ pub fn runEra1SyntheticRoundTrip(allocator: std.mem.Allocator, input: []const u8
         defer allocator.free(cb);
         const cr = try era.snappy_framed.compress(allocator, "\xc0");
         defer allocator.free(cr);
-        var td = [_]u8{0} ** 32;
+        var td = @as([32]u8, @splat(0));
         td[0] = @intCast(i + 1);
         try era.e2store.appendEntry(allocator, &buf, era.EntryType.compressed_header, ch);
         try era.e2store.appendEntry(allocator, &buf, era.EntryType.compressed_body, cb);
@@ -140,9 +141,9 @@ pub fn runEra1SyntheticRoundTrip(allocator: std.mem.Allocator, input: []const u8
     }
 
     // Append accumulator and BlockIndex footer.
-    try era.e2store.appendEntry(allocator, &buf, era.EntryType.accumulator, &([_]u8{0xab} ** 32));
+    try era.e2store.appendEntry(allocator, &buf, era.EntryType.accumulator, &(@as([32]u8, @splat(0xab))));
     const idx_entry_off = buf.items.len;
-    var idx_data = std.ArrayListUnmanaged(u8).empty;
+    var idx_data = std.ArrayList(u8).empty;
     defer idx_data.deinit(allocator);
     var sb_le: [8]u8 = undefined;
     std.mem.writeInt(u64, &sb_le, start_block, .little);
@@ -200,7 +201,7 @@ pub fn runEra1ImportAdversarial(allocator: std.mem.Allocator, input: []const u8)
 // ---------------------------------------------------------------------------
 
 test "fuzz: era e2store readEntry and appendEntry round-trip and adversarial byte streams" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runE2Store(std.testing.allocator, input);
         }
@@ -208,15 +209,15 @@ test "fuzz: era e2store readEntry and appendEntry round-trip and adversarial byt
 }
 
 test "fuzz: era snappy_framed compress/decompress round-trip and CRC32C tamper rejection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnappyFramedRoundTrip(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "hello era1 snappy framed!", "\x00" ** 128 } });
+    }.f, .{ .corpus = &.{ "", "hello era1 snappy framed!", (&@as([128]u8, @splat("\x00"[0]))) } });
 }
 
 test "fuzz: era snappy_framed adversarial wire bytes never panic, OOM, or bypass max_len" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runSnappyFramedAdversarial(std.testing.allocator, input);
         }
@@ -224,7 +225,7 @@ test "fuzz: era snappy_framed adversarial wire bytes never panic, OOM, or bypass
 }
 
 test "fuzz: era Era1Reader arbitrary byte streams fail closed without panics or leaks" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runEra1ReaderAdversarial(std.testing.allocator, input);
         }
@@ -232,7 +233,7 @@ test "fuzz: era Era1Reader arbitrary byte streams fail closed without panics or 
 }
 
 test "fuzz: era Era1Reader valid synthetic multi-block stream readRawBlock round-trip" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runEra1SyntheticRoundTrip(std.testing.allocator, input);
         }
@@ -240,7 +241,7 @@ test "fuzz: era Era1Reader valid synthetic multi-block stream readRawBlock round
 }
 
 test "fuzz: era importEra1Bytes rejects malformed headers, broken parent continuity, and corrupt ommers" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runEra1ImportAdversarial(std.testing.allocator, input);
         }

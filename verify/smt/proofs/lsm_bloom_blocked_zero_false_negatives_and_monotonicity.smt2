@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:71 (build)
+;; --- src/lsm/bloom.zig:73 (build)
 ;;   | pub fn build(allocator: std.mem.Allocator, hashes: []const u64) ![]u8 {
 ;;   |     var num_blocks = @max(@as(usize, 1), (hashes.len * bits_per_key + block_bits - 1) / block_bits);
 ;;   |     const legacy_len = @max(@as(usize, 8), hashes.len * bits_per_key / 8 + 1);
@@ -30,23 +30,23 @@
 ;;   |     }
 ;;   |     return filter;
 ;;   | }
-;; --- src/lsm/bloom.zig:59 (simdMask)
+;; --- src/lsm/bloom.zig:61 (simdMask)
 ;;   | inline fn simdMask(hash: u64) @Vector(8, u32) {
 ;;   |     const h1: u32 = @truncate(hash);
 ;;   |     const shifts: @Vector(8, u5) = @truncate((@as(@Vector(8, u32), @splat(h1)) *% simd_salt) >> @splat(27));
 ;;   |     return @as(@Vector(8, u32), @splat(1)) << shifts;
 ;;   | }
-;; --- src/lsm/bloom.zig:49 (loadWords)
+;; --- src/lsm/bloom.zig:51 (loadWords)
 ;;   | inline fn loadWords(bytes: *const [block_bytes]u8) @Vector(8, u32) {
-;;   |     const raw: @Vector(8, u32) = @bitCast(bytes.*);
+;;   |     const raw = @as(*align(1) const @Vector(8, u32), @ptrCast(bytes)).*;
 ;;   |     return if (comptime builtin.cpu.arch.endian() == .big) @byteSwap(raw) else raw;
 ;;   | }
-;; --- src/lsm/bloom.zig:54 (storeWords)
+;; --- src/lsm/bloom.zig:56 (storeWords)
 ;;   | inline fn storeWords(dst: *[block_bytes]u8, words: @Vector(8, u32)) void {
 ;;   |     const encoded = if (comptime builtin.cpu.arch.endian() == .big) @byteSwap(words) else words;
-;;   |     dst.* = @bitCast(encoded);
+;;   |     @as(*align(1) @Vector(8, u32), @ptrCast(dst)).* = encoded;
 ;;   | }
-;; --- src/lsm/bloom.zig:95 (mayContainFast)
+;; --- src/lsm/bloom.zig:97 (mayContainFast)
 ;;   | pub inline fn mayContainFast(filter: []const u8, num_blocks: usize, hash: u64) bool {
 ;;   |     if (num_blocks != 0) {
 ;;   |         const off = blockIndex(num_blocks, hash) * block_bytes;

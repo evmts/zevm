@@ -192,7 +192,7 @@ pub fn applyMutations(allocator: std.mem.Allocator, store: Store, mutations: []c
         break :blk he;
     };
 
-    const start_ref: node_codec.ChildRef = if (has_root) .{ .hash = [_]u8{0} ** 32 } else .empty;
+    const start_ref: node_codec.ChildRef = if (has_root) .{ .hash = @as([32]u8, @splat(0)) } else .empty;
     const known_rlp: ?[]const u8 = if (has_root) ctx.load_buf.items else null;
     const res = try updateBatchAt(&ctx, 0, start_ref, known_rlp, entries);
     if (res.kind == .empty) {
@@ -262,7 +262,7 @@ pub fn finalizeRootBranch(
 ) ![32]u8 {
     var ctx = UpdateCtx{ .allocator = allocator, .store = store };
     defer ctx.deinit();
-    const res = try finishBranch(&ctx, 0, .{ .hash = [_]u8{0} ** 32 }, children, null, null);
+    const res = try finishBranch(&ctx, 0, .{ .hash = @as([32]u8, @splat(0)) }, children, null, null);
     if (res.kind == .empty) {
         try store.put(&.{}, null);
         return node_codec.empty_trie_root;
@@ -489,7 +489,7 @@ fn buildFreshSubtreeLive(
     const branch_depth = depth + cp;
     for (0..cp) |i| ctx.path_buf[depth + i] = path_key.nibbleAt(&live[0].key_hash, depth + i);
 
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     var idx: usize = 0;
     while (idx < live.len) {
         const nib = path_key.nibbleAt(&live[idx].key_hash, branch_depth);
@@ -618,7 +618,7 @@ fn splitExtensionBatch(
     const old_nib = prefix[common];
     const old_tail = prefix[common + 1 ..];
 
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     var old_handled = false;
     var old_changed = false;
     var other_live = false;
@@ -749,7 +749,7 @@ test "applyMutations empty and insert-then-delete return canonical empty trie ro
     const empty_root = try applyMutations(allocator, store.store(), &.{});
     try std.testing.expectEqualSlices(u8, &node_codec.empty_trie_root, &empty_root);
 
-    const k = [_]u8{0xab} ** 32;
+    const k = @as([32]u8, @splat(0xab));
     const r1 = try applyMutations(allocator, store.store(), &.{.{ .key_hash = k, .value = "hello" }});
     try std.testing.expect(!std.mem.eql(u8, &node_codec.empty_trie_root, &r1));
     const r2 = try applyMutations(allocator, store.store(), &.{.{ .key_hash = k, .value = null }});
@@ -760,8 +760,8 @@ test "public sorted entries preserve input positions and defer root publication"
     const a = std.testing.allocator;
     var mem = @import("parallel.zig").MemPathStore.init(a);
     defer mem.deinit();
-    const high = [_]u8{0xff} ** 32;
-    const low = [_]u8{0} ** 32;
+    const high = @as([32]u8, @splat(0xff));
+    const low = @as([32]u8, @splat(0));
     const changes = [_]Mutation{
         .{ .key_hash = low, .value = "old" },
         .{ .key_hash = high, .value = "high" },
@@ -791,20 +791,20 @@ test "a failed collapse preserves the stored child and extensions must advance" 
     defer mem.deinit();
     const store = mem.store();
     const child = node_codec.Node{ .extension = .{
-        .prefix = path_key.Nibbles.fromSlice(&([_]u8{1} ** 64)),
-        .child = .{ .hash = [_]u8{2} ** 32 },
+        .prefix = path_key.Nibbles.fromSlice(&(@as([64]u8, @splat(1)))),
+        .child = .{ .hash = @as([32]u8, @splat(2)) },
     } };
     const bytes = try node_codec.encodeNode(a, &child);
     defer a.free(bytes);
     try store.put(&.{1}, bytes);
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     children[1] = node_codec.ChildRef.fromNodeRlp(bytes);
     try std.testing.expectError(error.Corrupt, finalizeRootBranch(a, store, &children));
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
     try std.testing.expect(try store.get(&.{1}, &buf, a));
     try std.testing.expectEqualSlices(u8, bytes, buf.items);
-    const empty_prefix = [_]u8{ 0xe2, 0, 0xa0 } ++ ([_]u8{1} ** 32);
+    const empty_prefix = [_]u8{ 0xe2, 0, 0xa0 } ++ (@as([32]u8, @splat(1)));
     try store.put(&.{}, &empty_prefix);
-    try std.testing.expectError(error.Corrupt, applyMutations(a, store, &.{.{ .key_hash = [_]u8{0} ** 32, .value = "value" }}));
+    try std.testing.expectError(error.Corrupt, applyMutations(a, store, &.{.{ .key_hash = @as([32]u8, @splat(0)), .value = "value" }}));
 }

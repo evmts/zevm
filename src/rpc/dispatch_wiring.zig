@@ -1,6 +1,8 @@
 //! Wires the JSON-RPC dispatcher to the live NodeRuntime.
 
 const std = @import("std");
+const byte_input = @import("../fuzz/byte_input.zig");
+const native_io = @import("../platform/native/io.zig");
 const crypto = @import("crypto");
 const jsonrpc = @import("jsonrpc");
 const log = @import("../log.zig");
@@ -98,7 +100,7 @@ fn putOwnedJson(
     }
     const owned_key = try allocator.dupe(u8, key);
     errdefer allocator.free(owned_key);
-    try obj.put(owned_key, value);
+    try obj.put(allocator, owned_key, value);
 }
 
 fn parseSendTransactionParams(params: ?std.json.Value) !jsonrpc.eth.SendTransaction.Params {
@@ -300,7 +302,7 @@ fn tryDispatchSharedRead(
             if (rt.state.journaled_state.account_cache.cache.count() != 0 or
                 rt.state.journaled_state.storage_cache.cache.count() != 0) return null;
             const tip_node = host.node.flat.layers.resolveTip(host.node.head_hash) catch return null;
-            var scratch = std.ArrayList(u8){};
+            var scratch = std.ArrayList(u8).empty;
             defer scratch.deinit(allocator);
 
             if (tag == .eth_getBalance) {
@@ -349,7 +351,7 @@ fn skipsForkHeaderHydration(method_name: []const u8) bool {
 fn ethSyncingValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !std.json.Value {
     const highest = rt.p2p_highest_block.load(.seq_cst);
     if (!rt.p2p_syncing.load(.seq_cst) or highest <= rt.head_block_number) return .{ .bool = false };
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -362,7 +364,7 @@ fn ethSyncingValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !
 
 /// geth-style `admin_nodeInfo`; `enode` is null when P2P is disabled.
 fn adminNodeInfoValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -1313,7 +1315,7 @@ fn lightSyncStatusValue(allocator: std.mem.Allocator, rt: *const runtime_mod.Nod
     const checkpoint_source = rt.lightCheckpointSource() orelse return error.ModeUnsupported;
     const last_checkpoint = rt.lightLastCheckpoint() orelse return error.InternalError;
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -1332,7 +1334,7 @@ fn lightSyncStatusValue(allocator: std.mem.Allocator, rt: *const runtime_mod.Nod
 }
 
 fn rpcModulesValue(allocator: std.mem.Allocator) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -1544,7 +1546,7 @@ fn engineCapabilitiesValue(allocator: std.mem.Allocator) !std.json.Value {
 }
 
 pub fn engineClientVersionValue(allocator: std.mem.Allocator) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     // `moved` guards a single ownership transfer of `obj` into `array`. Once the
     // append succeeds, `array` owns `obj` and only the array errdefer (which itself
     // frees every appended item) is responsible for cleanup.
@@ -1591,7 +1593,7 @@ pub fn parseEngineTransitionConfig(params: ?std.json.Value) !EngineTransitionCon
 }
 
 fn engineTransitionConfigValue(allocator: std.mem.Allocator, config: EngineTransitionConfig) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -1942,7 +1944,7 @@ fn engineForkchoiceResult(
     validation_error: ?[]const u8,
     payload_id: ?u64,
 ) !std.json.Value {
-    var payload_status = std.json.ObjectMap.init(allocator);
+    var payload_status: std.json.ObjectMap = .empty;
     var payload_status_transferred = false;
     errdefer if (!payload_status_transferred) {
         var value = std.json.Value{ .object = payload_status };
@@ -1960,7 +1962,7 @@ fn engineForkchoiceResult(
         try putOwnedJson(&payload_status, allocator, "validationError", .null);
     }
 
-    var result = std.json.ObjectMap.init(allocator);
+    var result: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = result };
         deinitJsonValue(allocator, &value);
@@ -2078,7 +2080,7 @@ fn enginePayloadStatusValue(
     latest_valid_hash: ?[32]u8,
     validation_error: ?[]const u8,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -2185,7 +2187,7 @@ fn parseEngineNewPayloadWithExecutor(
         .timestamp = timestamp,
         .extra_data = extra_data,
         .mix_hash = prev_randao,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = base_fee,
         .withdrawals_root = withdrawals_root,
         .blob_gas_used = if (version >= 3) try parseU64Json(payload_obj.get("blobGasUsed") orelse return error.InvalidParams) else null,
@@ -2248,7 +2250,7 @@ fn appendRlpListBytes32(allocator: std.mem.Allocator, list: []const u8, item: [3
     } else {
         var len_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &len_bytes, payload_len, .big);
-        const first = std.mem.indexOfNone(u8, &len_bytes, &.{0}) orelse 7;
+        const first = std.mem.findNone(u8, &len_bytes, &.{0}) orelse 7;
         const len_of_len = 8 - first;
         prefix[0] = 0xf7 + @as(u8, @intCast(len_of_len));
         @memcpy(prefix[1 .. 1 + len_of_len], len_bytes[first..]);
@@ -2396,11 +2398,11 @@ pub fn parseExecutionRequestsHash(allocator: std.mem.Allocator, value: std.json.
         .array => |array| array.items,
         else => return error.InvalidParams,
     };
-    var deposits = std.ArrayList(u8){};
+    var deposits: std.ArrayList(u8) = .empty;
     defer deposits.deinit(allocator);
-    var withdrawals = std.ArrayList(u8){};
+    var withdrawals: std.ArrayList(u8) = .empty;
     defer withdrawals.deinit(allocator);
-    var consolidations = std.ArrayList(u8){};
+    var consolidations: std.ArrayList(u8) = .empty;
     defer consolidations.deinit(allocator);
 
     var previous_type: ?u8 = null;
@@ -2441,9 +2443,9 @@ fn engineGetPayloadValue(
     const temp = temp_arena.allocator();
 
     const parent_block = rt.blockchain.getBlockLocal(job.parent_hash) orelse return error.UnknownPayload;
-    var raw_txs = std.ArrayList(primitives.BlockBody.TransactionData){};
+    var raw_txs: std.ArrayList(primitives.BlockBody.TransactionData) = .empty;
     defer raw_txs.deinit(temp);
-    var exec_txs = std.ArrayList(tx_processor.ExecutionTx){};
+    var exec_txs: std.ArrayList(tx_processor.ExecutionTx) = .empty;
     defer exec_txs.deinit(temp);
 
     const block_number = parent_block.header.number +| 1;
@@ -2475,7 +2477,7 @@ fn engineGetPayloadValue(
     // exec_ready_indexes[i] is the `ready` index of exec_txs[i]. A pooled tx
     // that fails to decode or recover is skipped alone; it must not empty
     // the whole payload.
-    var exec_ready_indexes = std.ArrayList(usize){};
+    var exec_ready_indexes: std.ArrayList(usize) = .empty;
     defer exec_ready_indexes.deinit(temp);
     for (ready, 0..) |pooled, ready_index| {
         const len_before = exec_txs.items.len;
@@ -2606,7 +2608,7 @@ fn engineGetPayloadValue(
         .timestamp = job.attrs.timestamp,
         .extra_data = &.{},
         .mix_hash = job.attrs.prev_randao,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = if (hardfork.isAtLeast(.LONDON)) block_base_fee else null,
         .withdrawals_root = if (hardfork.isAtLeast(.SHANGHAI))
             (result.withdrawals_root orelse primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT)
@@ -2679,7 +2681,7 @@ fn includedBlobSidecarsFromReady(
     ready: []const txpool.PooledTransaction,
     included_tx_indexes: []const usize,
 ) ![]tx_encoding.BlobSidecar {
-    var sidecars = std.ArrayList(tx_encoding.BlobSidecar){};
+    var sidecars: std.ArrayList(tx_encoding.BlobSidecar) = .empty;
     errdefer sidecars.deinit(allocator);
 
     for (included_tx_indexes) |ready_index| {
@@ -2693,17 +2695,17 @@ fn includedBlobSidecarsFromReady(
 test "included blob sidecars are filtered by included transaction indexes" {
     var first_sidecar: tx_encoding.BlobSidecar = undefined;
     @memset(first_sidecar.blob[0..], 0x11);
-    first_sidecar.commitment = [_]u8{0x12} ** 48;
-    first_sidecar.proofs = .{ .blob = [_]u8{0x13} ** 48 };
+    first_sidecar.commitment = @as([48]u8, @splat(0x12));
+    first_sidecar.proofs = .{ .blob = @as([48]u8, @splat(0x13)) };
     var first_sidecars = [_]tx_encoding.BlobSidecar{first_sidecar};
 
     var included_sidecars = [_]tx_encoding.BlobSidecar{ undefined, undefined };
     @memset(included_sidecars[0].blob[0..], 0x21);
-    included_sidecars[0].commitment = [_]u8{0x22} ** 48;
-    included_sidecars[0].proofs = .{ .blob = [_]u8{0x23} ** 48 };
+    included_sidecars[0].commitment = @as([48]u8, @splat(0x22));
+    included_sidecars[0].proofs = .{ .blob = @as([48]u8, @splat(0x23)) };
     @memset(included_sidecars[1].blob[0..], 0x31);
-    included_sidecars[1].commitment = [_]u8{0x32} ** 48;
-    included_sidecars[1].proofs = .{ .blob = [_]u8{0x33} ** 48 };
+    included_sidecars[1].commitment = @as([48]u8, @splat(0x32));
+    included_sidecars[1].proofs = .{ .blob = @as([48]u8, @splat(0x33)) };
 
     var ready = [_]txpool.PooledTransaction{
         .{
@@ -2711,7 +2713,7 @@ test "included blob sidecars are filtered by included transaction indexes" {
             .nonce = 0,
             .gas_limit = 21_000,
             .max_fee_per_gas = 1,
-            .hash = [_]u8{0xaa} ** 32,
+            .hash = @as([32]u8, @splat(0xaa)),
             .blob_sidecars = &first_sidecars,
         },
         .{
@@ -2719,7 +2721,7 @@ test "included blob sidecars are filtered by included transaction indexes" {
             .nonce = 1,
             .gas_limit = 21_000,
             .max_fee_per_gas = 1,
-            .hash = [_]u8{0xbb} ** 32,
+            .hash = @as([32]u8, @splat(0xbb)),
             .blob_sidecars = &included_sidecars,
         },
     };
@@ -2741,7 +2743,7 @@ fn engineExecutionPayloadValue(
     withdrawals: []const primitives.BlockBody.Withdrawal,
     version: u8,
 ) !std.json.Value {
-    var payload = std.json.ObjectMap.init(allocator);
+    var payload: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = payload };
         deinitJsonValue(allocator, &value);
@@ -2786,7 +2788,7 @@ fn enginePayloadEnvelopeValue(
     blob_sidecars: []const tx_encoding.BlobSidecar,
     execution_requests: []const []const u8,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -2821,7 +2823,7 @@ fn blobsBundleValue(
     allocator: std.mem.Allocator,
     sidecars: []const tx_encoding.BlobSidecar,
 ) !std.json.Value {
-    var blobs_bundle = std.json.ObjectMap.init(allocator);
+    var blobs_bundle: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = blobs_bundle };
         deinitJsonValue(allocator, &value);
@@ -2932,7 +2934,7 @@ fn enginePayloadBodyValue(
     block: primitives.Block.Block,
     include_block_access_list: bool,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -3003,7 +3005,7 @@ fn blobAndProofValue(
     allocator: std.mem.Allocator,
     sidecar: *const tx_encoding.BlobSidecar,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -4276,9 +4278,9 @@ fn handleTestingBuildBlockV1(
     const parent_block = rt.blockchain.getBlockLocal(parent_hash) orelse return error.BuildBlockFailed;
     const attrs = try parseTestingBuildBlockAttrs(temp, items[1], items[3]);
 
-    var raw_txs = std.ArrayList(primitives.BlockBody.TransactionData){};
+    var raw_txs: std.ArrayList(primitives.BlockBody.TransactionData) = .empty;
     defer raw_txs.deinit(temp);
-    var exec_txs = std.ArrayList(tx_processor.ExecutionTx){};
+    var exec_txs: std.ArrayList(tx_processor.ExecutionTx) = .empty;
     defer exec_txs.deinit(temp);
 
     const block_number = parent_block.header.number +| 1;
@@ -4428,7 +4430,7 @@ fn handleTestingBuildBlockV1(
         .timestamp = attrs.timestamp,
         .extra_data = attrs.extra_data,
         .mix_hash = attrs.prev_randao,
-        .nonce = [_]u8{0} ** primitives.BlockHeader.NONCE_SIZE,
+        .nonce = @as([primitives.BlockHeader.NONCE_SIZE]u8, @splat(0)),
         .base_fee_per_gas = if (hardfork.isAtLeast(.LONDON)) block_base_fee else null,
         .withdrawals_root = if (hardfork.isAtLeast(.SHANGHAI))
             (result.withdrawals_root orelse primitives.BlockHeader.EMPTY_WITHDRAWALS_ROOT)
@@ -4561,7 +4563,7 @@ fn testingBuildBlockResultValue(
     block_value: u256,
     excess_blob_gas: u64,
 ) !std.json.Value {
-    var payload = std.json.ObjectMap.init(allocator);
+    var payload: std.json.ObjectMap = .empty;
     var payload_transferred = false;
     errdefer if (!payload_transferred) {
         var value = std.json.Value{ .object = payload };
@@ -4586,7 +4588,7 @@ fn testingBuildBlockResultValue(
     try putOwnedJson(&payload, allocator, "blobGasUsed", try hexQuantity(allocator, result.blob_gas_used));
     try putOwnedJson(&payload, allocator, "excessBlobGas", try hexQuantity(allocator, excess_blob_gas));
 
-    var blobs_bundle = std.json.ObjectMap.init(allocator);
+    var blobs_bundle: std.json.ObjectMap = .empty;
     var blobs_bundle_transferred = false;
     errdefer if (!blobs_bundle_transferred) {
         var value = std.json.Value{ .object = blobs_bundle };
@@ -4596,7 +4598,7 @@ fn testingBuildBlockResultValue(
     try putOwnedJson(&blobs_bundle, allocator, "proofs", emptyArrayValue(allocator));
     try putOwnedJson(&blobs_bundle, allocator, "blobs", emptyArrayValue(allocator));
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -4641,7 +4643,7 @@ fn withdrawalsArrayValue(
         array.deinit();
     }
     for (withdrawals) |withdrawal| {
-        var obj = std.json.ObjectMap.init(allocator);
+        var obj: std.json.ObjectMap = .empty;
         errdefer {
             var value = std.json.Value{ .object = obj };
             deinitJsonValue(allocator, &value);
@@ -4693,16 +4695,16 @@ pub fn cloneOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value) 
             break :blk .{ .array = out };
         },
         .object => |obj| blk: {
-            var out = std.json.ObjectMap.init(allocator);
+            var out: std.json.ObjectMap = .empty;
             errdefer {
                 var it = out.iterator();
                 while (it.next()) |entry| {
                     allocator.free(entry.key_ptr.*);
                     deinitOwnedJsonValue(allocator, entry.value_ptr.*);
                 }
-                out.deinit();
+                out.deinit(allocator);
             }
-            try out.ensureTotalCapacity(obj.count());
+            try out.ensureTotalCapacity(allocator, obj.count());
             var it = obj.iterator();
             while (it.next()) |entry| {
                 const k = try allocator.dupe(u8, entry.key_ptr.*);
@@ -4731,7 +4733,7 @@ pub fn deinitOwnedJsonValue(allocator: std.mem.Allocator, value: std.json.Value)
                 allocator.free(entry.key_ptr.*);
                 deinitOwnedJsonValue(allocator, entry.value_ptr.*);
             }
-            mutable.deinit();
+            mutable.deinit(allocator);
         },
     }
 }
@@ -4745,7 +4747,7 @@ fn parseOwnedJsonValue(allocator: std.mem.Allocator, raw: []const u8) !std.json.
 }
 
 fn typedResultToJsonValue(allocator: std.mem.Allocator, result: anytype) !std.json.Value {
-    var stack_fb = std.heap.stackFallback(4096, allocator);
+    var stack_fb = native_io.stackFallback(4096, allocator);
     var scratch = std.heap.ArenaAllocator.init(stack_fb.get());
     defer scratch.deinit();
 
@@ -5086,7 +5088,7 @@ fn accountStateValue(
     const account = try rt.state.journaled_state.getAccount(address);
     const code = try rt.getCode(address);
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5104,7 +5106,7 @@ fn accountStorageValue(
     rt: *runtime_mod.NodeRuntime,
     address: primitives.Address,
 ) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5116,7 +5118,7 @@ fn accountStorageValue(
             const key_value = try dataHexU256(allocator, entry.key_ptr.*);
             const key = key_value.string;
             errdefer allocator.free(key);
-            try obj.put(key, try dataHexU256(allocator, entry.value_ptr.*));
+            try obj.put(allocator, key, try dataHexU256(allocator, entry.value_ptr.*));
         }
     }
 
@@ -5201,8 +5203,8 @@ fn validateAccountStateObject(account_obj: std.json.ObjectMap) !void {
     if (!has_balance or !has_nonce or !has_code or !has_storage) return error.InvalidParams;
 }
 
-fn clearAccountStorage(rt: *runtime_mod.NodeRuntime, address: primitives.Address) void {
-    rt.state.journaled_state.storage_cache.deleteAccount(address);
+fn clearAccountStorage(rt: *runtime_mod.NodeRuntime, address: primitives.Address) !void {
+    try rt.state.journaled_state.storage_cache.deleteAccount(address);
 }
 
 fn parseBytes32StringAsU256(text: []const u8) !u256 {
@@ -5226,7 +5228,7 @@ fn dumpStateValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !s
 }
 
 fn stateDumpJsonValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5241,7 +5243,7 @@ fn stateDumpAccountsValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRun
     const addresses = try collectDumpAddresses(allocator, rt);
     defer allocator.free(addresses);
 
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5251,7 +5253,7 @@ fn stateDumpAccountsValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRun
         const key_value = try addressString(allocator, address);
         const key = key_value.string;
         errdefer allocator.free(key);
-        try obj.put(key, try accountStateValue(allocator, rt, address));
+        try obj.put(allocator, key, try accountStateValue(allocator, rt, address));
     }
 
     return .{ .object = obj };
@@ -5261,7 +5263,7 @@ fn collectDumpAddresses(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRunti
     var seen = std.AutoHashMap(primitives.Address, void).init(allocator);
     defer seen.deinit();
 
-    var addresses = std.ArrayList(primitives.Address){};
+    var addresses: std.ArrayList(primitives.Address) = .empty;
     errdefer addresses.deinit(allocator);
 
     var account_iterator = rt.state.journaled_state.account_cache.cache.keyIterator();
@@ -5365,7 +5367,7 @@ fn loadStateFromValue(
     var committed = false;
     defer if (!committed) rt.state.revert();
 
-    clearLocalState(rt);
+    try clearLocalState(rt);
 
     for (prepared[0..prepared_len]) |*account| {
         try applyPreparedAccountState(rt, account);
@@ -5466,7 +5468,7 @@ fn applyPreparedAccountState(rt: *runtime_mod.NodeRuntime, account: *const Prepa
     try rt.setBalance(account.address, account.balance);
     try rt.setNonce(account.address, account.nonce);
     try rt.setCode(account.address, account.code);
-    clearAccountStorage(rt, account.address);
+    try clearAccountStorage(rt, account.address);
     for (account.storage_slots, account.storage_values) |slot, value| {
         try rt.setStorage(account.address, slot, value);
     }
@@ -5481,11 +5483,15 @@ fn parseSingleHexDataBytesArg(allocator: std.mem.Allocator, params: ?std.json.Va
     };
 }
 
-fn clearLocalState(rt: *runtime_mod.NodeRuntime) void {
+fn clearLocalState(rt: *runtime_mod.NodeRuntime) !void {
     rt.noteDevStateOverride();
-    rt.state.journaled_state.account_cache.clear();
-    rt.state.journaled_state.storage_cache.clear();
-    rt.state.journaled_state.contract_cache.clear();
+    const journal = &rt.state.journaled_state;
+    try journal.account_cache.ensureClearCapacity();
+    try journal.storage_cache.ensureClearCapacity();
+    try journal.contract_cache.ensureClearCapacity();
+    journal.account_cache.clearAssumeCapacity();
+    journal.storage_cache.clearAssumeCapacity();
+    journal.contract_cache.clearAssumeCapacity();
 }
 
 fn mineDetailedValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, params: ?std.json.Value) !std.json.Value {
@@ -5512,7 +5518,7 @@ fn mineDetailedValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime,
 }
 
 fn minedBlockSummaryValue(allocator: std.mem.Allocator, block: primitives.Block.Block) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5525,7 +5531,7 @@ fn minedBlockSummaryValue(allocator: std.mem.Allocator, block: primitives.Block.
 }
 
 fn metadataValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5580,7 +5586,7 @@ fn drainConsoleLogsValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRunt
 }
 
 fn nodeInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5599,7 +5605,7 @@ fn nodeInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntim
 }
 
 fn postQuantumInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5610,7 +5616,7 @@ fn postQuantumInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.Nod
 }
 
 fn miningInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5630,7 +5636,7 @@ fn miningInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRunt
 }
 
 fn forkInfoValue(allocator: std.mem.Allocator, rt: *const runtime_mod.NodeRuntime) !std.json.Value {
-    var obj = std.json.ObjectMap.init(allocator);
+    var obj: std.json.ObjectMap = .empty;
     errdefer {
         var value = std.json.Value{ .object = obj };
         deinitJsonValue(allocator, &value);
@@ -5681,7 +5687,7 @@ pub fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) voi
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            object.deinit();
+            object.deinit(allocator);
         },
         else => {},
     }
@@ -5730,7 +5736,7 @@ test "display history: minimal quantity and fixed data retain the same u256" {
         }
 
         fn generated(_: void, input: []const u8) !void {
-            var bytes = [_]u8{0} ** 32;
+            var bytes = @as([32]u8, @splat(0));
             const len = @min(input.len, bytes.len);
             @memcpy(bytes[bytes.len - len ..], input[0..len]);
             try word(std.mem.readInt(u256, &bytes, .big));
@@ -5744,11 +5750,11 @@ test "display history: minimal quantity and fixed data retain the same u256" {
     }
     var prng = std.Random.DefaultPrng.init(0xd4ea340);
     for (0..512) |_| try Check.word(prng.random().int(u256));
-    try std.testing.fuzz({}, Check.generated, .{ .corpus = &.{
+    try byte_input.fuzz({}, Check.generated, .{ .corpus = &.{
         "\x00",
         "\x2a",
-        "\x10" ++ "\x00" ** 15,
-        "\x01" ++ "\x00" ** 31,
-        "\xff" ** 32,
+        "\x10" ++ (&@as([15]u8, @splat("\x00"[0]))),
+        "\x01" ++ (&@as([31]u8, @splat("\x00"[0]))),
+        (&@as([32]u8, @splat("\xff"[0]))),
     } });
 }

@@ -122,7 +122,7 @@ test "simulation records the actual evaluator and exact-budget revert across tra
     const target = primitives.Address.fromU256(0x1002);
     const code = [_]u8{ 0x60, 0, 0x60, 0, 0xfd };
     try sm.setCode(target, &code);
-    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .{};
+    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
     defer changes.deinit(a);
     var reusable = evm_backend.ReusableEvm.init(a);
     defer reusable.deinit();

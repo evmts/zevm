@@ -77,7 +77,7 @@ pub const Handle = struct {
 
 test "block entries roundtrip including tombstones and empty values" {
     const allocator = std.testing.allocator;
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     try appendEntry(allocator, &buf, "alpha", "one");
     try appendEntry(allocator, &buf, "beta", null);

@@ -11,6 +11,7 @@
 //! - `fullnode_memkv` / `fullnode_lsm`: `fullnode.FullNode.commitBlock`
 //!   (FlatDb layers + parallel PathTrie) over `MemKv` / native LSM.
 const std = @import("std");
+const harness = @import("harness");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const zevm = @import("zevm");
@@ -304,7 +305,7 @@ pub const PathEngine = struct {
         d: *const model_mod.Dirty,
     ) ![32]u8 {
         const se = try self.storageEntry(address, d.reset);
-        var muts: std.ArrayListUnmanaged(zevm.pathtrie.Mutation) = .empty;
+        var muts: std.ArrayList(zevm.pathtrie.Mutation) = .empty;
         if (se.fresh) {
             var it = acc.slots.iterator();
             while (it.next()) |e| try muts.append(arena, try slotMutation(arena, e.key_ptr.*, e.value_ptr.*));
@@ -324,7 +325,7 @@ pub const PathEngine = struct {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var muts: std.ArrayListUnmanaged(zevm.pathtrie.Mutation) = .empty;
+        var muts: std.ArrayList(zevm.pathtrie.Mutation) = .empty;
         for (self.model.dirty.keys(), self.model.dirty.values()) |address, *d| {
             if (self.model.accounts.getPtr(address)) |acc| {
                 const storage_root = try self.syncStorage(arena, address, acc, d);
@@ -433,17 +434,17 @@ pub const FullNodeEngine = struct {
 };
 
 pub fn removeTempDir(dir: []const u8) void {
-    std.fs.cwd().deleteTree(dir) catch |err| {
+    std.Io.Dir.cwd().deleteTree(harness.io(), dir) catch |err| {
         std.debug.print("warning: cannot delete {s}: {s}\n", .{ dir, @errorName(err) });
     };
 }
 
 /// Unique scratch directory under `$TMPDIR` (default `/tmp`); caller frees.
 pub fn tempDir(allocator: std.mem.Allocator, tag: []const u8) ![]u8 {
-    const base = std.posix.getenv("TMPDIR") orelse "/tmp";
-    const ts: u64 = @intCast(@max(0, std.time.nanoTimestamp()));
+    const base = if (std.c.getenv("TMPDIR")) |value| std.mem.span(value) else "/tmp";
+    const ts: u64 = @intCast(@max(0, std.Io.Clock.real.now(harness.io()).nanoseconds));
     const dir = try std.fmt.allocPrint(allocator, "{s}/zevm-parity-{s}-{x}", .{ base, tag, ts });
     errdefer allocator.free(dir);
-    try std.fs.cwd().makePath(dir);
+    try std.Io.Dir.cwd().createDirPath(harness.io(), dir);
     return dir;
 }

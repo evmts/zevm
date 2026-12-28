@@ -36,34 +36,34 @@ fn fixtureHeader(slot: u64, marker: u8) primitives.LightClientHeader.LightClient
         primitives.LightClientHeader.LightClientHeader.BeaconBlockHeader.from(
             slot,
             slot + 1,
-            [_]u8{marker} ** 32,
-            [_]u8{marker +% 1} ** 32,
-            [_]u8{marker +% 2} ** 32,
+            @as([32]u8, @splat(marker)),
+            @as([32]u8, @splat(marker +% 1)),
+            @as([32]u8, @splat(marker +% 2)),
         ),
         primitives.LightClientHeader.LightClientHeader.ExecutionPayloadHeaderFields.from(
-            [_]u8{marker +% 3} ** 32,
-            [_]u8{marker +% 4} ** 20,
-            [_]u8{marker +% 5} ** 32,
-            [_]u8{marker +% 6} ** 32,
-            [_]u8{marker +% 7} ** 256,
-            [_]u8{marker +% 8} ** 32,
+            @as([32]u8, @splat(marker +% 3)),
+            @as([20]u8, @splat(marker +% 4)),
+            @as([32]u8, @splat(marker +% 5)),
+            @as([32]u8, @splat(marker +% 6)),
+            @as([256]u8, @splat(marker +% 7)),
+            @as([32]u8, @splat(marker +% 8)),
             slot + 10,
             30_000_000,
             15_000_000,
             1_700_000_000 + slot,
             @as(u256, marker) + 1,
-            [_]u8{marker +% 9} ** 32,
-            [_]u8{marker +% 10} ** 32,
-            [_]u8{marker +% 11} ** 32,
+            @as([32]u8, @splat(marker +% 9)),
+            @as([32]u8, @splat(marker +% 10)),
+            @as([32]u8, @splat(marker +% 11)),
             slot + 12,
             slot + 13,
         ),
-        [_][32]u8{[_]u8{marker +% 12} ** 32} ** 4,
+        @as([4][32]u8, @splat(@as([32]u8, @splat(marker +% 12)))),
     );
 }
 
 fn fixtureCommitteePubkeys(marker: u8) [512][48]u8 {
-    var pubkeys = [_][48]u8{[_]u8{0} ** 48} ** 512;
+    var pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(0))));
 
     for (0..512) |i| {
         for (0..48) |j| {
@@ -116,11 +116,11 @@ test "computeDomain with known inputs" {
 
 test "computeForkDataRoot" {
     const fork_version: [4]u8 = .{ 0xAA, 0xBB, 0xCC, 0xDD };
-    const genesis_validators_root: [32]u8 = [_]u8{0x55} ** 32;
+    const genesis_validators_root: [32]u8 = @as([32]u8, @splat(0x55));
 
     const actual = try consensus_verifier.computeForkDataRoot(fork_version, genesis_validators_root);
 
-    var fork_version_root: [32]u8 = [_]u8{0} ** 32;
+    var fork_version_root: [32]u8 = @as([32]u8, @splat(0));
     @memcpy(fork_version_root[0..4], fork_version[0..]);
     const expected = primitives.Ssz.merkle.hashPair(fork_version_root, genesis_validators_root);
 
@@ -128,8 +128,8 @@ test "computeForkDataRoot" {
 }
 
 test "computeSigningRoot" {
-    const object_root: [32]u8 = [_]u8{0x0A} ** 32;
-    const domain: [32]u8 = [_]u8{0x0B} ** 32;
+    const object_root: [32]u8 = @as([32]u8, @splat(0x0A));
+    const domain: [32]u8 = @as([32]u8, @splat(0x0B));
 
     const actual = consensus_verifier.computeSigningRoot(object_root, domain);
     const expected = primitives.Ssz.merkle.hashPair(object_root, domain);
@@ -138,8 +138,8 @@ test "computeSigningRoot" {
 }
 
 test "computeCommitteeSignRoot" {
-    const header_root: [32]u8 = [_]u8{0xAA} ** 32;
-    const fork_data_root: [32]u8 = [_]u8{0xBB} ** 32;
+    const header_root: [32]u8 = @as([32]u8, @splat(0xAA));
+    const fork_data_root: [32]u8 = @as([32]u8, @splat(0xBB));
 
     const actual = consensus_verifier.computeCommitteeSignRoot(header_root, fork_data_root);
 
@@ -150,17 +150,17 @@ test "computeCommitteeSignRoot" {
 }
 
 test "getParticipatingKeys with various bit patterns" {
-    var committee_pubkeys = [_][48]u8{[_]u8{0} ** 48} ** 512;
+    var committee_pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(0))));
     for (0..512) |i| {
         committee_pubkeys[i][0] = @as(u8, @truncate(i));
         committee_pubkeys[i][1] = @as(u8, @truncate(i >> 8));
     }
 
-    const empty_bits = [_]u8{0} ** 64;
+    const empty_bits = @as([64]u8, @splat(0));
     const no_participants = consensus_verifier.getParticipatingKeys(committee_pubkeys, empty_bits);
     try std.testing.expectEqual(@as(usize, 0), no_participants.len);
 
-    var mixed_bits = [_]u8{0} ** 64;
+    var mixed_bits = @as([64]u8, @splat(0));
     mixed_bits[0] |= 1 << 0; // index 0
     mixed_bits[1] |= 1 << 1; // index 9
     mixed_bits[63] |= 1 << 7; // index 511
@@ -171,7 +171,7 @@ test "getParticipatingKeys with various bit patterns" {
     try std.testing.expectEqualSlices(u8, committee_pubkeys[9][0..], mixed.get(1)[0..]);
     try std.testing.expectEqualSlices(u8, committee_pubkeys[511][0..], mixed.get(2)[0..]);
 
-    const full_bits = [_]u8{0xFF} ** 64;
+    const full_bits = @as([64]u8, @splat(0xFF));
     const full = consensus_verifier.getParticipatingKeys(committee_pubkeys, full_bits);
     try std.testing.expectEqual(@as(usize, 512), full.len);
 }
@@ -179,8 +179,8 @@ test "getParticipatingKeys with various bit patterns" {
 test "applyBootstrap initializes store correctly" {
     const bootstrap_header = fixtureHeader(96, 10);
     const bootstrap_pubkeys = fixtureCommitteePubkeys(0x20);
-    const bootstrap_aggregate_pubkey: [48]u8 = [_]u8{0x33} ** 48;
-    const bootstrap_branch: [5][32]u8 = [_][32]u8{[_]u8{0x44} ** 32} ** 5;
+    const bootstrap_aggregate_pubkey: [48]u8 = @as([48]u8, @splat(0x33));
+    const bootstrap_branch: [5][32]u8 = @as([5][32]u8, @splat(@as([32]u8, @splat(0x44))));
 
     const bootstrap = primitives.LightClientUpdate.LightClientBootstrap.from(
         bootstrap_header,
@@ -192,9 +192,9 @@ test "applyBootstrap initializes store correctly" {
     var store = primitives.LightClientUpdate.LightClientStore.from(
         fixtureHeader(10, 1),
         fixtureCommitteePubkeys(2),
-        [_]u8{3} ** 48,
+        @as([48]u8, @splat(3)),
         fixtureCommitteePubkeys(4),
-        [_]u8{5} ** 48,
+        @as([48]u8, @splat(5)),
         fixtureHeader(11, 6),
         111,
         222,
@@ -224,7 +224,7 @@ test "applyUpdate handles majority and non-majority correctly" {
     var store = primitives.LightClientUpdate.LightClientStore.from(
         fixtureHeader(64, 1),
         fixtureCommitteePubkeys(2),
-        [_]u8{3} ** 48,
+        @as([48]u8, @splat(3)),
         null,
         null,
         fixtureHeader(64, 1),
@@ -232,12 +232,12 @@ test "applyUpdate handles majority and non-majority correctly" {
         0,
     );
 
-    var low_bits = [_]u8{0} ** 64;
+    var low_bits = @as([64]u8, @splat(0));
     setFirstParticipants(&low_bits, 20);
     const low_update = primitives.LightClientUpdate.GenericUpdate.from(
         fixtureHeader(65, 10),
         low_bits,
-        [_]u8{0x11} ** 96,
+        @as([96]u8, @splat(0x11)),
         66,
         null,
         null,
@@ -251,12 +251,12 @@ test "applyUpdate handles majority and non-majority correctly" {
     try std.testing.expectEqual(@as(u64, 64), store.finalized_header.beacon.slot);
     try std.testing.expectEqual(@as(u64, 64), store.optimistic_header.beacon.slot);
 
-    var majority_bits = [_]u8{0} ** 64;
+    var majority_bits = @as([64]u8, @splat(0));
     setFirstParticipants(&majority_bits, 342);
     const majority_update = primitives.LightClientUpdate.GenericUpdate.from(
         fixtureHeader(100, 12),
         majority_bits,
-        [_]u8{0x22} ** 96,
+        @as([96]u8, @splat(0x22)),
         101,
         null,
         null,
@@ -278,7 +278,7 @@ test "safetyThreshold calculation" {
     const store = primitives.LightClientUpdate.LightClientStore.from(
         fixtureHeader(128, 1),
         fixtureCommitteePubkeys(2),
-        [_]u8{3} ** 48,
+        @as([48]u8, @splat(3)),
         null,
         null,
         fixtureHeader(128, 1),
@@ -294,7 +294,7 @@ test "force update retains one-signer candidate and advances recovery without re
     var update = std.mem.zeroes(primitives.LightClientUpdate.GenericUpdate);
     update.attested_header = fixtureHeader(32, 1);
     update.next_sync_committee_pubkeys = fixtureCommitteePubkeys(2);
-    update.next_sync_committee_aggregate_pubkey = [_]u8{3} ** 48;
+    update.next_sync_committee_aggregate_pubkey = @as([48]u8, @splat(3));
     setFirstParticipants(&update.sync_committee_bits, 1);
     store.best_valid_update = try primitives.LightClientUpdate.StoredGenericUpdate.fromGeneric(update);
     const now = primitives.ConsensusSpec.SLOTS_PER_SYNC_COMMITTEE_PERIOD + 1;
@@ -341,7 +341,7 @@ test "verifyUpdate rejects slot-0 finalized_header with non-zero fields or non-z
     var store = primitives.LightClientUpdate.LightClientStore.from(
         attested,
         fixtureCommitteePubkeys(0x11),
-        [_]u8{0x22} ** 48,
+        @as([48]u8, @splat(0x22)),
         null,
         null,
         attested,
@@ -350,17 +350,17 @@ test "verifyUpdate rejects slot-0 finalized_header with non-zero fields or non-z
     );
     store.finalized_header.beacon.slot = deneb_slot - 2;
 
-    var bits = [_]u8{0} ** 64;
+    var bits = @as([64]u8, @splat(0));
     setFirstParticipants(&bits, 350);
 
     // Case 1: slot-0 finalized_header is zeroed, but finality_branch has a non-zero byte.
-    var non_zero_branch = [_][32]u8{[_]u8{0} ** 32} ** 6;
+    var non_zero_branch = @as([6][32]u8, @splat(@as([32]u8, @splat(0))));
     non_zero_branch[0][0] = 1;
     const zero_header = std.mem.zeroes(primitives.LightClientHeader.LightClientHeader);
     const bad_branch_update = primitives.LightClientUpdate.GenericUpdate.from(
         attested,
         bits,
-        [_]u8{0} ** 96,
+        @as([96]u8, @splat(0)),
         deneb_slot + 1,
         null,
         null,
@@ -374,20 +374,20 @@ test "verifyUpdate rejects slot-0 finalized_header with non-zero fields or non-z
             &bad_branch_update,
             deneb_slot + 1,
             &store,
-            [_]u8{0} ** 32,
+            @as([32]u8, @splat(0)),
             fork_config,
             std.testing.allocator,
         ),
     );
 
     // Case 2: slot-0 finalized_header has non-zero fields (e.g., forged state_root) with zero branch.
-    const zero_branch = [_][32]u8{[_]u8{0} ** 32} ** 6;
+    const zero_branch = @as([6][32]u8, @splat(@as([32]u8, @splat(0))));
     var forged_slot0 = zero_header;
     forged_slot0.beacon.state_root[0] = 0xaa;
     const bad_header_update = primitives.LightClientUpdate.GenericUpdate.from(
         attested,
         bits,
-        [_]u8{0} ** 96,
+        @as([96]u8, @splat(0)),
         deneb_slot + 1,
         null,
         null,
@@ -401,7 +401,7 @@ test "verifyUpdate rejects slot-0 finalized_header with non-zero fields or non-z
             &bad_header_update,
             deneb_slot + 1,
             &store,
-            [_]u8{0} ** 32,
+            @as([32]u8, @splat(0)),
             fork_config,
             std.testing.allocator,
         ),
@@ -412,7 +412,7 @@ test "optimistic updates never pollute best_valid_update" {
     var store = primitives.LightClientUpdate.LightClientStore.from(
         fixtureHeader(64, 1),
         fixtureCommitteePubkeys(2),
-        [_]u8{3} ** 48,
+        @as([48]u8, @splat(3)),
         null,
         null,
         fixtureHeader(64, 1),
@@ -420,12 +420,12 @@ test "optimistic updates never pollute best_valid_update" {
         0,
     );
 
-    var super_bits = [_]u8{0} ** 64;
+    var super_bits = @as([64]u8, @splat(0));
     setFirstParticipants(&super_bits, 400);
     const optimistic = primitives.LightClientUpdate.GenericUpdate.from(
         fixtureHeader(65, 10),
         super_bits,
-        [_]u8{0x11} ** 96,
+        @as([96]u8, @splat(0x11)),
         66,
         null,
         null,
@@ -439,16 +439,16 @@ test "optimistic updates never pollute best_valid_update" {
     try std.testing.expectEqual(@as(u64, 65), store.optimistic_header.beacon.slot);
 
     // A sync-committee update IS recorded in best_valid_update.
-    var low_bits = [_]u8{0} ** 64;
+    var low_bits = @as([64]u8, @splat(0));
     setFirstParticipants(&low_bits, 300);
-    const next_branch = [_][32]u8{[_]u8{0x55} ** 32} ** 5;
+    const next_branch = @as([5][32]u8, @splat(@as([32]u8, @splat(0x55))));
     const sync_update = primitives.LightClientUpdate.GenericUpdate.from(
         fixtureHeader(66, 11),
         low_bits,
-        [_]u8{0x22} ** 96,
+        @as([96]u8, @splat(0x22)),
         67,
         fixtureCommitteePubkeys(9),
-        [_]u8{8} ** 48,
+        @as([48]u8, @splat(8)),
         next_branch[0..],
         null,
         null,
@@ -458,12 +458,12 @@ test "optimistic updates never pollute best_valid_update" {
     try std.testing.expectEqual(@as(u64, 66), store.best_valid_update.?.attested_header.beacon.slot);
 
     // A subsequent higher-participation pure optimistic update must NOT overwrite it.
-    var higher_bits = [_]u8{0} ** 64;
+    var higher_bits = @as([64]u8, @splat(0));
     setFirstParticipants(&higher_bits, 512);
     const higher_optimistic = primitives.LightClientUpdate.GenericUpdate.from(
         fixtureHeader(67, 12),
         higher_bits,
-        [_]u8{0x33} ** 96,
+        @as([96]u8, @splat(0x33)),
         68,
         null,
         null,
@@ -480,7 +480,7 @@ test "missed slot-0 epoch still returns checkpoint when verified finalized heade
     var store = primitives.LightClientUpdate.LightClientStore.from(
         fixtureHeader(64, 1), // epoch 2
         fixtureCommitteePubkeys(2),
-        [_]u8{3} ** 48,
+        @as([48]u8, @splat(3)),
         null,
         null,
         fixtureHeader(64, 1),
@@ -488,14 +488,14 @@ test "missed slot-0 epoch still returns checkpoint when verified finalized heade
         0,
     );
 
-    var majority_bits = [_]u8{0} ** 64;
+    var majority_bits = @as([64]u8, @splat(0));
     setFirstParticipants(&majority_bits, 350);
-    const branch = [_][32]u8{[_]u8{0xaa} ** 32} ** 6;
+    const branch = @as([6][32]u8, @splat(@as([32]u8, @splat(0xaa))));
     // Slot 96 (epoch 3, slot 0) was missed; finalized header lands on slot 97.
     const update = primitives.LightClientUpdate.GenericUpdate.from(
         fixtureHeader(100, 12),
         majority_bits,
-        [_]u8{0x22} ** 96,
+        @as([96]u8, @splat(0x22)),
         101,
         null,
         null,
@@ -549,10 +549,10 @@ test "SyncCommitteeKeyCache complement subtraction matches direct BLS key aggreg
     var pubkeys: [512][48]u8 = undefined;
     var parsed_keys: [512]crypto.bls12_381.PublicKey = undefined;
     for (0..512) |i| {
-        var sk_bytes = [_]u8{0} ** 32;
+        var sk_bytes = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, sk_bytes[24..32], @as(u64, i) + 1, .big);
         const sk = try crypto.bls12_381.SecretKey.fromBytes(&sk_bytes);
-        const pk = sk.toPublicKey();
+        const pk = try sk.toPublicKey();
         parsed_keys[i] = pk;
         pubkeys[i] = pk.toCompressed();
     }
@@ -561,7 +561,7 @@ test "SyncCommitteeKeyCache complement subtraction matches direct BLS key aggreg
 
     // Test <=256 participants (direct path), >256 participants (complement subtraction), and 512 (full_agg).
     for ([_]usize{ 10, 256, 257, 480, 512 }) |count| {
-        var bits = [_]u8{0} ** 64;
+        var bits = @as([64]u8, @splat(0));
         setFirstParticipants(&bits, count);
 
         const cached_agg = try cache.aggregateParticipating(&pubkeys, &bits, count);

@@ -38,7 +38,7 @@ pub const Chunk = struct {
 pub const SlotState = enum { no_header, pending, requested, ready, imported };
 
 pub const Slot = struct {
-    hash: [32]u8 = [_]u8{0} ** 32,
+    hash: [32]u8 = @as([32]u8, @splat(0)),
     header: []u8 = &.{},
     body: ?[]u8 = null,
     state: SlotState = .no_header,
@@ -74,12 +74,12 @@ pub const Session = struct {
     phase: Phase = .ancestor,
     probe_outstanding: bool = false,
     base: u64 = 0,
-    base_hash: [32]u8 = [_]u8{0} ** 32,
+    base_hash: [32]u8 = @as([32]u8, @splat(0)),
     chunks: []Chunk = &.{},
     slots: []Slot = &.{},
     /// Chunks `[0, unverified)` still await top-down verification.
     unverified: usize = 0,
-    expected_hash: [32]u8 = [_]u8{0} ** 32,
+    expected_hash: [32]u8 = @as([32]u8, @splat(0)),
     next_import: usize = 0,
 
     pub fn deinit(self: *Session, allocator: std.mem.Allocator) void {
@@ -179,7 +179,7 @@ pub const Session = struct {
     pub fn verify(
         self: *Session,
         allocator: std.mem.Allocator,
-        verified_by: *std.ArrayListUnmanaged(sync_peers.PeerId),
+        verified_by: *std.ArrayList(sync_peers.PeerId),
     ) !VerifyResult {
         while (self.unverified > 0 and self.chunks[self.unverified - 1].state == .delivered) {
             const chunk = &self.chunks[self.unverified - 1];

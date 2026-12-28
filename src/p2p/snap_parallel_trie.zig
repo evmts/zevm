@@ -5,6 +5,7 @@
 //! subtree's `.trie_accounts` concurrently on up to 16 threads, then combining
 //! the 16 child references into the canonical root branch node.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const kv_mod = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
 const lsm_block = @import("../lsm/block.zig");
@@ -49,9 +50,9 @@ const ArenaKvPair = struct {
 const ShardResult = struct {
     child_ref: node_codec.ChildRef = .empty,
     account_count: u64 = 0,
-    missing_storage: std.ArrayListUnmanaged(MissingStorage) = .empty,
-    missing_codes: std.ArrayListUnmanaged([32]u8) = .empty,
-    top_ops: std.ArrayListUnmanaged(OwnedKvPair) = .empty,
+    missing_storage: std.ArrayList(MissingStorage) = .empty,
+    missing_codes: std.ArrayList([32]u8) = .empty,
+    top_ops: std.ArrayList(OwnedKvPair) = .empty,
     acct_tables: []*lsm_sstable.Table = &.{},
     stor_tables: []*lsm_sstable.Table = &.{},
     err: ?anyerror = null,
@@ -75,7 +76,7 @@ const BuildProgress = struct {
     last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
     fn maybeLog(self: *BuildProgress) void {
-        const now = std.time.milliTimestamp();
+        const now = native_io.milliTimestamp();
         const prev = self.last_log_ms.load(.monotonic);
         if (now - prev < 5_000) return;
         if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
@@ -99,7 +100,7 @@ const StorageCursor = struct {
     exhausted: bool = false,
 
     fn init(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, shard_start: [32]u8) !StorageCursor {
-        var start_64 = [_]u8{0} ** 64;
+        var start_64 = @as([64]u8, @splat(0));
         @memcpy(start_64[0..32], &shard_start);
         return .{ .it = try kv.iterate(allocator, .storage, &start_64) };
     }
@@ -130,7 +131,7 @@ const StorageCursor = struct {
 
 const CodePresenceCache = struct {
     hashes: [code_cache_slots][32]u8 = undefined,
-    valid: [code_cache_slots]bool = [_]bool{false} ** code_cache_slots,
+    valid: [code_cache_slots]bool = @as([code_cache_slots]bool, @splat(false)),
 
     fn hasCode(
         self: *CodePresenceCache,
@@ -245,9 +246,9 @@ const BulkBucketStore = struct {
     /// When true, `nibbles.len <= 1` nodes route to `top_ops` so bucket flushes on
     /// `byte0` remain strictly disjoint from shorter-prefix parent nodes.
     route_short_to_top: bool,
-    top_ops: *std.ArrayListUnmanaged(OwnedKvPair),
+    top_ops: *std.ArrayList(OwnedKvPair),
     arena: std.heap.ArenaAllocator,
-    entries: std.ArrayListUnmanaged(ArenaKvPair) = .empty,
+    entries: std.ArrayList(ArenaKvPair) = .empty,
 
     const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
 
@@ -255,7 +256,7 @@ const BulkBucketStore = struct {
         allocator: std.mem.Allocator,
         column: kv_mod.Column,
         route_short_to_top: bool,
-        top_ops: *std.ArrayListUnmanaged(OwnedKvPair),
+        top_ops: *std.ArrayList(OwnedKvPair),
     ) BulkBucketStore {
         return .{
             .allocator = allocator,
@@ -456,13 +457,13 @@ fn buildShardInnerBulk(
 
     var atrie = stack_trie.StackTrie.init(allocator, astore.store());
     defer atrie.deinit();
-    var code_scratch = std.ArrayList(u8){};
+    var code_scratch: std.ArrayList(u8) = .empty;
     defer code_scratch.deinit(allocator);
     const code_cache = try allocator.create(CodePresenceCache);
     defer allocator.destroy(code_cache);
     code_cache.* = .{};
 
-    var start_key = [_]u8{0} ** 32;
+    var start_key = @as([32]u8, @splat(0));
     start_key[0] = nibble << 4;
     const it = try kv.iterate(allocator, .accounts, &start_key);
     defer it.deinit();
@@ -540,7 +541,7 @@ fn buildShardInner(
     defer sstore.deinit();
     var atrie = stack_trie.StackTrie.init(allocator, astore.store());
     defer atrie.deinit();
-    var code_scratch = std.ArrayList(u8){};
+    var code_scratch: std.ArrayList(u8) = .empty;
     defer code_scratch.deinit(allocator);
     const code_cache = try allocator.create(CodePresenceCache);
     defer allocator.destroy(code_cache);
@@ -548,7 +549,7 @@ fn buildShardInner(
     var res = ShardResult{};
     errdefer res.deinit(allocator);
 
-    var start_key = [_]u8{0} ** 32;
+    var start_key = @as([32]u8, @splat(0));
     start_key[0] = nibble << 4;
     const it = try kv.iterate(allocator, .accounts, &start_key);
     defer it.deinit();
@@ -620,7 +621,7 @@ pub fn buildParallelNative(
         try nkv.resetColumnForBulk(.trie_accounts);
         try nkv.resetColumnForBulk(.trie_storage);
     }
-    var results = [_]ShardResult{.{}} ** 16;
+    var results = @as([16]ShardResult, @splat(.{}));
     var tables_installed = false;
     defer for (&results) |*r| {
         if (!tables_installed) {
@@ -630,7 +631,7 @@ pub fn buildParallelNative(
         r.deinit(allocator);
     };
     var progress = BuildProgress{};
-    var threads: [16]?std.Thread = .{null} ** 16;
+    var threads: [16]?std.Thread = @splat(null);
     for (0..16) |i| {
         threads[i] = std.Thread.spawn(
             .{},
@@ -643,16 +644,16 @@ pub fn buildParallelNative(
         if (maybe_t) |t| t.join();
     }
     var non_empty: usize = 0;
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
-    var missing_storage = std.ArrayListUnmanaged(MissingStorage).empty;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
+    var missing_storage = std.ArrayList(MissingStorage).empty;
     errdefer missing_storage.deinit(allocator);
-    var missing_codes = std.ArrayListUnmanaged([32]u8).empty;
+    var missing_codes = std.ArrayList([32]u8).empty;
     errdefer missing_codes.deinit(allocator);
-    var all_acct_tables = std.ArrayListUnmanaged(*lsm_sstable.Table).empty;
+    var all_acct_tables = std.ArrayList(*lsm_sstable.Table).empty;
     defer all_acct_tables.deinit(allocator);
-    var all_stor_tables = std.ArrayListUnmanaged(*lsm_sstable.Table).empty;
+    var all_stor_tables = std.ArrayList(*lsm_sstable.Table).empty;
     defer all_stor_tables.deinit(allocator);
-    var top_kv_ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var top_kv_ops = std.ArrayList(kv_mod.Op).empty;
     defer top_kv_ops.deinit(allocator);
 
     var seen_codes = std.AutoHashMapUnmanaged([32]u8, void).empty;
@@ -701,8 +702,8 @@ pub fn buildParallelNative(
 }
 
 const VerifyShardResult = struct {
-    missing_storage: std.ArrayListUnmanaged(MissingStorage) = .empty,
-    missing_codes: std.ArrayListUnmanaged([32]u8) = .empty,
+    missing_storage: std.ArrayList(MissingStorage) = .empty,
+    missing_codes: std.ArrayList([32]u8) = .empty,
     err: ?anyerror = null,
 
     fn deinit(self: *VerifyShardResult, allocator: std.mem.Allocator) void {
@@ -718,7 +719,7 @@ const VerifyProgress = struct {
     last_log_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
 
     fn maybeLog(self: *VerifyProgress) void {
-        const now = std.time.milliTimestamp();
+        const now = native_io.milliTimestamp();
         const prev = self.last_log_ms.load(.monotonic);
         if (now - prev < 5_000) return;
         if (self.last_log_ms.cmpxchgWeak(prev, now, .monotonic, .monotonic) != null) return;
@@ -750,13 +751,13 @@ fn verifyShardInner(
 ) !VerifyShardResult {
     var res = VerifyShardResult{};
     errdefer res.deinit(allocator);
-    var scratch = std.ArrayList(u8){};
+    var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(allocator);
     const code_cache = try allocator.create(CodePresenceCache);
     defer allocator.destroy(code_cache);
     code_cache.* = .{};
 
-    var start_key = [_]u8{0} ** 32;
+    var start_key = @as([32]u8, @splat(0));
     start_key[0] = nibble << 4;
     const it = try kv.iterate(allocator, .accounts, &start_key);
     defer it.deinit();
@@ -804,17 +805,17 @@ fn verifyShardInner(
 /// checks every contract's persisted `.trie_storage` root and `.code` presence in
 /// parallel without re-scanning `.storage` or re-hashing any tries.
 pub fn verifyBuiltTries(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?BuildResult {
-    var root_rlp = std.ArrayList(u8){};
+    var root_rlp: std.ArrayList(u8) = .empty;
     defer root_rlp.deinit(allocator);
     const root_key = path_key.encodePath(&.{});
     if (!try kv.get(.trie_accounts, root_key.slice(), &root_rlp, allocator)) return null;
     if (root_rlp.items.len == 0) return null;
     const root = node_codec.rootHashOfRlp(root_rlp.items);
 
-    var results = [_]VerifyShardResult{.{}} ** 16;
+    var results = @as([16]VerifyShardResult, @splat(.{}));
     defer for (&results) |*r| r.deinit(allocator);
     var progress = VerifyProgress{};
-    var threads: [16]?std.Thread = .{null} ** 16;
+    var threads: [16]?std.Thread = @splat(null);
     for (0..16) |i| {
         threads[i] = std.Thread.spawn(
             .{},
@@ -827,9 +828,9 @@ pub fn verifyBuiltTries(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !?Bu
         if (maybe_t) |t| t.join();
     }
 
-    var missing_storage = std.ArrayListUnmanaged(MissingStorage).empty;
+    var missing_storage = std.ArrayList(MissingStorage).empty;
     errdefer missing_storage.deinit(allocator);
-    var missing_codes = std.ArrayListUnmanaged([32]u8).empty;
+    var missing_codes = std.ArrayList([32]u8).empty;
     errdefer missing_codes.deinit(allocator);
     var seen_codes = std.AutoHashMapUnmanaged([32]u8, void).empty;
     defer seen_codes.deinit(allocator);
@@ -880,7 +881,7 @@ test "snap_parallel_trie matches sequential StackTrie across 50 randomized multi
         const root_seq = try sink_seq.buildLocalTries();
         // Run sequential buildShardInner + combine over MemKv (single-threaded MemKv isn't mutex-protected,
         // while NativeFlatKv is; verifying buildShardInner + branch assembly proves exact MPT parity!).
-        var children = [_]node_codec.ChildRef{.empty} ** 16;
+        var children = @as([16]node_codec.ChildRef, @splat(.empty));
         for (0..16) |nib| {
             var r = try buildShardInner(allocator, kv_par.backend(), @intCast(nib), null);
             defer r.deinit(allocator);
@@ -902,21 +903,21 @@ test "snap_parallel_trie streaming StorageCursor merge-join handles contracts, o
 
     const code_bytes = "\x60\x01\x60\x00\x55\x00";
     const present_code_hash = flat_keys.keccak256(code_bytes);
-    const missing_code_hash = [_]u8{0xde} ** 32;
+    const missing_code_hash = @as([32]u8, @splat(0xde));
     try kv.backend().write(&.{.{ .column = .code, .key = &present_code_hash, .value = code_bytes }}, false);
 
     // Insert an orphan storage slot strictly before contract A (simulating a deleted contract).
-    var orphan_ah = [_]u8{0} ** 32;
+    var orphan_ah = @as([32]u8, @splat(0));
     orphan_ah[0] = 0x30;
-    const orphan_sk = flat_keys.storageKey(orphan_ah, [_]u8{0x01} ** 32);
+    const orphan_sk = flat_keys.storageKey(orphan_ah, @as([32]u8, @splat(0x01)));
     var sv_buf: [32]u8 = undefined;
     try kv.backend().write(&.{.{ .column = .storage, .key = &orphan_sk, .value = flat_codec.encodeSlotValue(&sv_buf, 99) }}, false);
 
     // Contract A (shard 3) with 2 slots and exact matching storage_root + present code.
-    var ah_a = [_]u8{0} ** 32;
+    var ah_a = @as([32]u8, @splat(0));
     ah_a[0] = 0x31;
-    const slot_a1 = [_]u8{0x11} ** 32;
-    const slot_a2 = [_]u8{0x22} ** 32;
+    const slot_a1 = @as([32]u8, @splat(0x11));
+    const slot_a2 = @as([32]u8, @splat(0x22));
     const sk_a1 = flat_keys.storageKey(ah_a, slot_a1);
     const sk_a2 = flat_keys.storageKey(ah_a, slot_a2);
     var v1_buf: [32]u8 = undefined;
@@ -939,13 +940,13 @@ test "snap_parallel_trie streaming StorageCursor merge-join handles contracts, o
     const exact_sroot_a = try ref_strie.finish();
 
     // Contract B (shard 3) with stale/mismatched storage_root + shared present code (tests CodePresenceCache hit).
-    var ah_b = [_]u8{0} ** 32;
+    var ah_b = @as([32]u8, @splat(0));
     ah_b[0] = 0x35;
-    const sk_b1 = flat_keys.storageKey(ah_b, [_]u8{0x44} ** 32);
+    const sk_b1 = flat_keys.storageKey(ah_b, @as([32]u8, @splat(0x44)));
     try kv.backend().write(&.{.{ .column = .storage, .key = &sk_b1, .value = flat_codec.encodeSlotValue(&v1_buf, 7) }}, false);
 
     // Contract C (shard 3) with missing code and empty storage.
-    var ah_c = [_]u8{0} ** 32;
+    var ah_c = @as([32]u8, @splat(0));
     ah_c[0] = 0x39;
 
     var abuf: [flat_codec.max_account_rlp_len]u8 = undefined;
@@ -965,7 +966,7 @@ test "snap_parallel_trie streaming StorageCursor merge-join handles contracts, o
         .value = flat_codec.encodeSlimAccount(&abuf, .{
             .nonce = 2,
             .balance = 600,
-            .storage_root = [_]u8{0xaa} ** 32,
+            .storage_root = @as([32]u8, @splat(0xaa)),
             .code_hash = present_code_hash,
         }),
     }}, false);
@@ -989,7 +990,7 @@ test "snap_parallel_trie streaming StorageCursor merge-join handles contracts, o
     try std.testing.expectEqualSlices(u8, &missing_code_hash, &shard_res.missing_codes.items[0]);
 
     // Verify Contract A's root node was persisted in `.trie_storage` and hashes to `exact_sroot_a`.
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     const root_sk = path_key.encodeStoragePath(ah_a, &.{});
     try std.testing.expect(try kv.backend().get(.trie_storage, root_sk.slice(), &out, allocator));
@@ -1001,7 +1002,7 @@ test "snap_parallel_trie NativeFlatKv parallel L4 bulk load + monster-contract s
     const flat_keys = @import("../flat/keys.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
 
     var nkv: lsm.NativeFlatKv = undefined;
@@ -1123,7 +1124,7 @@ test "snap_parallel_trie NativeFlatKv parallel L4 bulk load + monster-contract s
     });
     defer reopened.deinit();
 
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     const root_key = path_key.encodePath(&.{});
     try std.testing.expect(try reopened.backend().get(.trie_accounts, root_key.slice(), &out, allocator));

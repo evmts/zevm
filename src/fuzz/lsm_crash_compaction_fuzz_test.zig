@@ -2,6 +2,8 @@
 //! native multi-column LSM (`src/lsm/`):
 //! `bloom.zig`, `block.zig`, `wal.zig`, `manifest.zig`, and `native_flat_kv.zig`.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
+const native_io = @import("../platform/native/io.zig");
 const kv_mod = @import("../platform/kv.zig");
 const lsm = @import("../lsm/root.zig");
 const bloom = @import("../lsm/bloom.zig");
@@ -16,20 +18,20 @@ const ScopedTempDir = struct {
     path: []u8,
 
     fn create(allocator: std.mem.Allocator) !ScopedTempDir {
-        const tmp_root = std.posix.getenv("TMPDIR") orelse "/tmp";
+        const tmp_root = native_io.getenv("TMPDIR") orelse "/tmp";
         const id = temp_seq.fetchAdd(1, .monotonic);
         const path = try std.fmt.allocPrint(allocator, "{s}/zevm-lsm-fuzz-{d}-{d}", .{
             tmp_root,
-            std.time.nanoTimestamp(),
+            native_io.nanoTimestamp(),
             id,
         });
         errdefer allocator.free(path);
-        try std.fs.cwd().makePath(path);
+        try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
         return .{ .allocator = allocator, .path = path };
     }
 
     fn deinit(self: *ScopedTempDir) void {
-        std.fs.cwd().deleteTree(self.path) catch {};
+        std.Io.Dir.cwd().deleteTree(native_io.handle(), self.path) catch {};
         self.allocator.free(self.path);
     }
 };
@@ -165,9 +167,9 @@ pub fn runNativeFlatKvModel(allocator: std.mem.Allocator, input: []const u8) !vo
     defer oracle.deinit();
     const ob = oracle.backend();
 
-    var scratch_got = std.ArrayList(u8){};
+    var scratch_got: std.ArrayList(u8) = .empty;
     defer scratch_got.deinit(allocator);
-    var scratch_exp = std.ArrayList(u8){};
+    var scratch_exp: std.ArrayList(u8) = .empty;
     defer scratch_exp.deinit(allocator);
 
     var pos: usize = 0;
@@ -259,18 +261,18 @@ pub fn runWalTornCrashRecovery(allocator: std.mem.Allocator, input: []const u8) 
     const wal_path = try std.fmt.allocPrint(allocator, "{s}/kv/wal.log", .{tmp.path});
     defer allocator.free(wal_path);
     {
-        var f = try std.fs.cwd().openFile(wal_path, .{ .mode = .read_write });
-        defer f.close();
-        try f.seekFromEnd(0);
+        const f = try std.Io.Dir.cwd().openFile(native_io.handle(), wal_path, .{ .mode = .read_write });
+        defer f.close(native_io.handle());
+        const offset = try f.length(native_io.handle());
         const tail_len = @min(input.len, 64);
-        try f.writeAll(input[0..tail_len]);
+        try f.writePositionalAll(native_io.handle(), input[0..tail_len], offset);
     }
 
     var reopened: lsm.NativeFlatKv = undefined;
     try reopened.init(allocator, tmp.path, .{ .memtable_bytes = 64 * 1024, .full_sync = false });
     defer reopened.deinit();
 
-    var buf = std.ArrayList(u8){};
+    var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     for (0..n_keys) |i| {
         const key = [_]u8{ 'w', @intCast(i) };
@@ -337,12 +339,12 @@ pub fn runCorruptManifestFailClosed(allocator: std.mem.Allocator, input: []const
     var tmp = try ScopedTempDir.create(allocator);
     defer tmp.deinit();
 
-    var dir = try std.fs.cwd().openDir(tmp.path, .{ .iterate = true });
-    defer dir.close();
+    const dir = try std.Io.Dir.cwd().openDir(native_io.handle(), tmp.path, .{ .iterate = true });
+    defer dir.close(native_io.handle());
     {
-        var f = try dir.createFile("MANIFEST", .{});
-        defer f.close();
-        try f.writeAll(input[0..@min(input.len, 256)]);
+        const f = try dir.createFile(native_io.handle(), "MANIFEST", .{});
+        defer f.close(native_io.handle());
+        try f.writeStreamingAll(native_io.handle(), input[0..@min(input.len, 256)]);
     }
     if (manifest.read(allocator, dir)) |m| {
         allocator.free(m.rows);
@@ -354,7 +356,7 @@ pub fn runCorruptManifestFailClosed(allocator: std.mem.Allocator, input: []const
 // ---------------------------------------------------------------------------
 
 test "fuzz: LSM Bloom filter zero false negatives and adversarial corrupt filter safety" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runBloomFilter(std.testing.allocator, input);
         }
@@ -362,7 +364,7 @@ test "fuzz: LSM Bloom filter zero false negatives and adversarial corrupt filter
 }
 
 test "fuzz: LSM block Builder, View, Cursor seek, and CRC corruption detection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runBlockCodec(std.testing.allocator, input);
         }
@@ -370,15 +372,15 @@ test "fuzz: LSM block Builder, View, Cursor seek, and CRC corruption detection" 
 }
 
 test "fuzz: LSM WAL Reader arbitrary corruption and torn-tail truncation recovery" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runWalReader(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "ZEVMLOG1" ++ "\x00" ** 11, "ZEVMLOG1" ++ "\x00" ** 32 } });
+    }.f, .{ .corpus = &.{ "", "ZEVMLOG1" ++ (&@as([11]u8, @splat("\x00"[0]))), "ZEVMLOG1" ++ (&@as([32]u8, @splat("\x00"[0]))) } });
 }
 
 test "fuzz: LSM NativeFlatKv stateful put, delete, deleteRange, flush, compaction vs ReferenceKv" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runNativeFlatKvModel(std.testing.allocator, input);
         }
@@ -386,7 +388,7 @@ test "fuzz: LSM NativeFlatKv stateful put, delete, deleteRange, flush, compactio
 }
 
 test "fuzz: LSM NativeFlatKv WAL torn-write crash recovery preserves committed prefix" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runWalTornCrashRecovery(std.testing.allocator, input);
         }
@@ -394,7 +396,7 @@ test "fuzz: LSM NativeFlatKv WAL torn-write crash recovery preserves committed p
 }
 
 test "fuzz: LSM NativeFlatKv reopen after multi-level compaction and iterator snapshot isolation" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runCompactionSnapshotIsolation(std.testing.allocator, input);
         }
@@ -402,9 +404,9 @@ test "fuzz: LSM NativeFlatKv reopen after multi-level compaction and iterator sn
 }
 
 test "fuzz: LSM manifest and SSTable corruption fail closed without panics or leaks" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runCorruptManifestFailClosed(std.testing.allocator, input);
         }
-    }.f, .{ .corpus = &.{ "", "ZEVMMAN1" ++ "\x00" ** 24 } });
+    }.f, .{ .corpus = &.{ "", "ZEVMMAN1" ++ (&@as([24]u8, @splat("\x00"[0]))) } });
 }

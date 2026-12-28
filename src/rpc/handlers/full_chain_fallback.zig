@@ -246,8 +246,8 @@ pub fn forEachMatchingLog(
     if (filter.block_hash != null and (filter.from_block != null or filter.to_block != null)) {
         return error.InvalidFilter;
     }
-    var scratch = std.ArrayList(u8){};
-    var raw_receipts = std.ArrayList(u8){};
+    var scratch = std.ArrayList(u8).empty;
+    var raw_receipts = std.ArrayList(u8).empty;
     const chain = &host.node.chain;
 
     const Adapter = struct {
@@ -310,9 +310,9 @@ pub fn getLogs(
     if (filter.block_hash != null and (filter.from_block != null or filter.to_block != null)) {
         return error.InvalidFilter;
     }
-    var out = std.ArrayListUnmanaged(block_queries.LogResponse).empty;
-    var scratch = std.ArrayList(u8){};
-    var raw_receipts = std.ArrayList(u8){};
+    var out = std.ArrayList(block_queries.LogResponse).empty;
+    var scratch = std.ArrayList(u8).empty;
+    var raw_receipts = std.ArrayList(u8).empty;
     const chain = &host.node.chain;
 
     if (filter.block_hash) |bh| {
@@ -345,14 +345,14 @@ pub fn getLogs(
 const LogScanCtx = struct {
     arena: std.mem.Allocator,
     filter: log_index_mod.LogFilter,
-    out: *std.ArrayListUnmanaged(block_queries.LogResponse),
+    out: *std.ArrayList(block_queries.LogResponse),
 };
 
 fn scanRawReceiptsForLogs(
     arena: std.mem.Allocator,
     bytes: []const u8,
     filter: log_index_mod.LogFilter,
-    out: *std.ArrayListUnmanaged(block_queries.LogResponse),
+    out: *std.ArrayList(block_queries.LogResponse),
 ) !void {
     if (bytes.len < 4) return;
     var ctx = LogScanCtx{ .arena = arena, .filter = filter, .out = out };
@@ -548,9 +548,9 @@ fn resolveNumber(rt: *const runtime.NodeRuntime, tag: []const u8) ?u64 {
 }
 
 test "bloomMatchesFilter tests standard Ethereum 2048-bit LogsBloom bits" {
-    const addr = primitives.Address.Address{ .bytes = [_]u8{0xde} ** 20 };
-    const topic = [_]u8{0xab} ** 32;
-    var bloom = [_]u8{0} ** 256;
+    const addr = primitives.Address.Address{ .bytes = @as([20]u8, @splat(0xde)) };
+    const topic = @as([32]u8, @splat(0xab));
+    var bloom = @as([256]u8, @splat(0));
     // Empty bloom rejects address/topic filters.
     try std.testing.expect(!bloomMatchesFilter(&bloom, .{ .addresses = &.{addr} }));
     try std.testing.expect(bloomMatchesFilter(&bloom, .{}));

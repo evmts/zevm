@@ -1,4 +1,4 @@
-// Run with the binary built from tools/test_graph_check.zig, Zig 0.15.2 and Z3.
+// Run with the binary built from tools/test_graph_check.zig, Zig 0.17.1 and Z3.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

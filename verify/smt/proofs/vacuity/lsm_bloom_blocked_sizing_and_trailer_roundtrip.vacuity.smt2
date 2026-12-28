@@ -13,7 +13,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:71 (build)
+;; --- src/lsm/bloom.zig:73 (build)
 ;;   | pub fn build(allocator: std.mem.Allocator, hashes: []const u64) ![]u8 {
 ;;   |     var num_blocks = @max(@as(usize, 1), (hashes.len * bits_per_key + block_bits - 1) / block_bits);
 ;;   |     const legacy_len = @max(@as(usize, 8), hashes.len * bits_per_key / 8 + 1);

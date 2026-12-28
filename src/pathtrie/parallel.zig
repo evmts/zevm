@@ -67,7 +67,7 @@ const WorkItem = struct {
 
     fn greaterWeight(_: void, a: WorkItem, b: WorkItem) bool {
         if (a.weight != b.weight) return a.weight > b.weight;
-        if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        if (a.kind != b.kind) return @backingInt(a.kind) < @backingInt(b.kind);
         return a.idx < b.idx;
     }
 };
@@ -103,7 +103,7 @@ const WorkCoordinator = struct {
         }
         if (self.prefetch) |pf| {
             if (self.remaining_work.load(.acquire) > 0) {
-                var pf_buf = std.ArrayList(u8){};
+                var pf_buf = std.ArrayList(u8).empty;
                 defer pf_buf.deinit(self.allocator);
                 while (self.remaining_work.load(.acquire) > 0) {
                     const pi = self.next_prefetch.fetchAdd(1, .monotonic);
@@ -154,14 +154,14 @@ pub fn updateStorageTriesWithPrefetch(
     defer plan_arena_state.deinit();
     const plan_arena = plan_arena_state.allocator();
 
-    var whole_jobs = std.ArrayListUnmanaged(JobCtx).empty;
-    var split_contracts = std.ArrayListUnmanaged(SplitContract).empty;
-    var subtree_jobs = std.ArrayListUnmanaged(RootSubtreeJob).empty;
+    var whole_jobs = std.ArrayList(JobCtx).empty;
+    var split_contracts = std.ArrayList(SplitContract).empty;
+    var subtree_jobs = std.ArrayList(RootSubtreeJob).empty;
     defer for (subtree_jobs.items) |*j| j.deinit();
-    var work = std.ArrayListUnmanaged(WorkItem).empty;
+    var work = std.ArrayList(WorkItem).empty;
     try work.ensureTotalCapacity(plan_arena, batches.len);
 
-    var root_buf = std.ArrayList(u8){};
+    var root_buf = std.ArrayList(u8).empty;
     for (batches, 0..) |*b, batch_idx| {
         if (try trySplitContract(
             allocator,
@@ -205,9 +205,9 @@ fn trySplitContract(
     b: *StorageBatch,
     batch_idx: usize,
     root_buf: *std.ArrayList(u8),
-    subtree_jobs: *std.ArrayListUnmanaged(RootSubtreeJob),
-    work: *std.ArrayListUnmanaged(WorkItem),
-    split_contracts: *std.ArrayListUnmanaged(SplitContract),
+    subtree_jobs: *std.ArrayList(RootSubtreeJob),
+    work: *std.ArrayList(WorkItem),
+    split_contracts: *std.ArrayList(SplitContract),
 ) !bool {
     if (b.mutations.len < PARALLEL_ROOT_THRESHOLD) return false;
     root_buf.clearRetainingCapacity();
@@ -215,7 +215,7 @@ fn trySplitContract(
         b.err = e;
         return e;
     };
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     if (has_root) {
         const peeked = node_codec.peekNode(root_buf.items) catch |e| {
             b.err = e;
@@ -357,7 +357,7 @@ const StagedWrite = struct {
 const SubtreeScratchStore = struct {
     arena: std.mem.Allocator,
     base: trie.Store,
-    writes: std.ArrayListUnmanaged(StagedWrite) = .empty,
+    writes: std.ArrayList(StagedWrite) = .empty,
     index: std.StringHashMapUnmanaged(usize) = .empty,
 
     const vtable = trie.Store.VTable{ .get = getVTable, .put = putVTable };
@@ -462,10 +462,10 @@ pub fn applyMutationsParallel(
         return trie.applyMutations(allocator, store, mutations);
     }
 
-    var root_buf = std.ArrayList(u8){};
+    var root_buf = std.ArrayList(u8).empty;
     defer root_buf.deinit(allocator);
     const has_root = try store.get(&.{}, &root_buf, allocator);
-    var children = [_]node_codec.ChildRef{.empty} ** 16;
+    var children = @as([16]node_codec.ChildRef, @splat(.empty));
     if (has_root) {
         switch (try node_codec.peekNode(root_buf.items)) {
             .branch => |br| try node_codec.decodeBranchChildrenBody(br.body, &children),
@@ -666,11 +666,11 @@ test "updateStorageTries runs parallel batches deterministically with InlineExec
     var s2 = MemPathStore.init(allocator);
     defer s2.deinit();
 
-    const m1 = [_]trie.Mutation{.{ .key_hash = [_]u8{1} ** 32, .value = "\x01" }};
-    const m2 = [_]trie.Mutation{.{ .key_hash = [_]u8{2} ** 32, .value = "\x02" }};
+    const m1 = [_]trie.Mutation{.{ .key_hash = @as([32]u8, @splat(1)), .value = "\x01" }};
+    const m2 = [_]trie.Mutation{.{ .key_hash = @as([32]u8, @splat(2)), .value = "\x02" }};
     var batches = [_]StorageBatch{
-        .{ .account_hash = [_]u8{0xa1} ** 32, .store = s1.store(), .mutations = &m1 },
-        .{ .account_hash = [_]u8{0xb2} ** 32, .store = s2.store(), .mutations = &m2 },
+        .{ .account_hash = @as([32]u8, @splat(0xa1)), .store = s1.store(), .mutations = &m1 },
+        .{ .account_hash = @as([32]u8, @splat(0xb2)), .store = s2.store(), .mutations = &m2 },
     };
     try updateStorageTries(allocator, executor_mod.InlineExecutor.executor(), &batches);
     try std.testing.expect(!std.mem.eql(u8, &node_codec.empty_trie_root, &batches[0].result_root));
@@ -724,7 +724,7 @@ test "updateStorageTries splits heavy multi-contract batches identically to sequ
                     m.* = .{ .key_hash = keys[c][key_idx], .value = val };
                 }
             }
-            var ah = [_]u8{0} ** 32;
+            var ah = @as([32]u8, @splat(0));
             ah[0] = @intCast(c + 1);
             batches[c] = .{
                 .account_hash = ah,

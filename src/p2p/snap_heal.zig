@@ -54,7 +54,7 @@ pub const Healer = struct {
     state_root: [32]u8,
     target: Target,
     stats: *Stats,
-    frontier: std.ArrayListUnmanaged(Pending) = .empty,
+    frontier: std.ArrayList(Pending) = .empty,
 
     /// Makes `target.leaves` equal to the remote trie at `target.root`.
     pub fn run(self: *Healer) !Outcome {
@@ -114,7 +114,7 @@ pub const Healer = struct {
             var buf: [33]u8 = undefined;
             slot.* = try arena.dupe(u8, snap_trie.nibblesToCompact(pending.nibbles(), false, &buf));
         }
-        var path_sets = std.ArrayListUnmanaged([]const []const u8).empty;
+        var path_sets = std.ArrayList([]const []const u8).empty;
         if (self.target.account) |account_hash| {
             // One path set: the account, then every storage path.
             const set = try arena.alloc([]const u8, batch.len + 1);

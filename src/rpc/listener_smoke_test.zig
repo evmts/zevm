@@ -1,4 +1,6 @@
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const checkpoint = @import("../checkpoint.zig");
 const dispatcher = @import("dispatcher.zig");
 const dispatch_wiring = @import("dispatch_wiring.zig");
@@ -23,12 +25,12 @@ fn installHandlers(rt: *runtime_mod.NodeRuntime, handlers: *dispatcher.HandlerRe
     dispatch_wiring.install(handlers, rt);
 }
 
-fn postJson(address: std.net.Address, body: []const u8) !RawHttpResponse {
+fn postJson(address: native_net.Address, body: []const u8) !RawHttpResponse {
     return postJsonWithAllocator(std.testing.allocator, address, body);
 }
 
-fn postJsonWithAllocator(allocator: std.mem.Allocator, address: std.net.Address, body: []const u8) !RawHttpResponse {
-    const stream = try std.net.tcpConnectToAddress(address);
+fn postJsonWithAllocator(allocator: std.mem.Allocator, address: native_net.Address, body: []const u8) !RawHttpResponse {
+    const stream = try native_net.tcpConnectToAddress(address);
     defer stream.close();
 
     var request = std.Io.Writer.Allocating.init(allocator);
@@ -53,7 +55,7 @@ fn postJsonWithAllocator(allocator: std.mem.Allocator, address: std.net.Address,
         try response.appendSlice(allocator, read_buffer[0..read_count]);
 
         if (header_end == null) {
-            if (std.mem.indexOf(u8, response.items, "\r\n\r\n")) |idx| {
+            if (std.mem.find(u8, response.items, "\r\n\r\n")) |idx| {
                 header_end = idx + 4;
                 expected_len = try contentLength(response.items[0..idx]);
             }
@@ -81,7 +83,7 @@ fn postJsonWithAllocator(allocator: std.mem.Allocator, address: std.net.Address,
 }
 
 fn statusCode(headers: []const u8) !u16 {
-    const line_end = std.mem.indexOf(u8, headers, "\r\n") orelse return error.MalformedHttpResponse;
+    const line_end = std.mem.find(u8, headers, "\r\n") orelse return error.MalformedHttpResponse;
     const status_line = headers[0..line_end];
     var fields = std.mem.splitScalar(u8, status_line, ' ');
     _ = fields.next() orelse return error.MalformedHttpResponse;
@@ -94,7 +96,7 @@ fn contentLength(headers: []const u8) !?usize {
     _ = lines.next();
 
     while (lines.next()) |line| {
-        const colon_index = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon_index = std.mem.findScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon_index], " \t");
         if (!std.ascii.eqlIgnoreCase(name, "content-length")) continue;
 
@@ -106,21 +108,21 @@ fn contentLength(headers: []const u8) !?usize {
 }
 
 const AsyncPost = struct {
-    address: std.net.Address,
+    address: native_net.Address,
     body: []const u8,
-    done: std.Thread.Semaphore = .{},
+    done: std.Io.Semaphore = .{},
     result: anyerror!u16 = error.NotStarted,
 
     fn run(self: *AsyncPost) void {
         var response = postJsonWithAllocator(std.heap.page_allocator, self.address, self.body) catch |err| {
             self.result = err;
-            self.done.post();
+            self.done.post(std.testing.io);
             return;
         };
         defer response.deinit(std.heap.page_allocator);
 
         self.result = response.status_code;
-        self.done.post();
+        self.done.post(std.testing.io);
     }
 };
 
@@ -234,7 +236,7 @@ test "slow client does not block another TCP client" {
     defer listener.deinit();
     try listener.start();
 
-    var slow_stream: ?std.net.Stream = try std.net.tcpConnectToAddress(listener.address());
+    var slow_stream: ?native_net.Stream = try native_net.tcpConnectToAddress(listener.address());
     defer if (slow_stream) |stream| stream.close();
     try slow_stream.?.writeAll(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 64\r\n",
@@ -246,8 +248,8 @@ test "slow client does not block another TCP client" {
     };
     const thread = try std.Thread.spawn(.{}, AsyncPost.run, .{&request});
 
-    request.done.timedWait(2 * std.time.ns_per_s) catch |err| switch (err) {
-        error.Timeout => {
+    request.done.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout, error.Canceled => {
             slow_stream.?.close();
             slow_stream = null;
             thread.join();
@@ -270,7 +272,7 @@ test "listener stop unblocks accept loop and active slow connections" {
     defer listener.deinit();
     try listener.start();
 
-    const slow_stream = try std.net.tcpConnectToAddress(listener.address());
+    const slow_stream = try native_net.tcpConnectToAddress(listener.address());
     defer slow_stream.close();
     try slow_stream.writeAll(
         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 64\r\n",
@@ -278,7 +280,7 @@ test "listener stop unblocks accept loop and active slow connections" {
 
     var attempts: usize = 0;
     while (listener.activeConnectionCountForTest() == 0 and attempts < 100) : (attempts += 1) {
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        native_io.sleep(10 * std.time.ns_per_ms);
     }
     try std.testing.expect(listener.activeConnectionCountForTest() > 0);
 
@@ -293,7 +295,7 @@ test "light mode restarts from persisted checkpoint over a real TCP listener" {
     const checkpoint_dir = try tmpPath(std.testing.allocator, &tmp_dir, "");
     defer std.testing.allocator.free(checkpoint_dir);
 
-    const persisted_checkpoint = [_]u8{0xab} ** 32;
+    const persisted_checkpoint = @as([32]u8, @splat(0xab));
     try checkpoint.saveCheckpoint(std.testing.allocator, checkpoint_dir, persisted_checkpoint);
 
     try assertLightCheckpointStatus(checkpoint_dir, persisted_checkpoint);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const beacon = @import("../beacon_api.zig");
 const sync = @import("../consensus_sync.zig");
@@ -181,14 +182,14 @@ fn writeNodes(w: *std.Io.Writer, nodes: []const []const u8) !void {
     try w.writeByte(']');
 }
 
-const hash_json = "\"0x" ++ "00" ** 32 ++ "\"";
-const aggregate = "\"sync_aggregate\":{\"sync_committee_bits\":\"0x" ++ "00" ** 64 ++ "\",\"sync_committee_signature\":\"0x" ++ "00" ** 96 ++ "\"}";
+const hash_json = "\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))) ++ "\"";
+const aggregate = "\"sync_aggregate\":{\"sync_committee_bits\":\"0x" ++ (std.mem.asBytes(&@as([64][2]u8, @splat("00".*)))) ++ "\",\"sync_committee_signature\":\"0x" ++ (std.mem.asBytes(&@as([96][2]u8, @splat("00".*)))) ++ "\"}";
 const committee = "\"current_sync_committee\":{\"pubkeys\":[],\"aggregate_pubkey\":\"0x\"}";
-const six_roots = "[" ++ (hash_json ++ ",") ** 5 ++ hash_json ++ "]";
+const six_roots = "[" ++ std.mem.asBytes(&@as([5][hash_json.len + 1]u8, @splat((hash_json ++ ",").*))) ++ hash_json ++ "]";
 const header = "{\"beacon\":{\"slot\":\"1\",\"proposer_index\":\"0\",\"parent_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"state_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"body_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\"},\"execution\":{\"parent_hash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"state_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"receipts_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"prev_randao\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"block_hash\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"transactions_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"withdrawals_root\":\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"block_number\":\"0\",\"gas_limit\":\"0\",\"gas_used\":\"0\",\"timestamp\":\"0\",\"base_fee_per_gas\":\"0\",\"blob_gas_used\":\"0\",\"excess_blob_gas\":\"0\",\"fee_recipient\":\"0x0000000000000000000000000000000000000000\",\"logs_bloom\":\"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\"},\"execution_branch\":[\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"0x0000000000000000000000000000000000000000000000000000000000000000\",\"0x0000000000000000000000000000000000000000000000000000000000000000\"]}";
-const key_json = "\"0x" ++ "00" ** 48 ++ "\"";
-const committee_json = "{\"pubkeys\":[" ++ (key_json ++ ",") ** 511 ++ key_json ++ "],\"aggregate_pubkey\":" ++ key_json ++ "}";
-const seven_roots = "[" ++ (hash_json ++ ",") ** 6 ++ hash_json ++ "]";
+const key_json = "\"0x" ++ (std.mem.asBytes(&@as([48][2]u8, @splat("00".*)))) ++ "\"";
+const committee_json = "{\"pubkeys\":[" ++ std.mem.asBytes(&@as([511][key_json.len + 1]u8, @splat((key_json ++ ",").*))) ++ key_json ++ "],\"aggregate_pubkey\":" ++ key_json ++ "}";
+const seven_roots = "[" ++ std.mem.asBytes(&@as([6][hash_json.len + 1]u8, @splat((hash_json ++ ",").*))) ++ hash_json ++ "]";
 const optimistic_fields = aggregate ++ ",\"signature_slot\":\"2\",\"attested_header\":" ++ header;
 const finality_fields = optimistic_fields ++ ",\"finalized_header\":" ++ header ++ ",\"finality_branch\":" ++ seven_roots;
 const bootstrap_fields = "\"header\":" ++ header ++ ",\"current_sync_committee\":" ++ committee_json ++ ",\"current_sync_committee_branch\":" ++ six_roots;
@@ -200,7 +201,7 @@ test "Fulu bootstrap accepts the post-Electra committee branch depth" {
     _ = try beacon.parseBootstrapResponse(std.testing.allocator, "{\"version\":\"fulu\",\"data\":{" ++ bootstrap_fields ++ "}}");
 }
 test "fuzz: beacon light client responses and bootstrap verification" {
-    try std.testing.fuzz({}, fuzzBeacon, .{ .corpus = &.{
+    try byte_input.fuzz({}, fuzzBeacon, .{ .corpus = &.{
         bootstrap_json,
         electra_prefix ++ optimistic_fields ++ "}}",
         electra_prefix ++ finality_fields ++ "}}",
@@ -235,18 +236,18 @@ fn fixture(_: ?*anyopaque, a: std.mem.Allocator, request: light.RpcRequest) ![]u
 const empty_account = "{\"nonce\":\"0x0\",\"balance\":\"0x0\",\"codeHash\":\"0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470\",\"storageHash\":\"0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421\",\"accountProof\":[],\"storageProof\":[{\"key\":\"0x0\",\"value\":\"0x0\",\"proof\":[]}]}";
 test "fuzz: EIP-1186 response decoding and authenticated RLP nodes" {
     try fuzzProof({}, "");
-    try std.testing.fuzz({}, fuzzProof, .{ .corpus = &.{
-        empty_account,          "{\"accountProof\":[\"0xc0\",\"0xgg\"]}", "{\"accountProof\":[],\"storageProof\":[{\"key\":\"0x0\",\"value\":\"0x1\",\"proof\":[\"0xc0\"]},null]}",
-        "\xc0",                 "\x80",                                   "\xc2\x20\x01",
-        "\xd1" ++ "\x80" ** 17, "\xe3\xa1\x20" ++ "\x00" ** 32 ++ "\x01",
+    try byte_input.fuzz({}, fuzzProof, .{ .corpus = &.{
+        empty_account,                               "{\"accountProof\":[\"0xc0\",\"0xgg\"]}",                      "{\"accountProof\":[],\"storageProof\":[{\"key\":\"0x0\",\"value\":\"0x1\",\"proof\":[\"0xc0\"]},null]}",
+        "\xc0",                                      "\x80",                                                        "\xc2\x20\x01",
+        "\xd1" ++ (&@as([17]u8, @splat("\x80"[0]))), "\xe3\xa1\x20" ++ (&@as([32]u8, @splat("\x00"[0]))) ++ "\x01",
     } });
 }
 fn fuzzProof(_: void, input: []const u8) !void {
     const a = std.testing.allocator;
     const source = light.ProofSource{ .url = input, .resolver = .{ .resolve = fixture, .context = null } };
-    _ = light.readStorage(a, source, primitives.State.EMPTY_TRIE_ROOT, .{ .bytes = [_]u8{0} ** 20 }, 0, "latest") catch {};
+    _ = light.readStorage(a, source, primitives.State.EMPTY_TRIE_ROOT, .{ .bytes = @as([20]u8, @splat(0)) }, 0, "latest") catch {};
     // Authenticate the mutated node so the verifier actually decodes its RLP.
     var root: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(input, &root, .{});
-    _ = primitives.Proof.verifyStorageSlotProof(a, &root, &([_]u8{0} ** 32), "\x01", &.{input}) catch {};
+    _ = primitives.Proof.verifyStorageSlotProof(a, &root, &(@as([32]u8, @splat(0))), "\x01", &.{input}) catch {};
 }

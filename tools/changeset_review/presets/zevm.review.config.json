@@ -16,7 +16,7 @@
     "maintainers": ["roninjin10"]
   },
   "onboarding": {
-    "elevatorPitch": "ZEVM is an embeddable Ethereum execution client and proof-backed beacon light client written in Zig 0.15.2. It executes EVM bytecode through Guillotine (native 64-bit) and Guillotine Mini (32-bit/WASM), uses Voltaire for cryptography/primitives, persists state in a pure-Zig Nethermind-inspired FlatDB + PathTrie + LSM stack, and ships as a single CLI binary, C ABI library, 11-platform Node-API addon, and 1.08 MB browser WASM bundle.",
+    "elevatorPitch": "ZEVM is an embeddable Ethereum execution client and proof-backed beacon light client written in Zig 0.17.1. It executes EVM bytecode through Guillotine (native 64-bit) and Guillotine Mini (32-bit/WASM), uses Voltaire for cryptography/primitives, persists state in a pure-Zig Nethermind-inspired FlatDB + PathTrie + LSM stack, and ships as a single CLI binary, C ABI library, 11-platform Node-API addon, and 1.08 MB browser WASM bundle.",
     "howItWorksSummary": "Follow data from top to bottom: external callers enter via CLI, C ABI, Node-API, WASM, JSON-RPC (8545), Engine API (8551), or P2P devp2p/eth69 -> NodeRuntime coordinates trusted/fullnode or light mode -> BlockBuilder & TxProcessor validate fees/blobs/hardforks and invoke Guillotine via the pluggable evm_backend seam -> state commits atomically to FlatDB + HalfPath PathTrie + pure-Zig NativeFlatKv LSM (or in-memory journaled DB in dev mode) -> everything is continuously guarded by 4-layer formal proofs, 116 fuzz targets, 20 incremental benchmark suites, and 7-category Uphill backpressure.",
     "quickStartCommands": [
       { "label": "Fast repo hygiene & tooling checks", "command": "sh .smithers/checks/fast-check.sh" },
@@ -103,7 +103,7 @@
         "rank": 5,
         "title": "4-Layer Formal Proofs, 116 Fuzz Targets, Benchmarks & Smithers CI",
         "color": "#10b981",
-        "summary": "Lean 4 0-sorry spec, Bitwuzla/Z3 SMT pins, LLVM 20 IR proofs, Zean Zig-AIR, 20 incremental bench suites, and Smithers Cloud.",
+        "summary": "Lean 4 0-sorry spec, Bitwuzla/Z3 SMT pins, LLVM 22 IR proofs, Zean Zig-AIR, 20 incremental bench suites, and Smithers Cloud.",
         "firstTimeExplainer": "Every invariant in ZEVM is backed by four formal verification layers (`spec/lean/`, `verify/smt/`, `verify/llvm/`, `verify/zean/`), 116 native coverage-guided fuzz targets (`src/fuzz/`), 20 Smithers-cached ReleaseFast benchmark suites (`bench/`), Uphill 7-category Lighthouse scoring (`.agents/uphill/`), and Smithers Cloud CI/factory definitions (`.smithers/`, `PACKAGE.ts`).",
         "patterns": ["spec/**", "verify/**", "src/fuzz/**", "bench/**", ".smithers/**", ".agents/**", ".github/**", "tools/**", "docs/**", "PACKAGE.ts", "build.zig*", "native-dependencies.json", "scripts/**", "src/log.zig", "src/telemetry.zig", "src/root.zig"],
         "keyFiles": ["spec/lean/ZevmSpec.lean", "verify/smt/model_pins.json", "bench/PACKAGE.ts", ".smithers/FACTORY.ts", "PACKAGE.ts"],
@@ -165,8 +165,8 @@
         "term": "4-Layer Formal Verification",
         "aliases": ["lean", "zean", "llvm_ir_verify", "verify-formal", "0-sorry"],
         "category": "Formal Proofs",
-        "short": "Lean 4 spec (0 sorry) + Bitwuzla/Z3 SMT + ReleaseFast LLVM 20 IR equivalence + Zean Zig-AIR operational proofs.",
-        "detail": "Proves consensus math, gas/blob formulas, FlatDB, PathTrie, LSM, and P2P invariants from high-level math all the way down to compiled ReleaseFast LLVM 20 IR."
+        "short": "Lean 4 spec (0 sorry) + Bitwuzla/Z3 SMT + ReleaseFast LLVM 22 IR equivalence + Zean Zig-AIR operational proofs.",
+        "detail": "Proves consensus math, gas/blob formulas, FlatDB, PathTrie, LSM, and P2P invariants from high-level math all the way down to compiled ReleaseFast LLVM 22 IR."
       },
       {
         "term": "TigerStyle",
@@ -273,7 +273,7 @@
       "patterns": ["src/evm_backend*.zig", "src/guillotine_*.zig", "src/host_adapter*.zig", "src/native_precompiles.zig", "src/precompile_compat.zig", "src/secp256k1_c.zig", "src/eof.zig", "src/post_quantum.zig", "src/lean_sphincs.zig"],
       "publicSurfaces": ["EVM Execution", "Precompiles", "Opcode Tracing"],
       "benchmarks": ["evm-exec", "host-adapter", "tx-processor"],
-      "formalLayers": ["Lean 4 Evm.lean", "LLVM 20 IR"],
+      "formalLayers": ["Lean 4 Evm.lean", "LLVM 22 IR"],
       "invariants": [
         "100% Cancun (19,732) and Prague (17,992) GeneralStateTests parity.",
         "Zero gas or return-data divergence between Guillotine and Guillotine Mini backends.",
@@ -291,7 +291,7 @@
       "patterns": ["src/tx_processor*.zig", "src/transaction_encoding*.zig", "src/hardfork_schedule*.zig", "src/blob_fee.zig", "src/blob_kzg.zig", "src/difficulty.zig", "src/system_contracts*.zig"],
       "publicSurfaces": ["Consensus Rules", "Transaction Validation", "Blob Fee Market"],
       "benchmarks": ["tx-processor", "tx-encoding", "blob-kzg"],
-      "formalLayers": ["Lean 4 ConsensusMath.lean", "Bitwuzla+Z3 SMT Pins", "LLVM 20 IR", "Zean Zig-AIR"],
+      "formalLayers": ["Lean 4 ConsensusMath.lean", "Bitwuzla+Z3 SMT Pins", "LLVM 22 IR", "Zean Zig-AIR"],
       "invariants": [
         "Preserve SHA-256 SMT model pins in verify/smt/model_pins.json (blob_fee, tx_processor, difficulty).",
         "Enforce Osaka per-tx gas cap (EIP-7825), calldata floor (EIP-7623), and blob reserve price (EIP-7918)."
@@ -325,7 +325,7 @@
       "patterns": ["src/flat/**", "src/pathtrie/**", "src/lsm/**", "src/fullnode/**", "src/chainstore/**", "src/prewarm/**", "src/era/**", "src/platform/**"],
       "publicSurfaces": ["Persistent Full-Node Storage", "State Root Merkleization", "Cold Reopen"],
       "benchmarks": ["flat-db", "pathtrie", "lsm", "fullnode"],
-      "formalLayers": ["Lean 4 FlatDb/PathTrie/Lsm", "Bitwuzla+Z3 SMT Pins", "LLVM 20 IR", "Havoc Fuzz"],
+      "formalLayers": ["Lean 4 FlatDb/PathTrie/Lsm", "Bitwuzla+Z3 SMT Pins", "LLVM 22 IR", "Havoc Fuzz"],
       "invariants": [
         "Core storage modules must remain pure OS-free Zig (zig build arch-purity-check) and stay out of zevm-light.wasm.",
         "WAL writes and LayerTree flushes must stay crash-atomic with zero lost blocks on restart."
@@ -430,12 +430,12 @@
       "layer": "formal-bench",
       "color": "#10b981",
       "riskWeight": 1.15,
-      "summary": "Lean 4 reference spec, Bitwuzla+Z3 SMT-LIB2 suite, LLVM 20 IR verifier, Zean Zig-AIR proofs, and 116 native Zig fuzz targets.",
+      "summary": "Lean 4 reference spec, Bitwuzla+Z3 SMT-LIB2 suite, LLVM 22 IR verifier, Zean Zig-AIR proofs, and 116 native Zig fuzz targets.",
       "firstTimeWhy": "Mathematical and coverage-guided proof harness verifying ZEVM's production algorithms.",
       "patterns": ["spec/**", "verify/**", "src/fuzz/**", "src/fuzz_*.zig", "src/safety_rpc_fuzz_test.zig", "tools/lean_diff_fuzz.zig", "tools/c_abi_fuzz_test.zig"],
       "publicSurfaces": ["Formal Verification", "Fuzz Campaigns"],
       "benchmarks": [],
-      "formalLayers": ["Lean 4 (0 sorry)", "Bitwuzla+Z3 SMT", "LLVM 20 IR", "Zean Zig-AIR"],
+      "formalLayers": ["Lean 4 (0 sorry)", "Bitwuzla+Z3 SMT", "LLVM 22 IR", "Zean Zig-AIR"],
       "invariants": ["Zero `sorry` and zero unproved `axiom` declarations in spec/lean/."]
     },
     {
@@ -578,7 +578,7 @@
       "title": "4-Layer Formal Proofs & Fuzz Coverage",
       "color": "#10b981",
       "priority": 8,
-      "focus": "Zero sorry/axiom in spec/lean/, SHA-256 SMT model pins in verify/smt/model_pins.json, 28 LLVM 20 IR kernels, Zean Zig-AIR proofs, 116 fuzz targets, and release qualification assertion coverage.",
+      "focus": "Zero sorry/axiom in spec/lean/, SHA-256 SMT model pins in verify/smt/model_pins.json, 28 LLVM 22 IR kernels, Zean Zig-AIR proofs, 116 fuzz targets, and release qualification assertion coverage.",
       "triggerPatterns": ["spec/**", "verify/**", "src/fuzz/**", "docs/specs/qualification/**", "src/blob_fee.zig", "src/tx_processor.zig", "src/lsm/**", "src/flat/**", "src/pathtrie/**", "src/p2p/**"],
       "mustCheck": [
         "Verify zero sorry in spec/lean/ and re-run Bitwuzla+Z3 SMT suite if any pinned function changed."
@@ -752,7 +752,7 @@
       { "label": "//:changeset-review-test", "summary": "Changeset Review engine unit & end-to-end tests", "tier": "fast", "globs": ["tools/changeset_review/**", "tools/changeset_review.mjs", ".smithers/review.config.json"] },
       { "label": "//:factory-tools-test", "summary": "Node unit tests for factory & audit tooling", "tier": "fast", "globs": ["tools/*.mjs", ".smithers/HOME.mjs", ".smithers/wiki/**"] },
       { "label": "//bench:deps-check", "summary": "Exact transitive Zig source soundness for bench PACKAGE.ts", "tier": "fast", "globs": ["src/**/*.zig", "bench/**/*.zig", "bench/**/PACKAGE.ts", "tools/bench_deps_check.mjs"] },
-      { "label": "//:dependency-preflight", "summary": "Zig 0.15.2 & build.zig.zon pin validation", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**"] },
+      { "label": "//:dependency-preflight", "summary": "Zig 0.17.1 & build.zig.zon pin validation", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "tools/**", "include/**"] },
       { "label": "//:build", "summary": "Build ZEVM CLI binary", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] },
       { "label": "//:test", "summary": "Fast Zig unit, startup-smoke & test-graph suite", "tier": "core", "globs": ["build.zig", "build.zig.zon", "native-dependencies.json", "src/**", "include/**"] },
       { "label": "//:c-smoke", "summary": "C ABI static-library smoke test", "tier": "core", "globs": ["build.zig", "src/**", "include/**"] },

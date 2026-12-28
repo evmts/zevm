@@ -1,12 +1,12 @@
 const std = @import("std");
 const zevm = @import("zevm");
 const harness = @import("harness");
-const ckzg = @cImport(@cInclude("ckzg.h"));
+const ckzg = @import("ckzg");
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
 
-    const cfg = try harness.parseArgs(allocator, "blob-kzg");
+    const cfg = try harness.parseArgs(allocator, init.args, "blob-kzg");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -62,7 +62,7 @@ pub fn main() !void {
         const sidecar = try allocator.create(zevm.transaction_encoding.BlobSidecar);
         defer allocator.destroy(sidecar);
         @memset(&sidecar.blob, 0);
-        const infinity = [_]u8{0xc0} ++ [_]u8{0} ** 47;
+        const infinity = [_]u8{0xc0} ++ @as([47]u8, @splat(0));
         sidecar.commitment = infinity;
         sidecar.proofs = .{ .blob = infinity };
 

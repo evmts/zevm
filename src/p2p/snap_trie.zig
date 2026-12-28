@@ -148,7 +148,7 @@ pub fn prove(
     allocator: std.mem.Allocator,
     leaves: []const Leaf,
     key: [32]u8,
-    out: *std.ArrayListUnmanaged([]const u8),
+    out: *std.ArrayList([]const u8),
 ) Error!void {
     try checkSorted(leaves);
     var current = leaves;

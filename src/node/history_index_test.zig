@@ -43,7 +43,7 @@ fn rpc(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, body: []const u8)
 fn send(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, body: []const u8) !void {
     const response = try rpc(allocator, rt, body);
     defer allocator.free(response);
-    if (std.mem.indexOf(u8, response, "\"error\"") != null) {
+    if (std.mem.find(u8, response, "\"error\"") != null) {
         std.log.err("rpc error for {s}: {s}", .{ body, response });
         return error.RpcFailed;
     }
@@ -105,7 +105,7 @@ test "history index equals block replay at every block of a per-block chain" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();
@@ -131,7 +131,7 @@ test "history index survives restart and falls back to replay for unrecorded blo
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     {
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
@@ -177,7 +177,7 @@ const historical_queries = [_][]const u8{
 
 /// Runs every historical query at every block and returns the joined responses.
 fn captureHistorical(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var number: u64 = 0;
     while (number <= rt.head_block_number) : (number += 1) {
@@ -188,7 +188,7 @@ fn captureHistorical(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]
             defer allocator.free(body);
             const response = try rpc(allocator, rt, body);
             defer allocator.free(response);
-            try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") == null);
+            try std.testing.expect(std.mem.find(u8, response, "\"error\"") == null);
             try out.appendSlice(allocator, response);
             try out.append(allocator, '\n');
         }
@@ -200,7 +200,7 @@ test "historical JSON-RPC answers are byte-identical with and without the histor
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     const with_history = blk: {
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
@@ -224,7 +224,7 @@ test "history retention window prunes old blocks and replay still answers them" 
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = 2 });
     defer rt.deinit();
@@ -246,7 +246,7 @@ test "history keeps a dev override made at an unchanged head" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();
@@ -278,7 +278,7 @@ test "historical eth_call reads past contract state from the history index witho
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
     defer rt.deinit();
@@ -332,7 +332,7 @@ const reopen_queries = [_][]const u8{
 
 /// Runs the latest-state queries and traces every transaction in the chain.
 fn captureReopen(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     for (reopen_queries) |body| {
         const response = try rpc(allocator, rt, body);
@@ -356,21 +356,22 @@ fn captureReopen(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]u8 {
             "\"params\":[\"0x{x}\",{{\"tracer\":\"callTracer\"}}]}}", .{number});
         const response = try rpc(allocator, rt, trace);
         defer allocator.free(response);
-        try std.testing.expect(std.mem.indexOf(u8, response, "\"error\":{\"code\"") == null);
+        try std.testing.expect(std.mem.find(u8, response, "\"error\":{\"code\"") == null);
         try out.appendSlice(allocator, response);
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
 }
 
-fn copyDirectory(allocator: std.mem.Allocator, from: std.fs.Dir, to: std.fs.Dir) !void {
-    var source = try from.openDir(".", .{ .iterate = true });
-    defer source.close();
+fn copyDirectory(allocator: std.mem.Allocator, from: std.Io.Dir, to: std.Io.Dir) !void {
+    const io = std.testing.io;
+    const source = try from.openDir(io, ".", .{ .iterate = true });
+    defer source.close(io);
     var walker = try source.walk(allocator);
     defer walker.deinit();
-    while (try walker.next()) |entry| switch (entry.kind) {
-        .directory => try to.makePath(entry.path),
-        else => try source.copyFile(entry.path, to, entry.path, .{}),
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .directory => try to.createDirPath(io, entry.path),
+        else => try source.copyFile(entry.path, to, entry.path, io, .{}),
     };
 }
 
@@ -382,9 +383,9 @@ fn expectOverridesSurviveReopen(engine: runtime.StorageEngine, stop: enum { clos
     defer tmp.cleanup();
     var crashed = std.testing.tmpDir(.{});
     defer crashed.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
-    const crashed_path = try crashed.dir.realpathAlloc(allocator, ".");
+    const crashed_path = try crashed.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(crashed_path);
     var config = runtime.NodeConfig{ .datadir = path, .storage_engine = engine, .cache_mb = 16, .history_retention = null };
 
@@ -420,7 +421,7 @@ fn expectOverridesSurviveReopen(engine: runtime.StorageEngine, stop: enum { clos
     defer allocator.free(before);
     // The traces must show each override, not only agree with each other.
     for ([_][]const u8{ "0063\"", "0064\"", "0065\"" }) |value| {
-        try std.testing.expect(std.mem.indexOf(u8, before, value) != null);
+        try std.testing.expect(std.mem.find(u8, before, value) != null);
     }
 
     if (stop == .crash) config.datadir = crashed_path;
@@ -441,7 +442,7 @@ fn expectOverridesSurviveReopen(engine: runtime.StorageEngine, stop: enum { clos
     const traced = try rpc(allocator, &rt, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"debug_traceBlockByNumber\"," ++
         "\"params\":[\"0x8\",{\"tracer\":\"callTracer\"}]}");
     defer allocator.free(traced);
-    try std.testing.expect(std.mem.indexOf(u8, traced, "0065\"") != null);
+    try std.testing.expect(std.mem.find(u8, traced, "0065\"") != null);
 }
 
 test "dev overrides survive reopening a legacy_disk datadir" {

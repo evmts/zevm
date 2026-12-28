@@ -22,7 +22,7 @@ const evm_backend = @import("evm_backend.zig");
 const host_adapter = @import("host_adapter.zig");
 const telemetry = @import("telemetry.zig");
 
-const ZERO_CODE_HASH = [_]u8{0} ** 32;
+const ZERO_CODE_HASH = @as([32]u8, @splat(0));
 
 /// Distinct EVM hardforks recognized by Guillotine's comptime configuration.
 /// Pinned `guillotine` enforces EIP-2929 (Berlin+) and EIP-3529 (London+) gas
@@ -54,6 +54,7 @@ pub const CanonicalFork = enum(u8) {
             .MUIR_GLACIER,
             .BERLIN,
             .AMSTERDAM,
+            .BOGOTA,
             => null,
             .LONDON, .ARROW_GLACIER, .GRAY_GLACIER => .LONDON,
             .MERGE => .MERGE,
@@ -145,7 +146,7 @@ pub const HostDatabase = struct {
         listed: bool = false,
     };
 
-    const SlotMap = std.ArrayHashMapUnmanaged(u256, Slot, std.array_hash_map.AutoContext(u256), true);
+    const SlotMap = std.array_hash_map.Custom(u256, Slot, std.array_hash_map.AutoContext(u256), true);
 
     const AccountSlots = struct {
         slots: SlotMap = .{},
@@ -205,7 +206,7 @@ pub const HostDatabase = struct {
     /// Monotonic non-zero epoch bumped on snapshot open/commit/revert/reset.
     snapshot_epoch: u64 = 1,
     hot_code_gen: u64 = 1,
-    hot_code_gens: [256]u64 = .{0} ** 256,
+    hot_code_gens: [256]u64 = @splat(0),
     hot_code: [256]CachedCode = undefined,
     last_code_ptr: usize = 0,
     last_code_len: usize = 0,
@@ -214,17 +215,17 @@ pub const HostDatabase = struct {
     precompile_accounts_mask: u32 = 0,
     precompile_p256_account_present: bool = false,
 
-    orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
-    accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .{},
-    storage: std.AutoHashMapUnmanaged([20]u8, AccountSlots) = .{},
-    free_slot_maps: std.ArrayListUnmanaged(SlotMap) = .{},
-    dirty_slots: std.ArrayListUnmanaged(StorageKey) = .{},
+    orig_accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .empty,
+    accounts: std.AutoHashMapUnmanaged([20]u8, ?guillotine.Account) = .empty,
+    storage: std.AutoHashMapUnmanaged([20]u8, AccountSlots) = .empty,
+    free_slot_maps: std.ArrayList(SlotMap) = .empty,
+    dirty_slots: std.ArrayList(StorageKey) = .empty,
     transient_storage: StorageMap = .{},
-    cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .{},
-    code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .{},
+    cleared_storage_addrs: std.AutoHashMapUnmanaged([20]u8, void) = .empty,
+    code_by_hash: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
 
-    snapshots: std.ArrayListUnmanaged(Snapshot) = .{},
-    undo_log: std.ArrayListUnmanaged(UndoEntry) = .{},
+    snapshots: std.ArrayList(Snapshot) = .empty,
+    undo_log: std.ArrayList(UndoEntry) = .empty,
     next_snapshot_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) HostDatabase {
@@ -323,7 +324,7 @@ pub const HostDatabase = struct {
         const host = self.host orelse return;
         var mask: u32 = 0;
         inline for ([_]u8{ 1, 2, 4 }) |id| {
-            var addr = [_]u8{0} ** 20;
+            var addr = @as([20]u8, @splat(0));
             addr[19] = id;
             if (host.accountExists(.{ .bytes = addr })) {
                 mask |= @as(u32, 1) << id;
@@ -331,7 +332,7 @@ pub const HostDatabase = struct {
         }
         var p256_present = false;
         if (hardfork.isAtLeast(.OSAKA)) {
-            var p256 = [_]u8{0} ** 20;
+            var p256 = @as([20]u8, @splat(0));
             p256[18] = 0x01;
             p256_present = host.accountExists(.{ .bytes = p256 });
         }
@@ -692,6 +693,7 @@ pub const HostDatabase = struct {
         self: *HostDatabase,
         address: [20]u8,
         key: u256,
+        _: u64,
         slot_ptr: *u256,
         current: u256,
         value: u256,
@@ -1141,7 +1143,7 @@ pub fn EvmTypeFor(comptime fork: CanonicalFork) type {
         .track_state_dump = false,
         .enable_cold_tier0 = true,
         // Enable Guillotine's native AArch64 / x86-64 Tier 2 JIT on supported
-        // native hosts (`stageGuillotineZig015` bridges Zig 0.17 stdlib syntax).
+        // native hosts.
         .enable_jit = (builtin.os.tag == .macos or builtin.os.tag == .linux) and
             (builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64),
         .enable_keccak_cache = true,
@@ -1195,14 +1197,14 @@ pub const ReusableEvm = struct {
     // Older pins provide thread-local caching only. Attach a shared table
     // when the backend supports per-instance ownership.
     const owns_keccak_table = @hasDecl(guillotine.keccak_cache, "OwnedTable");
-    const fork_count = @typeInfo(CanonicalFork).@"enum".fields.len;
+    const fork_count = std.enums.values(CanonicalFork).len;
 
     allocator: std.mem.Allocator,
     db: HostDatabase,
     keccak_table: if (owns_keccak_table) guillotine.keccak_cache.OwnedTable else void =
         if (owns_keccak_table) .{} else {},
-    /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@intFromEnum(CanonicalFork)`.
-    instances: [fork_count]?*anyopaque = .{null} ** fork_count,
+    /// Type-erased `*EvmTypeFor(fork)` pointers indexed by `@backingInt(CanonicalFork)`.
+    instances: [fork_count]?*anyopaque = @splat(null),
     /// Scratch buffer holding `block_hashes` in Guillotine's newest-first order
     /// (`hashes[i]` = block `current - 1 - i`) for the active transaction.
     recent_block_hashes: [256][32]u8 = undefined,
@@ -1215,9 +1217,8 @@ pub const ReusableEvm = struct {
     }
 
     pub fn deinit(self: *ReusableEvm) void {
-        inline for (@typeInfo(CanonicalFork).@"enum".fields, 0..) |field, idx| {
+        inline for (std.enums.values(CanonicalFork), 0..) |fork, idx| {
             if (self.instances[idx]) |raw| {
-                const fork: CanonicalFork = @enumFromInt(field.value);
                 const EvmT = EvmTypeFor(fork);
                 const evm_ptr: *EvmT = @ptrCast(@alignCast(raw));
                 evm_ptr.deinit();
@@ -1271,7 +1272,7 @@ pub const ReusableEvm = struct {
         gas_price: u256,
         origin: primitives.Address,
     ) evm_backend.ExecuteError!*EvmTypeFor(fork) {
-        const idx = @intFromEnum(fork);
+        const idx = @backingInt(fork);
         const EvmT = EvmTypeFor(fork);
         if (self.instances[idx]) |raw| {
             if (telemetry.currentBlockProfile()) |p| p.evm_instances_reused +|= 1;
@@ -1563,7 +1564,7 @@ fn mapBlockInfo(
     const parent_hash = if (recent_block_hashes.len > 0)
         recent_block_hashes[0]
     else
-        [_]u8{0} ** 32;
+        @as([32]u8, @splat(0));
 
     return .{
         .chain_id = @truncate(ctx.chain_id),
@@ -1713,7 +1714,7 @@ test "guillotine backend executes bytecode and ReusableEvm caches analysis acros
     try std.testing.expectEqual(r1.gas_left, r2.gas_left);
     try std.testing.expectEqualSlices(u8, r1.output, r2.output);
 
-    const osaka_raw = reusable.instances[@intFromEnum(CanonicalFork.OSAKA)].?;
+    const osaka_raw = reusable.instances[@backingInt(CanonicalFork.OSAKA)].?;
     const osaka_evm: *EvmTypeFor(.OSAKA) = @ptrCast(@alignCast(osaka_raw));
     try std.testing.expectEqual(@as(u32, 1), osaka_evm.dispatch_cache.entries.count());
 }
@@ -1787,8 +1788,8 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
     const caller = primitives.Address.fromU256(0x1000);
     const target = primitives.Address.fromU256(0x2000);
     const coinbase = primitives.Address.fromU256(0x3000);
-    const prev_hash = [_]u8{0xab} ** 32;
-    const blob_hash = [_]u8{0x01} ++ [_]u8{0xcd} ** 31;
+    const prev_hash = @as([32]u8, @splat(0xab));
+    const blob_hash = [_]u8{0x01} ++ @as([31]u8, @splat(0xcd));
     const block_hashes = [_][32]u8{prev_hash};
     const blob_hashes = [_][32]u8{blob_hash};
 
@@ -1816,8 +1817,7 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
             0x5f, 0xa1,
             // BLOCKHASH(49)
             0x60,
-            49,
-            0x40,
+            49,   0x40,
             // BLOBHASH(0)
             0x5f, 0x49, 0x18, // XOR
             // BLOBBASEFEE
@@ -1829,7 +1829,7 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
             0x5f, 0xf3,
         };
 
-        const storage_keys = [_][32]u8{[_]u8{0} ** 32};
+        const storage_keys = [_][32]u8{@as([32]u8, @splat(0))};
         const access_entries = [_]primitives.AccessList.AccessListEntry{
             .{ .address = target, .storage_keys = &storage_keys },
         };

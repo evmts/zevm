@@ -109,7 +109,7 @@ pub fn codeAt(
         if (exactFullHost(rt, block)) |host| {
             const acct = (try host.node.flat.getAccountAt(host.node.head_hash, block, address.bytes)) orelse
                 return allocator.alloc(u8, 0);
-            var buf = std.ArrayList(u8){};
+            var buf: std.ArrayList(u8) = .empty;
             errdefer buf.deinit(allocator);
             _ = try host.node.flat.getCode(host.node.head_hash, acct.code_hash, &buf, allocator);
             return buf.toOwnedSlice(allocator);
@@ -162,8 +162,8 @@ fn restoreAccount(
 ) !void {
     const journal = &state.journaled_state;
     const record = (try database.history_store.decodeAccountImage(image)) orelse {
-        _ = journal.account_cache.delete(address);
-        _ = journal.contract_cache.delete(address);
+        _ = try journal.account_cache.delete(address);
+        _ = try journal.contract_cache.delete(address);
         return;
     };
     try journal.account_cache.put(address, .{
@@ -175,16 +175,16 @@ fn restoreAccount(
     const code = try store.state.codeByHash(record.code_hash);
     if (code.len > 0) {
         try journal.contract_cache.put(address, code);
-    } else _ = journal.contract_cache.delete(address);
+    } else _ = try journal.contract_cache.delete(address);
 }
 
 fn restoreSlot(state: *state_manager.StateManager, subject: *const database.keys.Subject, image: []const u8) !void {
     const cache = &state.journaled_state.storage_cache;
     const value = try database.disk_state_store.decodeSlotValue(image);
     if (value != 0) return cache.put(subject.address(), subject.slot(), value);
-    _ = cache.delete(subject.address(), subject.slot());
+    _ = try cache.delete(subject.address(), subject.slot());
     const slots = cache.cache.getPtr(subject.address()) orelse return;
-    if (slots.count() == 0) cache.deleteAccount(subject.address());
+    if (slots.count() == 0) try cache.deleteAccount(subject.address());
 }
 
 /// Rebuilds the world state at the end of `block` from the live state and the

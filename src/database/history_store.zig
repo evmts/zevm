@@ -30,7 +30,7 @@ const write_batch = @import("kv/write_batch.zig");
 pub const account_image_len: usize = 1 + disk_state_store.account_record_len;
 
 pub fn encodeAccountImage(previous: ?disk_state_store.AccountRecord) [account_image_len]u8 {
-    var out = [_]u8{0} ** account_image_len;
+    var out = @as([account_image_len]u8, @splat(0));
     if (previous) |account| {
         out[0] = 1;
         out[1..].* = disk_state_store.encodeAccount(account);
@@ -56,7 +56,7 @@ pub const Transition = struct {
 /// from subject bytes to pre-image bytes in first-seen order.
 fn addImage(
     arena: std.mem.Allocator,
-    images: *std.StringArrayHashMapUnmanaged([]const u8),
+    images: *std.array_hash_map.String([]const u8),
     subject: []const u8,
     image: []const u8,
 ) !void {
@@ -81,7 +81,7 @@ pub fn record(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var images = std.StringArrayHashMapUnmanaged([]const u8){};
+    var images = std.array_hash_map.String([]const u8).empty;
     // Older pre-images win, so fold dropped changesets (ascending) first.
     if (t.base < t.old_head) try foldAbove(allocator, arena, db, batch, &images, t.base);
     for (changes.accounts.items) |change| {
@@ -121,7 +121,7 @@ fn foldAbove(
     arena: std.mem.Allocator,
     db: *kv.Db,
     batch: *write_batch.WriteBatch,
-    images: *std.StringArrayHashMapUnmanaged([]const u8),
+    images: *std.array_hash_map.String([]const u8),
     base: u64,
 ) !void {
     {
@@ -225,7 +225,7 @@ pub const AccountAt = union(enum) {
 };
 
 pub fn accountAt(db: *kv.Db, block: u64, address: primitives.Address) !AccountAt {
-    var scratch = std.ArrayList(u8){};
+    var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(db.allocator);
     const subject = keys.Subject.ofAccount(address);
     if (!try imageAt(db, block, &subject, &scratch)) return .live;
@@ -234,7 +234,7 @@ pub fn accountAt(db: *kv.Db, block: u64, address: primitives.Address) !AccountAt
 
 /// Slot value at the end of `block`; null when unchanged since (use the live value).
 pub fn storageAt(db: *kv.Db, block: u64, address: primitives.Address, slot: u256) !?u256 {
-    var scratch = std.ArrayList(u8){};
+    var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(db.allocator);
     const subject = keys.Subject.ofStorage(address, slot);
     if (!try imageAt(db, block, &subject, &scratch)) return null;

@@ -312,8 +312,8 @@ pub fn handleSendTransaction(
         .value = request.value,
         .data = request.data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 
     const hardfork = rt.pendingHardfork();
@@ -399,8 +399,8 @@ pub fn handleSignTransaction(
         .value = request.value,
         .data = request.data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 
     const hardfork = rt.pendingHardfork();

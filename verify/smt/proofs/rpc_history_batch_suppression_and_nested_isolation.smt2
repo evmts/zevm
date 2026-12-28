@@ -58,14 +58,14 @@
 ;;   |     } else true;
 ;;   |     return item;
 ;;   | }
-;; --- src/rpc/pipeline.zig:153 (requestMethod)
+;; --- src/rpc/pipeline.zig:155 (requestMethod)
 ;;   | pub fn requestMethod(obj: std.json.ObjectMap) ?[]const u8 {
 ;;   |     const version = obj.get("jsonrpc") orelse return null;
 ;;   |     if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return null;
 ;;   |     const method = obj.get("method") orelse return null;
 ;;   |     return if (method == .string) method.string else null;
 ;;   | }
-;; --- src/rpc/pipeline.zig:160 (dispatchObject)
+;; --- src/rpc/pipeline.zig:162 (dispatchObject)
 ;;   | fn dispatchObject(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     obj: std.json.ObjectMap,

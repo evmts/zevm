@@ -138,7 +138,7 @@ test "p2p rlpx in-memory handshake and bidirectional framing" {
 
     var codec_a = rlpx.FrameCodec.init(try initiator.secrets());
     var codec_b = rlpx.FrameCodec.init(try recipient.secrets());
-    const messages = [_][]const u8{ "hello from a", "", "x" ** 1000 };
+    const messages = [_][]const u8{ "hello from a", "", (&@as([1000]u8, @splat("x"[0]))) };
     for (messages) |message| {
         const to_b = try codec_a.writeFrame(allocator, message);
         defer allocator.free(to_b);

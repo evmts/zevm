@@ -13,6 +13,7 @@
 //! leftover file never blocks a restart. The file is never deleted: after an
 //! unlink two owners could each lock a different inode under the same name.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const builtin = @import("builtin");
 const log = @import("../log.zig");
 
@@ -20,7 +21,7 @@ pub const file_name = "zevm.lock";
 
 pub const DatadirLock = struct {
     /// Null before acquisition and after release.
-    file: ?std.fs.File = null,
+    file: ?std.Io.File = null,
 
     /// Creates `path` if needed and takes its lock without waiting. Returns
     /// `error.DataDirLocked` while another node, in this process or another,
@@ -28,10 +29,10 @@ pub const DatadirLock = struct {
     pub fn acquire(path: []const u8) !DatadirLock {
         if (comptime builtin.target.cpu.arch.isWasm()) return error.DataDirUnsupportedMode;
         std.debug.assert(path.len > 0);
-        try std.fs.cwd().makePath(path);
-        var dir = try std.fs.cwd().openDir(path, .{});
-        defer dir.close();
-        const file = dir.createFile(file_name, .{
+        try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
+        var dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{});
+        defer dir.close(native_io.handle());
+        const file = dir.createFile(native_io.handle(), file_name, .{
             .truncate = false,
             .lock = .exclusive,
             .lock_nonblocking = true,
@@ -42,13 +43,13 @@ pub const DatadirLock = struct {
     pub fn release(self: *DatadirLock) void {
         if (comptime builtin.target.cpu.arch.isWasm()) return;
         const file = self.file orelse return;
-        file.close();
+        file.close(native_io.handle());
         self.file = null;
     }
 };
 
 /// Refuse to open the store unless exclusive ownership is guaranteed.
-fn onUnavailable(err: std.fs.File.OpenError, path: []const u8) !DatadirLock {
+fn onUnavailable(err: std.Io.File.OpenError, path: []const u8) !DatadirLock {
     switch (err) {
         error.WouldBlock => {
             log.warn(.startup, "datadir_locked path={s} lock_file={s} hint=stop_the_node_that_owns_it", .{
@@ -57,7 +58,7 @@ fn onUnavailable(err: std.fs.File.OpenError, path: []const u8) !DatadirLock {
             });
             return error.DataDirLocked;
         },
-        error.FileLocksNotSupported => {
+        error.FileLocksUnsupported => {
             log.warn(.startup, "datadir_lock_unsupported path={s} hint=use_a_filesystem_with_file_locks", .{path});
             return error.FileLocksNotSupported;
         },
@@ -65,8 +66,8 @@ fn onUnavailable(err: std.fs.File.OpenError, path: []const u8) !DatadirLock {
     }
 }
 
-fn tmpPath(tmp: *std.testing.TmpDir) ![]u8 {
-    return tmp.dir.realpathAlloc(std.testing.allocator, ".");
+fn tmpPath(tmp: *std.testing.TmpDir) ![:0]u8 {
+    return tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
 }
 
 test "datadir lock admits one owner and is free again after release" {
@@ -79,10 +80,10 @@ test "datadir lock admits one owner and is free again after release" {
     try std.testing.expectError(error.DataDirLocked, DatadirLock.acquire(path));
     owner.release();
     owner.release();
-    try std.testing.expectEqual(@as(?std.fs.File, null), owner.file);
+    try std.testing.expectEqual(@as(?std.Io.File, null), owner.file);
 
     // The file stays behind, and an unlocked leftover does not block anyone.
-    try tmp.dir.access(file_name, .{});
+    try tmp.dir.access(std.testing.io, file_name, .{});
     var next = try DatadirLock.acquire(path);
     defer next.release();
     try std.testing.expectError(error.DataDirLocked, DatadirLock.acquire(path));
@@ -114,9 +115,9 @@ test "datadir lock keeps other open errors and refuses missing lock support" {
     const path = try tmpPath(&tmp);
     defer std.testing.allocator.free(path);
 
-    try tmp.dir.makeDir(file_name);
+    try tmp.dir.createDir(std.testing.io, file_name, .default_dir);
     try std.testing.expectError(error.IsDir, DatadirLock.acquire(path));
     try std.testing.expectError(error.AccessDenied, onUnavailable(error.AccessDenied, path));
 
-    try std.testing.expectError(error.FileLocksNotSupported, onUnavailable(error.FileLocksNotSupported, path));
+    try std.testing.expectError(error.FileLocksNotSupported, onUnavailable(error.FileLocksUnsupported, path));
 }

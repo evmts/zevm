@@ -137,7 +137,7 @@ const Remote = struct {
 
     fn pivot(ctx: *anyopaque, _: std.mem.Allocator, _: ?snap_fetch.Pivot) anyerror!?snap_fetch.Pivot {
         const self: *Remote = @ptrCast(@alignCast(ctx));
-        var hash = [_]u8{0} ** 32;
+        var hash = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, hash[24..32], self.number, .big);
         return .{ .number = self.number, .hash = hash, .state_root = try self.root() };
     }
@@ -154,7 +154,7 @@ const Remote = struct {
             .request_id = self.requests,
             .root = state_root,
             .origin = origin,
-            .limit = [_]u8{0xff} ** 32,
+            .limit = @as([32]u8, @splat(0xff)),
             .response_bytes = response_bytes,
         };
         const wire = try req.encode(allocator);
@@ -343,9 +343,9 @@ test "p2p snap sync: an interrupted sync resumes from its progress file" {
     try remote.populate(300);
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(t.allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(dir);
-    const path = try std.fs.path.join(t.allocator, &.{ dir, "snap-progress.rlp" });
+    const path = try std.Io.Dir.path.join(t.allocator, &.{ dir, "snap-progress.rlp" });
     defer t.allocator.free(path);
 
     var options = small_replies;
@@ -360,7 +360,7 @@ test "p2p snap sync: an interrupted sync resumes from its progress file" {
         interrupted_ranges = first.stats.account_ranges;
         try t.expect(interrupted_ranges >= 8);
     }
-    try tmp.dir.access("snap-progress.rlp", .{});
+    try tmp.dir.access(t.io, "snap-progress.rlp", .{});
 
     // The remote moved on while the node was down.
     try remote.mutate();
@@ -377,7 +377,7 @@ test "p2p snap sync: an interrupted sync resumes from its progress file" {
     defer fresh.deinit();
     _ = try fresh.run();
     try t.expect(second.stats.account_ranges < fresh.stats.account_ranges);
-    try t.expectError(error.FileNotFound, tmp.dir.access("snap-progress.rlp", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "snap-progress.rlp", .{}));
 }
 
 test "p2p snap sync: forged replies are rejected" {

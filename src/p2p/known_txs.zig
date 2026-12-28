@@ -32,7 +32,7 @@ test "KnownTxs never exceeds its bound and reports duplicates" {
     var known = KnownTxs{};
     defer known.deinit(allocator);
 
-    var hash = [_]u8{0} ** 32;
+    var hash = @as([32]u8, @splat(0));
     var i: u64 = 0;
     while (i < 3 * max_entries + 7) : (i += 1) {
         std.mem.writeInt(u64, hash[0..8], i, .big);
@@ -56,7 +56,7 @@ test "history: eth68 announcements and local inserts share a bounded allocation-
     // contiguous suffix since the last rollover, with repeats interspersed.
     var serial: u64 = 0;
     var previous: u64 = 0;
-    var last = [_]u8{0} ** 32;
+    var last = @as([32]u8, @splat(0));
     var frozen: ?usize = null;
     while (serial < 2 * max_entries + 1) {
         var hashes: [64][32]u8 = undefined;

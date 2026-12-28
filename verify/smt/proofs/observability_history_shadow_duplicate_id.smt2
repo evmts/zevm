@@ -18,8 +18,8 @@
 ;;   |     req: std.json.Value,
 ;;   |     g: std.json.Value,
 ;;   |     z: std.json.Value,
-;;   |     diffs: *std.ArrayListUnmanaged([]const u8),
-;;   |     out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+;;   |     diffs: *std.ArrayList([]const u8),
+;;   |     out_pairs: *std.ArrayList(PayloadIdPair),
 ;;   |     opts: CompareOptions,
 ;;   | ) !void {
 ;;   |     if (g != .array or z != .array) {
@@ -110,11 +110,11 @@
 ;;   |     zv: std.json.Value,
 ;;   |     path: []const u8,
 ;;   |     arena: std.mem.Allocator,
-;;   |     diffs: *std.ArrayListUnmanaged([]const u8),
-;;   |     out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+;;   |     diffs: *std.ArrayList([]const u8),
+;;   |     out_pairs: *std.ArrayList(PayloadIdPair),
 ;;   | ) !bool {
 ;;   |     if (std.mem.eql(u8, key, "payloadId") and std.mem.startsWith(u8, method, "engine_forkchoiceUpdated")) {
-;;   |         if (@intFromEnum(gv) != @intFromEnum(zv)) {
+;;   |         if (@backingInt(gv) != @backingInt(zv)) {
 ;;   |             try appendDiff(arena, diffs, "{s}: nullability/type mismatch geth={s} zevm={s}", .{
 ;;   |                 path,
 ;;   |                 @tagName(gv),
@@ -130,13 +130,13 @@
 ;;   |     if (std.mem.startsWith(u8, method, "engine_getPayload") and
 ;;   |         (std.mem.eql(u8, key, "extraData") or std.mem.eql(u8, key, "gasLimit") or std.mem.eql(u8, key, "blockHash")))
 ;;   |     {
-;;   |         if (@intFromEnum(gv) != @intFromEnum(zv)) {
+;;   |         if (@backingInt(gv) != @backingInt(zv)) {
 ;;   |             try appendDiff(arena, diffs, "{s}: type mismatch geth={s} zevm={s}", .{ path, @tagName(gv), @tagName(zv) });
 ;;   |         }
 ;;   |         return true;
 ;;   |     }
 ;;   |     if (std.mem.eql(u8, key, "validationError") and std.mem.startsWith(u8, method, "engine_")) {
-;;   |         if (@intFromEnum(gv) != @intFromEnum(zv)) {
+;;   |         if (@backingInt(gv) != @backingInt(zv)) {
 ;;   |             try appendDiff(arena, diffs, "{s}: nullability/type mismatch geth={s} zevm={s}", .{
 ;;   |                 path,
 ;;   |                 @tagName(gv),

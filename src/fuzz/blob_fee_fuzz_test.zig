@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const fee = @import("../blob_fee.zig");
 const schedule = @import("../hardfork_schedule.zig");
@@ -321,7 +322,7 @@ fn checkSections(view: encoding.BlobNetworkWrapper, count: usize, version: encod
     try std.testing.expectEqual(count * 49 * per_blob, view.proofs.len);
 }
 
-const full_width_r = [_]u8{0x32} ** 32;
+const full_width_r = @as([32]u8, @splat(0x32));
 
 // Generate an actual wire encoding. Returning the bytes also lets the native
 // fuzzer start directly inside both valid wrapper grammars.
@@ -369,7 +370,7 @@ fn roundTrip(allocator: std.mem.Allocator, r: std.Random, version: encoding.Blob
         .blob_versioned_hashes = hashes[0..count],
         .y_parity = r.int(u1),
         .r = sig_r,
-        .s = [_]u8{0x13} ** 32,
+        .s = @as([32]u8, @splat(0x13)),
     };
     const bare = try primitives.Transaction.encodeEip4844ForSigning(allocator, tx);
     defer allocator.free(bare);
@@ -460,7 +461,7 @@ const FeeSeed = struct {
 };
 
 fn fuzzFee(_: void, input: []const u8) anyerror!void {
-    var buf = [_]u8{0} ** 81;
+    var buf = @as([81]u8, @splat(0));
     const len = @min(buf.len, input.len);
     @memcpy(buf[0..len], input[0..len]);
     const fork = forks[buf[0] % forks.len];
@@ -501,7 +502,7 @@ test "fuzz: blob fee math, fork accounting, rounding and saturation from arbitra
         buf.* = s.bytes();
         entry.* = buf;
     }
-    try std.testing.fuzz({}, fuzzFee, .{ .corpus = &corpus });
+    try byte_input.fuzz({}, fuzzFee, .{ .corpus = &corpus });
 }
 
 fn fuzzWrapper(_: void, input: []const u8) anyerror!void {
@@ -546,7 +547,7 @@ test "fuzz: decodeBlobNetworkWrapper and canonicalTransactionEnvelope on arbitra
     const bare = try encoding.canonicalTransactionEnvelope(allocator, v0);
     defer bare.deinit(allocator);
     try fuzzWrapper({}, "");
-    try std.testing.fuzz({}, fuzzWrapper, .{
+    try byte_input.fuzz({}, fuzzWrapper, .{
         .corpus = &.{
             &.{ 2, 0xc0 }, // Non-blob typed envelope.
             &.{3}, // Missing RLP list.

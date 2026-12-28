@@ -27,11 +27,11 @@ const Fixture = struct {
     /// The caller releases the table.
     fn open(self: *Fixture, id: u64, items: []const Item) !*sstable.Table {
         var name: sstable.NameBuffer = undefined;
-        const file = try self.tmp.dir.createFile(sstable.fileName(&name, id), .{});
-        defer file.close();
+        const file = try self.tmp.dir.createFile(std.testing.io, sstable.fileName(&name, id), .{});
+        defer file.close(std.testing.io);
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(&.{}), .block_bytes = 64 };
+        var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(std.testing.io, &.{}), .block_bytes = 64 };
         for (items) |item| try writer.add(item.key, item.value);
         try writer.finish();
         return sstable.Table.open(std.testing.allocator, self.tmp.dir, 0, id);
@@ -54,7 +54,7 @@ const Fixture = struct {
         const allocator = std.testing.allocator;
         var cache = block_cache.BlockCache.init(allocator, 1 << 16);
         defer cache.deinit();
-        var out = std.ArrayList(u8){};
+        var out = std.ArrayList(u8).empty;
         defer out.deinit(allocator);
         const found = try self.version.get(&cache, key, .{ .list = &out, .allocator = allocator });
         try std.testing.expectEqual(expected != null, found);

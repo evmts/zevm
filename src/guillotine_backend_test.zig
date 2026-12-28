@@ -47,7 +47,7 @@ fn testRequest(
 }
 
 fn osakaInstance(reusable: *guillotine_backend.ReusableEvm) !*guillotine_backend.EvmTypeFor(.OSAKA) {
-    const raw = reusable.instances[@intFromEnum(guillotine_backend.CanonicalFork.OSAKA)] orelse
+    const raw = reusable.instances[@backingInt(guillotine_backend.CanonicalFork.OSAKA)] orelse
         return error.TestUnexpectedResult;
     return @ptrCast(@alignCast(raw));
 }
@@ -88,7 +88,7 @@ test "ReusableEvm keeps one call-arena buffer within max_capacity across transac
     const evm = try osakaInstance(&reusable);
     const limit = evm.call_arena.max_capacity;
     try std.testing.expect(evm.call_arena.arena.queryCapacity() <= limit);
-    const first_buffer = evm.call_arena.arena.state.buffer_list.first;
+    const first_buffer = evm.call_arena.arena.state.used_list;
     try std.testing.expect(first_buffer != null);
 
     // Pinned Guillotine's own reset unmapped and remapped the whole arena on
@@ -96,7 +96,7 @@ test "ReusableEvm keeps one call-arena buffer within max_capacity across transac
     for (0..3) |_| {
         try std.testing.expectEqual(@as(u256, 0x2a), try outputWord(&reusable, request));
         try std.testing.expect(evm.call_arena.arena.queryCapacity() <= limit);
-        try std.testing.expectEqual(first_buffer, evm.call_arena.arena.state.buffer_list.first);
+        try std.testing.expectEqual(first_buffer, evm.call_arena.arena.state.used_list);
     }
 }
 
@@ -243,9 +243,9 @@ test "ReusableEvm runs Amsterdam opcodes on guillotine-mini and rejects them on 
         .{ .code = returnTop(&.{0x4b}), .word = 0 },
         // The next three programs come from the EIP-8024 test vectors.
         // DUPN 17 copies the bottom item, 1.
-        .{ .code = returnTop(&([_]u8{ 0x60, 0x01, 0x60, 0x00 } ++ [_]u8{0x80} ** 15 ++ [_]u8{ 0xe6, 0x80 })), .word = 1 },
+        .{ .code = returnTop(&([_]u8{ 0x60, 0x01, 0x60, 0x00 } ++ @as([15]u8, @splat(0x80)) ++ [_]u8{ 0xe6, 0x80 })), .word = 1 },
         // SWAPN 17 swaps the bottom item, 1, with the top item, 2.
-        .{ .code = returnTop(&([_]u8{ 0x60, 0x01, 0x60, 0x00 } ++ [_]u8{0x80} ** 15 ++ [_]u8{ 0x60, 0x02, 0xe7, 0x80 })), .word = 1 },
+        .{ .code = returnTop(&([_]u8{ 0x60, 0x01, 0x60, 0x00 } ++ @as([15]u8, @splat(0x80)) ++ [_]u8{ 0x60, 0x02, 0xe7, 0x80 })), .word = 1 },
         // EXCHANGE 1 2 turns [2, 1, 0] into [2, 0, 1]; two POPs expose the 1.
         .{ .code = returnTop(&.{ 0x60, 0x00, 0x60, 0x01, 0x60, 0x02, 0xe8, 0x8e, 0x50, 0x50 }), .word = 1 },
     };
@@ -339,7 +339,7 @@ test "ReusableEvm routes balance_changes tracing (eth_simulateV1 traceTransfers)
     const allocator = std.testing.allocator;
     var sm = try state_manager.StateManager.init(allocator, null);
     defer sm.deinit();
-    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .{};
+    var changes: std.ArrayList(host_adapter.HostAdapter.BalanceChange) = .empty;
     defer changes.deinit(allocator);
     var adapter = host_adapter.HostAdapter{ .state = &sm, .balance_changes = &changes };
 
@@ -566,7 +566,7 @@ test "HostDatabase presence index and dirty list survive nested snapshot permuta
     try std.testing.expectEqual(@as(usize, 0), db.dirty_slots.items.len);
     var prng = std.Random.DefaultPrng.init(0xd1_2026);
     const rng = prng.random();
-    var model = [_]u256{0} ** 16;
+    var model = @as([16]u256, @splat(0));
     for (0..100) |_| {
         const before = model;
         const outer = try db.create_snapshot();
@@ -637,10 +637,10 @@ test "HostDatabase fast-path hooks maintain epochs, dirty tracking, reverts, and
     try std.testing.expectEqual(@as(u256, 42), e0.value);
     try std.testing.expect(e0.writable and e0.slot_ptr != null);
     // Zero<->non-zero transition returns false so caller updates nonzero counts.
-    try std.testing.expect(!db.try_update_slot_fast(target.bytes, 5, e0.slot_ptr.?, 42, 0));
+    try std.testing.expect(!db.try_update_slot_fast(target.bytes, 5, 0, e0.slot_ptr.?, 42, 0));
 
     const s1 = try db.create_snapshot();
-    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, e0.slot_ptr.?, 42, 99));
+    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, 0, e0.slot_ptr.?, 42, 99));
     try std.testing.expectEqual(@as(u256, 99), db.read_storage_hashed(target.bytes, 5, 0));
     // Re-hashing via many inserts must bump `storage_epoch` to invalidate old pointers.
     const epoch_before = db.storage_epoch;
@@ -652,7 +652,7 @@ test "HostDatabase fast-path hooks maintain epochs, dirty tracking, reverts, and
 
     // Direct fast update without open snapshot flushes net change to host.
     const e1 = db.read_storage_entry_hashed(target.bytes, 5, 0);
-    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, e1.slot_ptr.?, 42, 77));
+    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, 0, e1.slot_ptr.?, 42, 77));
     db.flushToHost();
     try std.testing.expectEqual(@as(u256, 77), try sm.getStorage(target, 5));
 }
@@ -664,7 +664,7 @@ test "ReusableEvm with keccak_cache matches guillotine-mini on >=256B hot contra
 
     // Build a >= 256-byte contract with repeated SLOAD/SSTORE/KECCAK256 so it
     // qualifies for Tier 2 JIT admission (`min_code_bytes = 256`).
-    var code_list = std.ArrayList(u8){};
+    var code_list = std.ArrayList(u8).empty;
     defer code_list.deinit(a);
     // Repeated KECCAK256(0, 64) + SLOAD/SSTORE across 8 iterations, padded with JUMPDESTs >= 260B.
     try code_list.appendSlice(a, &.{
@@ -814,12 +814,12 @@ test "HostDatabase keeps colliding slot hashes distinct through growth, undo and
     var db = guillotine_backend.HostDatabase.init(a);
     defer db.deinit();
     const target = primitives.Address.fromU256(target_seed);
-    // A shared 32-bit AutoContext hash on little-endian Zig 0.15.2. Only
+    // A shared 32-bit AutoContext hash on little-endian Zig 0.17.1. Only
     // equality of the full keys is authoritative, on every architecture.
     const x = (@as(u256, 4031) << 191) | 4031;
     const y = (@as(u256, 31956) << 191) | 31956;
     if (@import("builtin").target.cpu.arch.endian() == .little) {
-        const ctx = std.array_hash_map.AutoContext(u256){};
+        const ctx: std.array_hash_map.AutoContext(u256) = .{};
         try std.testing.expectEqual(ctx.hash(x), ctx.hash(y));
     }
     db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});
@@ -863,7 +863,7 @@ test "KZG point evaluation initializes only the verifier and preserves gas, outp
     defer evm.deinit();
 
     // EIP-4844 verify_kzg_proof_case_correct_proof_1_0, constant polynomial 2.
-    var input = [_]u8{0} ** 192;
+    var input = @as([192]u8, @splat(0));
     input[95] = 2;
     _ = try std.fmt.hexToBytes(input[96..144], "a572cbea904d67468808c8eb50a9450c9721db309128012543902d0ac358a62ae28f75bb8f1c7c42c39a8c5529bf0f4e");
     input[144] = 0xc0;

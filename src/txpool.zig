@@ -50,8 +50,8 @@ pub const PooledTransaction = struct {
     blob_versioned_hashes: []const [32]u8 = &.{},
     blob_sidecars: []const tx_encoding.BlobSidecar = &.{},
     v: u64 = 0,
-    r: [32]u8 = [_]u8{0} ** 32,
-    s: [32]u8 = [_]u8{0} ** 32,
+    r: [32]u8 = @as([32]u8, @splat(0)),
+    s: [32]u8 = @as([32]u8, @splat(0)),
 };
 
 const SenderNonceKey = struct {
@@ -91,7 +91,7 @@ pub const TransactionPool = struct {
     pub fn init(allocator: std.mem.Allocator) TransactionPool {
         return .{
             .allocator = allocator,
-            .transactions = .{},
+            .transactions = .empty,
             .base_nonces = .{},
             .sender_nonce_index = .{},
             .hash_index = .{},
@@ -821,6 +821,7 @@ fn sameAddress(a: primitives.Address, b: primitives.Address) bool {
 }
 
 const testing = std.testing;
+const byte_input = @import("fuzz/byte_input.zig");
 
 fn testTx(sender: primitives.Address, nonce: u64, hash_byte: u8, max_fee: u256, max_priority: u256) PooledTransaction {
     return .{
@@ -829,7 +830,7 @@ fn testTx(sender: primitives.Address, nonce: u64, hash_byte: u8, max_fee: u256, 
         .gas_limit = 21000,
         .max_fee_per_gas = max_fee,
         .max_priority_fee_per_gas = max_priority,
-        .hash = [_]u8{hash_byte} ** 32,
+        .hash = @as([32]u8, @splat(hash_byte)),
     };
 }
 
@@ -840,7 +841,7 @@ test "txpool getReady orders pending txs by ascending nonce per sender" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
 
     // Submit nonce=1 first (queued), then nonce=0. Both become pending once nonce=0
     // exists, and storage order is [nonce1, nonce0].
@@ -860,8 +861,8 @@ test "txpool getReady groups multiple senders each in nonce order" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const a = primitives.Address{ .bytes = [_]u8{0x0a} ++ [_]u8{0} ** 19 };
-    const b = primitives.Address{ .bytes = [_]u8{0x0b} ++ [_]u8{0} ** 19 };
+    const a = primitives.Address{ .bytes = [_]u8{0x0a} ++ @as([19]u8, @splat(0)) };
+    const b = primitives.Address{ .bytes = [_]u8{0x0b} ++ @as([19]u8, @splat(0)) };
 
     // Interleaved, out-of-nonce submission across two senders.
     try pool.add(allocator, testTx(a, 1, 0xa1, 100, 1));
@@ -897,7 +898,7 @@ test "txpool replacement requires bump on both fee cap and priority fee" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x07} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x07} ++ @as([19]u8, @splat(0)) };
     try pool.add(allocator, testTx(sender, 0, 0x01, 100, 50));
 
     // Cap nudged up by 1 wei but tip slashed to 1: must be rejected.
@@ -918,7 +919,7 @@ test "txpool replacement of blob tx requires blob fee bump" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x08} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x08} ++ @as([19]u8, @splat(0)) };
     var blob_tx = testTx(sender, 0, 0x01, 100, 50);
     blob_tx.max_fee_per_blob_gas = 100;
     try pool.add(allocator, blob_tx);
@@ -945,7 +946,7 @@ test "txpool replacement requires a 10% bump, not a 1 wei nudge" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x09} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x09} ++ @as([19]u8, @splat(0)) };
     try pool.add(allocator, testTx(sender, 0, 0x01, 1000, 1000));
     try testing.expectError(error.ReplacementUnderpriced, pool.add(allocator, testTx(sender, 0, 0x02, 1001, 1001)));
     try testing.expectError(error.ReplacementUnderpriced, pool.add(allocator, testTx(sender, 0, 0x03, 1099, 1099)));
@@ -963,7 +964,7 @@ test "txpool rejects replacing a blob tx with a non-blob tx and the reverse" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x0c} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x0c} ++ @as([19]u8, @splat(0)) };
     var blob_tx = testTx(sender, 0, 0x01, 100, 50);
     blob_tx.receipt_type = .eip4844;
     blob_tx.max_fee_per_blob_gas = 100;
@@ -982,7 +983,7 @@ test "txpool enforces the per-sender limit and the nonce gap" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x0d} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x0d} ++ @as([19]u8, @splat(0)) };
     try pool.setNonce(sender, 10);
     try testing.expectError(error.NonceGapTooLarge, pool.add(allocator, testTxWithHash(sender, 10 + MAX_NONCE_GAP + 1, 9999)));
     try pool.add(allocator, testTxWithHash(sender, 10 + MAX_NONCE_GAP, 9998));
@@ -1044,33 +1045,33 @@ test "txpool removeMined evicts stale lower-nonce entries" {
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x0e} ++ [_]u8{0} ** 19 };
-    const other = primitives.Address{ .bytes = [_]u8{0x0f} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x0e} ++ @as([19]u8, @splat(0)) };
+    const other = primitives.Address{ .bytes = [_]u8{0x0f} ++ @as([19]u8, @splat(0)) };
     try pool.add(allocator, testTx(sender, 0, 0xa0, 100, 1));
     try pool.add(allocator, testTx(sender, 1, 0xa1, 100, 1));
     try pool.add(allocator, testTx(sender, 2, 0xa2, 100, 1));
     try pool.add(allocator, testTx(other, 0, 0xb0, 100, 1));
 
     // Mining nonce 1 moves the base nonce to 2, so nonce 0 can never execute.
-    pool.removeMined(&.{[_]u8{0xa1} ** 32});
+    pool.removeMined(&.{@as([32]u8, @splat(0xa1))});
 
     try testing.expectEqual(@as(usize, 2), pool.items().len);
     try testing.expectEqual(@as(usize, 2), pool.pendingCount());
-    try testing.expect(!pool.removeByHash([_]u8{0xa0} ** 32));
-    try testing.expect(pool.removeByHash([_]u8{0xa2} ** 32));
-    try testing.expect(pool.removeByHash([_]u8{0xb0} ** 32));
+    try testing.expect(!pool.removeByHash(@as([32]u8, @splat(0xa0))));
+    try testing.expect(pool.removeByHash(@as([32]u8, @splat(0xa2))));
+    try testing.expect(pool.removeByHash(@as([32]u8, @splat(0xb0))));
     try testing.expectEqual(@as(usize, 0), pool.items().len);
 }
 
 fn testSender(id: u64) primitives.Address {
-    var bytes = [_]u8{0} ** 20;
+    var bytes = @as([20]u8, @splat(0));
     std.mem.writeInt(u64, bytes[12..20], id, .big);
     bytes[0] = 0xf0;
     return .{ .bytes = bytes };
 }
 
 fn testTxWithHash(sender: primitives.Address, nonce: u64, id: u64) PooledTransaction {
-    var hash = [_]u8{0} ** 32;
+    var hash = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, hash[24..32], id, .big);
     hash[0] = 0x77;
     return .{
@@ -1088,7 +1089,7 @@ test "txpool readyRange matches statusOf for pending, queued, and stale nonces" 
     var pool = TransactionPool.init(allocator);
     defer pool.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x1a} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x1a} ++ @as([19]u8, @splat(0)) };
     try pool.setNonce(sender, 2);
     for ([_]u64{ 1, 2, 3, 5 }) |nonce| {
         try pool.add(allocator, testTxWithHash(sender, nonce, nonce));
@@ -1101,7 +1102,7 @@ test "txpool readyRange matches statusOf for pending, queued, and stale nonces" 
         try testing.expectEqual(pool.statusOf(sender, nonce) == .pending, range.contains(nonce));
     }
 
-    const unknown = primitives.Address{ .bytes = [_]u8{0x1b} ++ [_]u8{0} ** 19 };
+    const unknown = primitives.Address{ .bytes = [_]u8{0x1b} ++ @as([19]u8, @splat(0)) };
     try testing.expectEqual(@as(u64, 0), pool.readyRange(unknown).count);
 }
 
@@ -1298,11 +1299,11 @@ test "txpool allows blob-to-cells proof upgrade and forbids cells-to-blob downgr
     defer pool.deinit();
 
     const sender = testSender(104);
-    const vh = [_]u8{0x01} ++ [_]u8{0xaa} ** 31;
+    const vh = [_]u8{0x01} ++ @as([31]u8, @splat(0xaa));
     var sidecar = tx_encoding.BlobSidecar{
-        .blob = [_]u8{0} ** primitives.Blob.BYTES_PER_BLOB,
-        .commitment = [_]u8{0x11} ** tx_encoding.BYTES_PER_COMMITMENT,
-        .proofs = .{ .blob = [_]u8{0x22} ** tx_encoding.BYTES_PER_PROOF },
+        .blob = @as([primitives.Blob.BYTES_PER_BLOB]u8, @splat(0)),
+        .commitment = @as([tx_encoding.BYTES_PER_COMMITMENT]u8, @splat(0x11)),
+        .proofs = .{ .blob = @as([tx_encoding.BYTES_PER_PROOF]u8, @splat(0x22)) },
     };
 
     var blob_tx = testTx(sender, 0, 0x55, 100, 10);
@@ -1314,13 +1315,13 @@ test "txpool allows blob-to-cells proof upgrade and forbids cells-to-blob downgr
     try testing.expect(pool.findBlobSidecarByVersionedHash(vh).?.proofs == .blob);
 
     // Upgrade .blob -> .cells succeeds.
-    sidecar.proofs = .{ .cells = [_][tx_encoding.BYTES_PER_PROOF]u8{[_]u8{0x33} ** tx_encoding.BYTES_PER_PROOF} ** tx_encoding.CELLS_PER_EXT_BLOB };
+    sidecar.proofs = .{ .cells = @as([tx_encoding.CELLS_PER_EXT_BLOB][tx_encoding.BYTES_PER_PROOF]u8, @splat(@as([tx_encoding.BYTES_PER_PROOF]u8, @splat(0x33)))) };
     blob_tx.blob_sidecars = (&sidecar)[0..1];
     try pool.add(allocator, blob_tx);
     try testing.expect(pool.findBlobSidecarByVersionedHash(vh).?.proofs == .cells);
 
     // Downgrade .cells -> .blob is rejected and preserves cell proofs.
-    sidecar.proofs = .{ .blob = [_]u8{0x22} ** tx_encoding.BYTES_PER_PROOF };
+    sidecar.proofs = .{ .blob = @as([tx_encoding.BYTES_PER_PROOF]u8, @splat(0x22)) };
     blob_tx.blob_sidecars = (&sidecar)[0..1];
     try testing.expectError(error.ReplacementUnderpriced, pool.add(allocator, blob_tx));
     try testing.expect(pool.findBlobSidecarByVersionedHash(vh).?.proofs == .cells);
@@ -1341,9 +1342,9 @@ test "txpool resets duplicate_hash_count when duplicates are removed" {
     try pool.add(allocator, testTx(b, 0, 0x77, 100, 10));
     try testing.expectEqual(@as(usize, 1), pool.duplicate_hash_count);
 
-    try testing.expect(pool.removeByHash([_]u8{0x77} ** 32));
+    try testing.expect(pool.removeByHash(@as([32]u8, @splat(0x77))));
     try testing.expectEqual(@as(usize, 0), pool.duplicate_hash_count);
-    try testing.expect(pool.removeByHash([_]u8{0x77} ** 32));
+    try testing.expect(pool.removeByHash(@as([32]u8, @splat(0x77))));
     try testing.expectEqual(@as(usize, 0), pool.duplicate_hash_count);
     try testing.expectEqual(@as(usize, 0), pool.items().len);
 }
@@ -1394,7 +1395,7 @@ test "child fee history: heap agrees with a scan of executable sender heads" {
         // Independent model: scan insertion order to break ties. Compare
         // prices after burning the base fee, without using heap operations.
         for ([_]u256{ 0, 1, 7, 8, 15, 16 }) |base| {
-            var next = [_]u64{0} ** senders;
+            var next = @as([senders]u64, @splat(0));
             const ready = try pool.getReadyAtBaseFee(allocator, base);
             defer allocator.free(ready);
             try testing.expectEqual(insertion.len, ready.len);
@@ -1423,7 +1424,7 @@ test "child fee history: heap agrees with a scan of executable sender heads" {
 fn checkChildTip(_: void, input: []const u8) !void {
     // Interleave little-endian bytes so even a three-byte seed selects
     // base, cap and priority independently. Widen before adding the tip.
-    var words = [_][32]u8{[_]u8{0} ** 32} ** 3;
+    var words = @as([3][32]u8, @splat(@as([32]u8, @splat(0))));
     for (input[0..@min(input.len, 96)], 0..) |byte, i| words[i % 3][i / 3] = byte;
     const base = std.mem.readInt(u256, &words[0], .little);
     const cap = std.mem.readInt(u256, &words[1], .little);
@@ -1434,11 +1435,11 @@ fn checkChildTip(_: void, input: []const u8) !void {
 }
 
 test "child fee history: fuzz effective tip against widened execution price" {
-    try testing.fuzz({}, checkChildTip, .{ .corpus = &.{
+    try byte_input.fuzz({}, checkChildTip, .{ .corpus = &.{
         "\x64\x65\x64",
         "\x64\x78\x0a",
         "\x65\x64\x01",
-        "\xff" ** 96,
-        "\xfe\xff\xff" ++ "\xff" ** 93,
+        (&@as([96]u8, @splat("\xff"[0]))),
+        "\xfe\xff\xff" ++ (&@as([93]u8, @splat("\xff"[0]))),
     } });
 }

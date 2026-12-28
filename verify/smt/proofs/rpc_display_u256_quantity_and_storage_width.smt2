@@ -10,7 +10,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:5002 (hexU256)
+;; --- src/rpc/dispatch_wiring.zig:5004 (hexU256)
 ;;   | fn hexU256(allocator: std.mem.Allocator, n: u256) !std.json.Value {
 ;;   |     var buf: [66]u8 = undefined;
 ;;   |     buf[0] = '0';
@@ -30,7 +30,7 @@
 ;;   |     }
 ;;   |     return .{ .string = try allocator.dupe(u8, buf[0 .. 2 + digits]) };
 ;;   | }
-;; --- src/rpc/dispatch_wiring.zig:5022 (dataHexU256)
+;; --- src/rpc/dispatch_wiring.zig:5024 (dataHexU256)
 ;;   | fn dataHexU256(allocator: std.mem.Allocator, n: u256) !std.json.Value {
 ;;   |     const buf = try allocator.alloc(u8, 66);
 ;;   |     buf[0] = '0';

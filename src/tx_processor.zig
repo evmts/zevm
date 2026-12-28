@@ -476,7 +476,7 @@ fn allocateEventLogs(
 }
 
 pub fn computeLogsBloom(logs: []const primitives.EventLog.EventLog) [256]u8 {
-    var bloom: [256]u8 = [_]u8{0} ** 256;
+    var bloom: [256]u8 = @as([256]u8, @splat(0));
     for (logs) |event_log| {
         addBloomValue(&bloom, event_log.address.bytes[0..]);
         for (event_log.topics) |topic| {
@@ -557,6 +557,7 @@ pub fn processTransactionWithOptions(
     if (adapter) |a| a.clearHostError();
 
     const hardfork = options.hardfork_override orelse resolveHardfork(block_ctx);
+    if (adapter) |a| a.empty_accounts_exist = hardfork.isBefore(.SPURIOUS_DRAGON);
     if (!options.skip_transaction_gas_limit_validation) try validateTransactionGasLimit(tx.gas_limit, hardfork);
     // Only caller-supplied overrides reach the EVM, plus the Hardhat
     // console.log sink when the host adapter carries the node buffer. An
@@ -1165,9 +1166,9 @@ fn deleteTouchedEmptyAccount(
     // Without a fork backend the caches are the state. With one, only the
     // host adapter knows how to tombstone a remote account.
     if (journal.fork_backend != null) return;
-    _ = journal.account_cache.delete(address);
-    _ = journal.contract_cache.delete(address);
-    journal.storage_cache.deleteAccount(address);
+    _ = journal.account_cache.delete(address) catch |err| return stateError(err);
+    _ = journal.contract_cache.delete(address) catch |err| return stateError(err);
+    journal.storage_cache.deleteAccount(address) catch |err| return stateError(err);
 }
 
 fn isValidDelegationCode(code: []const u8) bool {

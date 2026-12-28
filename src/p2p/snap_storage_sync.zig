@@ -1,5 +1,6 @@
 //! Parallel contract storage & bytecode downloader for `snap/1` streaming sync.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const kv_mod = @import("../platform/kv.zig");
 const flat_keys = @import("../flat/keys.zig");
 const flat_codec = @import("../flat/codec.zig");
@@ -8,8 +9,8 @@ const snap_trie = @import("snap_trie.zig");
 const snap_tasks = @import("snap_tasks.zig");
 const stream_client = @import("snap_stream_client.zig");
 
-const zero_hash = [_]u8{0} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0));
+const max_hash = @as([32]u8, @splat(0xff));
 
 const ContractTask = struct { account_hash: [32]u8, storage_root: [32]u8 };
 const StorageContinuation = struct { task: ContractTask, next_slot: [32]u8 };
@@ -34,8 +35,8 @@ pub fn downloadStorageAndCode(syncer: anytype) !void {
             };
         }
     };
-    var errs = [_]?anyerror{null} ** 16;
-    var threads = [_]?std.Thread{null} ** 16;
+    var errs = @as([16]?anyerror, @splat(null));
+    var threads = @as([16]?std.Thread, @splat(null));
     for (0..16) |i| {
         const sid: u8 = @intCast(i);
         threads[i] = std.Thread.spawn(.{}, Worker.run, .{ syncer, sid, &errs[i] }) catch null;
@@ -59,11 +60,11 @@ fn downloadStorageShard(syncer: anytype, shard_id: ?u8, start_key: [32]u8, limit
         }
     }
     var has_more = true;
-    var code_scratch = std.ArrayList(u8){};
+    var code_scratch: std.ArrayList(u8) = .empty;
     defer code_scratch.deinit(syncer.allocator);
-    var storage_tasks = std.ArrayListUnmanaged(ContractTask).empty;
+    var storage_tasks = std.ArrayList(ContractTask).empty;
     defer storage_tasks.deinit(syncer.allocator);
-    var code_hashes = std.ArrayListUnmanaged([32]u8).empty;
+    var code_hashes = std.ArrayList([32]u8).empty;
     defer code_hashes.deinit(syncer.allocator);
 
     while (has_more and !syncer.isStopped()) {
@@ -105,8 +106,8 @@ fn collectScanWindow(
     scan_start: [32]u8,
     limit_key: [32]u8,
     code_scratch: *std.ArrayList(u8),
-    code_hashes: *std.ArrayListUnmanaged([32]u8),
-    storage_tasks: *std.ArrayListUnmanaged(ContractTask),
+    code_hashes: *std.ArrayList([32]u8),
+    storage_tasks: *std.ArrayList(ContractTask),
     has_more: *bool,
 ) !?[32]u8 {
     const it = try syncer.host.node.kv.iterate(syncer.allocator, .accounts, &scan_start);
@@ -149,7 +150,7 @@ fn fetchCodeList(syncer: anytype, hashes: []const [32]u8) !void {
             hashes[pos..end],
             syncer.options.response_bytes,
         )) orelse {
-            std.Thread.sleep(250 * std.time.ns_per_ms);
+            native_io.sleep(250 * std.time.ns_per_ms);
             continue;
         };
         defer reply.deinit(syncer.allocator);
@@ -179,7 +180,7 @@ fn fetchStorageTasks(syncer: anytype, tasks: []const ContractTask) !void {
             null,
             syncer.options.response_bytes,
         )) orelse {
-            std.Thread.sleep(250 * std.time.ns_per_ms);
+            native_io.sleep(250 * std.time.ns_per_ms);
             continue;
         };
         defer res.ranges.deinit(syncer.allocator);
@@ -225,7 +226,7 @@ fn applyStorageReply(
     const slot_lists = res.ranges.slots;
     const n = @min(tasks.len, slot_lists.len);
     var cont: ?StorageContinuation = null;
-    var all_ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var all_ops = std.ArrayList(kv_mod.Op).empty;
     var total_slots_written: usize = 0;
     for (0..n) |i| {
         var task = tasks[i];
@@ -306,7 +307,7 @@ fn drainSingleContractStorage(syncer: anytype, initial_task: ContractTask, start
             origin,
             syncer.options.response_bytes,
         )) orelse {
-            std.Thread.sleep(250 * std.time.ns_per_ms);
+            native_io.sleep(250 * std.time.ns_per_ms);
             continue;
         };
         defer res.ranges.deinit(syncer.allocator);
@@ -366,7 +367,7 @@ test "history: snap slot values preserve the inner RLP scalar at every byte widt
 test "history: snap replies refresh stale roots before penalties and batch verified writes" {
     const messages = @import("snap_messages.zig");
     const t = std.testing;
-    const pivot = [_]u8{0x71} ** 32;
+    const pivot = @as([32]u8, @splat(0x71));
     const peer = 17;
     const Client = struct {
         fresh: ?[32]u8,
@@ -397,7 +398,7 @@ test "history: snap replies refresh stale roots before penalties and batch verif
     const State = enum { current, stale, missing, unchanged, still_invalid };
     var prng = std.Random.DefaultPrng.init(0xa5bf1a4);
     for (0..160) |i| {
-        const state: State = @enumFromInt(i % 5);
+        const state: State = @fromBackingInt(@intCast(i % 5));
         var mem = kv_mod.MemKv.init(t.allocator);
         defer mem.deinit();
         const kv = mem.backend();

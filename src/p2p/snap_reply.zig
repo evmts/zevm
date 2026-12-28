@@ -12,8 +12,8 @@ const snap_account = @import("snap_account.zig");
 pub const max_response_bytes: u64 = 512 * 1024;
 pub const max_trie_nodes: usize = 1024;
 
-const zero_hash = [_]u8{0x00} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0x00));
+const max_hash = @as([32]u8, @splat(0xff));
 
 fn budgetOf(requested: u64) u64 {
     return @min(requested, max_response_bytes);
@@ -26,7 +26,7 @@ fn boundaryProof(
     origin: [32]u8,
     last: ?[32]u8,
 ) ![]const []const u8 {
-    var proof = std.ArrayListUnmanaged([]const u8).empty;
+    var proof = std.ArrayList([]const u8).empty;
     try snap_trie.prove(arena, leaves, origin, &proof);
     if (last) |key| try snap_trie.prove(arena, leaves, key, &proof);
     return proof.items;
@@ -44,7 +44,7 @@ pub fn accountRange(
         return (snap_messages.AccountRange{ .request_id = req.request_id, .accounts = &.{}, .proof = &.{} })
             .encode(allocator);
     const leaves = snapshot.accounts.slice();
-    var entries = std.ArrayListUnmanaged(snap_messages.AccountEntry).empty;
+    var entries = std.ArrayList(snap_messages.AccountEntry).empty;
     var size: u64 = 0;
     var index = snapshot.accounts.lowerBound(req.origin);
     while (index < leaves.len and size < budgetOf(req.response_bytes)) : (index += 1) {
@@ -72,7 +72,7 @@ pub fn storageRanges(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var lists = std.ArrayListUnmanaged([]const snap_messages.SlotEntry).empty;
+    var lists = std.ArrayList([]const snap_messages.SlotEntry).empty;
     var proof: []const []const u8 = &.{};
     var size: u64 = 0;
     const budget = budgetOf(req.response_bytes);
@@ -84,7 +84,7 @@ pub fn storageRanges(
         // Origin and limit apply to the first account only.
         const origin = if (position == 0) req.origin orelse zero_hash else zero_hash;
         const limit = if (position == 0) req.limit orelse max_hash else max_hash;
-        var slots = std.ArrayListUnmanaged(snap_messages.SlotEntry).empty;
+        var slots = std.ArrayList(snap_messages.SlotEntry).empty;
         var index = lowerBound(leaves, origin);
         while (index < leaves.len and size < budget) {
             const leaf = leaves[index];
@@ -121,7 +121,7 @@ pub fn byteCodes(
     stores: []const *const snap_store.Store,
     req: snap_messages.GetByteCodes,
 ) ![]u8 {
-    var codes = std.ArrayListUnmanaged([]const u8).empty;
+    var codes = std.ArrayList([]const u8).empty;
     defer codes.deinit(allocator);
     var size: u64 = 0;
     for (req.hashes) |hash| {
@@ -155,7 +155,7 @@ pub fn trieNodes(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var nodes = std.ArrayListUnmanaged([]const u8).empty;
+    var nodes = std.ArrayList([]const u8).empty;
     var size: u64 = 0;
     const budget = budgetOf(req.response_bytes);
     const path_sets = if (store != null) req.paths else &.{};

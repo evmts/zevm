@@ -35,7 +35,7 @@ fn blockKey(number: u64, hash: [32]u8) BlockKey {
 pub fn saveHead(rt: *runtime_mod.NodeRuntime) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
-    var record = std.ArrayList(u8){};
+    var record = std.ArrayList(u8).empty;
     defer record.deinit(rt.allocator);
     try record.appendSlice(rt.allocator, &host.node.head_hash);
     try encode(rt.allocator, &record, &rt.state);
@@ -66,7 +66,7 @@ pub fn discardHead(rt: *runtime_mod.NodeRuntime) void {
 pub fn restoreHead(rt: *runtime_mod.NodeRuntime) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
-    var record = std.ArrayList(u8){};
+    var record = std.ArrayList(u8).empty;
     defer record.deinit(rt.allocator);
     if (!try host.node.flat.kv.get(.meta, head_key, &record, rt.allocator)) return;
     rt.flat_override_record = true;
@@ -81,7 +81,7 @@ pub fn restoreHead(rt: *runtime_mod.NodeRuntime) !void {
 pub fn saveBlock(rt: *runtime_mod.NodeRuntime, number: u64, hash: [32]u8, overlay: *state_manager.StateManager) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
-    var record = std.ArrayList(u8){};
+    var record = std.ArrayList(u8).empty;
     defer record.deinit(rt.allocator);
     try encode(rt.allocator, &record, overlay);
     const kv = host.node.flat.kv;
@@ -98,7 +98,7 @@ pub fn saveBlock(rt: *runtime_mod.NodeRuntime, number: u64, hash: [32]u8, overla
 pub fn applyBlock(rt: *runtime_mod.NodeRuntime, number: u64, hash: [32]u8, parent: *state_manager.StateManager) !void {
     if (comptime !enabled) return;
     const host = rt.full orelse return;
-    var record = std.ArrayList(u8){};
+    var record = std.ArrayList(u8).empty;
     defer record.deinit(rt.allocator);
     const key = blockKey(number, hash);
     if (!try host.node.flat.kv.get(.meta, &key, &record, rt.allocator)) return;
@@ -108,8 +108,15 @@ pub fn applyBlock(rt: *runtime_mod.NodeRuntime, number: u64, hash: [32]u8, paren
 // A record is a list of tagged entries in the order `apply` replays them.
 const Tag = enum(u8) { deleted, cleared, account, code, slot };
 
+/// Appends the overrides in `state` to `out`.
 fn encode(allocator: std.mem.Allocator, out: *std.ArrayList(u8), state: *state_manager.StateManager) !void {
-    const writer = out.writer(allocator);
+    var buffer = std.Io.Writer.Allocating.fromArrayList(allocator, out);
+    defer out.* = buffer.toArrayList();
+    // Growing the buffer is the only write that can fail.
+    writeOverrides(&buffer.writer, state) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+}
+
+fn writeOverrides(writer: *std.Io.Writer, state: *state_manager.StateManager) !void {
     var deleted = state.deletedAccounts();
     while (deleted.next()) |address| try writeEntry(writer, .deleted, address.*);
     var cleared = state.clearedStorageAccounts();
@@ -136,15 +143,15 @@ fn encode(allocator: std.mem.Allocator, out: *std.ArrayList(u8), state: *state_m
     }
 }
 
-fn writeEntry(writer: anytype, tag: Tag, address: Address) !void {
-    try writer.writeByte(@intFromEnum(tag));
+fn writeEntry(writer: *std.Io.Writer, tag: Tag, address: Address) !void {
+    try writer.writeByte(@backingInt(tag));
     try writer.writeAll(&address.bytes);
 }
 
 fn apply(record: []const u8, state: *state_manager.StateManager) !void {
     var rest = record;
     while (rest.len > 0) {
-        const tag = std.meta.intToEnum(Tag, (try take(&rest, 1))[0]) catch return error.CorruptDataDir;
+        const tag = std.enums.fromInt(Tag, (try take(&rest, 1))[0]) orelse return error.CorruptDataDir;
         const address = Address{ .bytes = (try take(&rest, 20))[0..20].* };
         switch (tag) {
             .deleted => try state.deleteAccount(address),

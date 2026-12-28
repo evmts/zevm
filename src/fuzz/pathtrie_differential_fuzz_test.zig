@@ -7,6 +7,7 @@
 //! deletions, inline-node collapses, permutations, EIP-1186 proofs, and parallel
 //! storage trie updates.
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const pathtrie = @import("../pathtrie/root.zig");
 const snap_trie = @import("../p2p/snap_trie.zig");
 const executor_mod = @import("../platform/executor.zig");
@@ -16,7 +17,7 @@ const max_keys = 16;
 fn buildHashedKey(tag: u8) [32]u8 {
     // Use nibble-colliding keys (shared prefixes!) to stress branch splits,
     // extension collapses, and inline RLP (<32 byte) nodes heavily.
-    var out = [_]u8{0} ** 32;
+    var out = @as([32]u8, @splat(0));
     out[0] = (tag & 0x03) << 4 | ((tag >> 2) & 0x03);
     out[1] = (tag >> 4) & 0x0f;
     out[31] = tag;
@@ -60,7 +61,7 @@ pub fn runPathKeyInjectivity(_: std.mem.Allocator, input: []const u8) !void {
     try std.testing.expectEqual(same_nibs, same_key);
 
     // Nibbles.fromHash round-trip length and range [0..15].
-    var h = [_]u8{0} ** 32;
+    var h = @as([32]u8, @splat(0));
     for (&h, 0..) |*dst, i| dst.* = input[i % input.len];
     const nh = pathtrie.Nibbles.fromHash(h);
     try std.testing.expectEqual(@as(u8, 64), nh.len);
@@ -339,7 +340,7 @@ pub fn runCollapseToEmpty(allocator: std.mem.Allocator, input: []const u8) !void
 // ---------------------------------------------------------------------------
 
 test "fuzz: PathTrie path_key encodePath/encodeStoragePath injectivity and nibble round-trip" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runPathKeyInjectivity(std.testing.allocator, input);
         }
@@ -347,7 +348,7 @@ test "fuzz: PathTrie path_key encodePath/encodeStoragePath injectivity and nibbl
 }
 
 test "fuzz: PathTrie node_codec encode/decode round-trip and adversarial RLP rejection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runNodeCodec(std.testing.allocator, input);
         }
@@ -355,7 +356,7 @@ test "fuzz: PathTrie node_codec encode/decode round-trip and adversarial RLP rej
 }
 
 test "fuzz: PathTrie applyMutations matches canonical Voltaire TrieHash across inserts, updates, deletes" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runDifferentialOracle(std.testing.allocator, input);
         }
@@ -363,7 +364,7 @@ test "fuzz: PathTrie applyMutations matches canonical Voltaire TrieHash across i
 }
 
 test "fuzz: PathTrie root is strictly order-independent across arbitrary key permutations" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runOrderIndependence(std.testing.allocator, input);
         }
@@ -371,7 +372,7 @@ test "fuzz: PathTrie root is strictly order-independent across arbitrary key per
 }
 
 test "fuzz: PathTrie provePath and verifyProof agree on inclusion, exclusion, and tamper rejection" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runProofInclusionExclusionTamper(std.testing.allocator, input);
         }
@@ -379,7 +380,7 @@ test "fuzz: PathTrie provePath and verifyProof agree on inclusion, exclusion, an
 }
 
 test "fuzz: PathTrie parallel updateStorageTries matches sequential applyMutations" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runParallelStorageTries(std.testing.allocator, input);
         }
@@ -387,7 +388,7 @@ test "fuzz: PathTrie parallel updateStorageTries matches sequential applyMutatio
 }
 
 test "fuzz: PathTrie incremental multi-batch collapse and full-delete back to empty_trie_root" {
-    try std.testing.fuzz({}, struct {
+    try byte_input.fuzz({}, struct {
         fn f(_: void, input: []const u8) !void {
             try runCollapseToEmpty(std.testing.allocator, input);
         }

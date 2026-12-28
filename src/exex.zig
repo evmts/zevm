@@ -26,6 +26,7 @@
 //! fails to compile if the runtime enum gains a tag this module lacks.
 
 const std = @import("std");
+const native_io = @import("platform/native/io.zig");
 
 /// Default per-subscriber ring buffer capacity.
 pub const DEFAULT_EVENT_CAPACITY: usize = 256;
@@ -318,25 +319,25 @@ fn SliceElement(comptime T: type) type {
 }
 
 fn clonePayload(comptime T: type, allocator: std.mem.Allocator, source: T) std.mem.Allocator.Error!T {
-    const fields = @typeInfo(T).@"struct".fields;
+    const fields = @typeInfo(T).@"struct";
     var copy = source;
     // Clear every owned slice first so the errdefer only frees what this
     // function allocated. A zero-length slice is a no-op for
     // `Allocator.free`.
-    inline for (fields) |field| {
-        switch (comptime fieldKind(field.type)) {
+    inline for (fields.field_names, fields.field_types) |field_name, field_type| {
+        switch (comptime fieldKind(field_type)) {
             .plain => {},
-            .slice => @field(copy, field.name).len = 0,
-            .optional_slice => @field(copy, field.name) = null,
+            .slice => @field(copy, field_name).len = 0,
+            .optional_slice => @field(copy, field_name) = null,
         }
     }
     errdefer deinitPayload(T, allocator, &copy);
-    inline for (fields) |field| {
-        switch (comptime fieldKind(field.type)) {
+    inline for (fields.field_names, fields.field_types) |field_name, field_type| {
+        switch (comptime fieldKind(field_type)) {
             .plain => {},
-            .slice => @field(copy, field.name) = try allocator.dupe(SliceElement(field.type), @field(source, field.name)),
-            .optional_slice => if (@field(source, field.name)) |slice| {
-                @field(copy, field.name) = try allocator.dupe(SliceElement(field.type), slice);
+            .slice => @field(copy, field_name) = try allocator.dupe(SliceElement(field_type), @field(source, field_name)),
+            .optional_slice => if (@field(source, field_name)) |slice| {
+                @field(copy, field_name) = try allocator.dupe(SliceElement(field_type), slice);
             },
         }
     }
@@ -344,11 +345,12 @@ fn clonePayload(comptime T: type, allocator: std.mem.Allocator, source: T) std.m
 }
 
 fn deinitPayload(comptime T: type, allocator: std.mem.Allocator, payload: *T) void {
-    inline for (@typeInfo(T).@"struct".fields) |field| {
-        switch (comptime fieldKind(field.type)) {
+    const fields = @typeInfo(T).@"struct";
+    inline for (fields.field_names, fields.field_types) |field_name, field_type| {
+        switch (comptime fieldKind(field_type)) {
             .plain => {},
-            .slice => allocator.free(@field(payload.*, field.name)),
-            .optional_slice => if (@field(payload.*, field.name)) |slice| allocator.free(slice),
+            .slice => allocator.free(@field(payload.*, field_name)),
+            .optional_slice => if (@field(payload.*, field_name)) |slice| allocator.free(slice),
         }
     }
 }
@@ -362,8 +364,8 @@ fn deinitPayload(comptime T: type, allocator: std.mem.Allocator, payload: *T) vo
 /// producer never blocks.
 pub const EventIterator = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
-    condition: std.Thread.Condition = .{},
+    mutex: native_io.Mutex = .{},
+    condition: native_io.Condition = .{},
     buffer: []Event,
     head: usize = 0,
     len: usize = 0,
@@ -507,7 +509,7 @@ pub const EventIterator = struct {
 /// subscribers and frees them in `deinit`.
 pub const EventHub = struct {
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     subscribers: std.ArrayList(*EventIterator) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) EventHub {
@@ -591,20 +593,20 @@ pub const EventHub = struct {
 pub fn NodeWith(comptime RuntimeType: type, comptime Extensions: anytype) type {
     comptime validateRuntime(RuntimeType);
     comptime validateExtensions(RuntimeType, Extensions);
-    const extension_fields = @typeInfo(@TypeOf(Extensions)).@"struct".fields;
+    const extension_fields = @typeInfo(@TypeOf(Extensions)).@"struct".field_names;
 
     return struct {
         const Self = @This();
 
         pub const Runtime = RuntimeType;
-        pub const Config = @typeInfo(@TypeOf(RuntimeType.init)).@"fn".params[1].type.?;
+        pub const Config = @typeInfo(@TypeOf(RuntimeType.init)).@"fn".param_types[1].?;
         pub const extension_count: usize = extension_fields.len;
         pub const has_extensions: bool = extension_count > 0;
 
         runtime: RuntimeType,
         hub: if (has_extensions) EventHub else void = if (has_extensions) undefined else {},
         iterators: if (has_extensions) [extension_count]*EventIterator else void = if (has_extensions) undefined else {},
-        threads: if (has_extensions) [extension_count]?std.Thread else void = if (has_extensions) [_]?std.Thread{null} ** extension_count else {},
+        threads: if (has_extensions) [extension_count]?std.Thread else void = if (has_extensions) @as([extension_count]?std.Thread, @splat(null)) else {},
         started: if (has_extensions) bool else void = if (has_extensions) false else {},
 
         /// Initializes the runtime in place and, with extensions, subscribes
@@ -630,8 +632,8 @@ pub fn NodeWith(comptime RuntimeType: type, comptime Extensions: anytype) type {
             if (comptime has_extensions) {
                 if (self.started) return error.ExtensionsAlreadyStarted;
                 self.started = true;
-                inline for (extension_fields, 0..) |field, index| {
-                    const Ext = @field(Extensions, field.name);
+                inline for (extension_fields, 0..) |field_name, index| {
+                    const Ext = @field(Extensions, field_name);
                     const iterator = self.iterators[index];
                     self.threads[index] = std.Thread.spawn(.{}, ExtensionThread(Ext).main, .{ &self.runtime, iterator }) catch |err| {
                         for (self.iterators[index..]) |unstarted| unstarted.detach();
@@ -689,7 +691,7 @@ fn validateRuntime(comptime RuntimeType: type) void {
     if (!@hasDecl(RuntimeType, "init")) @compileError(@typeName(RuntimeType) ++ " must declare init(allocator, config) !Self");
     if (!@hasDecl(RuntimeType, "deinit")) @compileError(@typeName(RuntimeType) ++ " must declare deinit(*Self) void");
     const init_info = @typeInfo(@TypeOf(RuntimeType.init));
-    if (init_info != .@"fn" or init_info.@"fn".params.len != 2) {
+    if (init_info != .@"fn" or init_info.@"fn".param_types.len != 2) {
         @compileError(@typeName(RuntimeType) ++ ".init must take (allocator, config)");
     }
     if (@hasField(RuntimeType, "event_hub")) {
@@ -702,17 +704,17 @@ fn validateRuntime(comptime RuntimeType: type) void {
 fn validateExtensions(comptime RuntimeType: type, comptime Extensions: anytype) void {
     const info = @typeInfo(@TypeOf(Extensions));
     if (info != .@"struct") @compileError("NodeWith extensions must be a tuple of types, e.g. .{ MyExtension }");
-    inline for (info.@"struct".fields) |field| {
-        const Ext = @field(Extensions, field.name);
-        if (@TypeOf(Ext) != type) @compileError("NodeWith extension '" ++ field.name ++ "' is not a type");
+    inline for (info.@"struct".field_names) |field_name| {
+        const Ext = @field(Extensions, field_name);
+        if (@TypeOf(Ext) != type) @compileError("NodeWith extension '" ++ field_name ++ "' is not a type");
         const name = @typeName(Ext);
         if (!@hasDecl(Ext, "run")) @compileError(name ++ " must declare pub fn run(*" ++ @typeName(RuntimeType) ++ ", *EventIterator) !void");
         const run_info = @typeInfo(@TypeOf(Ext.run));
         if (run_info != .@"fn") @compileError(name ++ ".run must be a function");
         const run_fn = run_info.@"fn";
-        if (run_fn.params.len != 2 or
-            (run_fn.params[0].type orelse void) != *RuntimeType or
-            (run_fn.params[1].type orelse void) != *EventIterator)
+        if (run_fn.param_types.len != 2 or
+            (run_fn.param_types[0] orelse void) != *RuntimeType or
+            (run_fn.param_types[1] orelse void) != *EventIterator)
         {
             @compileError(name ++ ".run must take (*" ++ @typeName(RuntimeType) ++ ", *EventIterator)");
         }
@@ -744,8 +746,8 @@ const MockRecord = struct {
 const MockRuntime = struct {
     chain_id: u64,
     event_hub: ?*EventHub = null,
-    mutex: std.Thread.Mutex = .{},
-    records: [3]MockRecord = [_]MockRecord{.{}} ** 3,
+    mutex: native_io.Mutex = .{},
+    records: [3]MockRecord = @as([3]MockRecord, @splat(.{})),
 
     pub fn init(allocator: std.mem.Allocator, config: MockConfig) !MockRuntime {
         _ = allocator;
@@ -808,8 +810,8 @@ const ReturningExtension = struct {
 fn testBlock(block_number: u64, tx_hashes: [][32]u8) Event {
     return .{ .block_committed = .{
         .block_number = block_number,
-        .block_hash = [_]u8{@intCast(block_number)} ** 32,
-        .parent_hash = [_]u8{0} ** 32,
+        .block_hash = @as([32]u8, @splat(@intCast(block_number))),
+        .parent_hash = @as([32]u8, @splat(0)),
         .timestamp = 1_700_000_000 + block_number,
         .gas_used = 21_000,
         .tx_count = tx_hashes.len,
@@ -820,7 +822,7 @@ fn testBlock(block_number: u64, tx_hashes: [][32]u8) Event {
 }
 
 fn testDropped(marker: u8, reason: []u8) Event {
-    return .{ .rebase_tx_dropped = .{ .tx_hash = [_]u8{marker} ** 32, .reason = reason } };
+    return .{ .rebase_tx_dropped = .{ .tx_hash = @as([32]u8, @splat(marker)), .reason = reason } };
 }
 
 test "NodeWith without extensions stores no hub or threads and emit is a no-op" {
@@ -853,7 +855,7 @@ test "single extension receives emitted events" {
     try node.startExtensions();
     try std.testing.expectError(error.ExtensionsAlreadyStarted, node.startExtensions());
 
-    var tx_hashes = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    var tx_hashes = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
     node.emit(testBlock(1, &tx_hashes));
     node.emit(testBlock(2, &tx_hashes));
     node.stopExtensions();
@@ -875,7 +877,7 @@ test "multiple extensions receive identical cloned events independently" {
     node.emit(.{ .node_started = .{ .mode = .trusted, .chain_id = 31337, .host = &host, .port = 8545 } });
     try node.startExtensions();
 
-    var tx_hashes = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    var tx_hashes = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
     for (1..4) |block_number| node.emit(testBlock(block_number, &tx_hashes));
     node.stopExtensions();
 
@@ -952,11 +954,11 @@ test "extensions that return or fail detach without affecting the node or peers"
     defer node.deinit();
     try node.startExtensions();
 
-    var tx_hashes = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    var tx_hashes = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
     for (1..4) |block_number| node.emit(testBlock(block_number, &tx_hashes));
     var spins: usize = 0;
     while ((!node.iterators[0].isDetached() or !node.iterators[1].isDetached()) and spins < 10_000) : (spins += 1) {
-        std.Thread.sleep(100 * std.time.ns_per_us);
+        native_io.sleep(100 * std.time.ns_per_us);
     }
     node.stopExtensions();
 
@@ -977,7 +979,7 @@ test "deinit closes iterators and joins blocked extension threads" {
     var node: Node = undefined;
     try node.init(std.testing.allocator, .{});
     try node.startExtensions();
-    var tx_hashes = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    var tx_hashes = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
     node.emit(testBlock(1, &tx_hashes));
     // Extensions are blocked in next(); deinit must wake, join, and free.
     node.deinit();
@@ -1000,13 +1002,13 @@ test "Event clone and deinit own every slice field" {
     var old_code = [_]u8{ 0x60, 0x00 };
     var new_code = [_]u8{ 0x60, 0x01, 0x00 };
     var reason = "reverted".*;
-    var tx_hashes = [_][32]u8{ [_]u8{0xaa} ** 32, [_]u8{0xbb} ** 32 };
+    var tx_hashes = [_][32]u8{ @as([32]u8, @splat(0xaa)), @as([32]u8, @splat(0xbb)) };
 
     const events = [_]Event{
         .{ .node_started = .{ .mode = .trusted, .chain_id = 1, .host = &host, .port = 1 } },
         testBlock(1, &tx_hashes),
-        .{ .state_change = .{ .address = [_]u8{1} ** 20, .field = .code, .old_bytes = &old_code, .new_bytes = &new_code } },
-        .{ .state_change = .{ .address = [_]u8{1} ** 20, .field = .storage, .storage_slot = 3, .old_u256 = 0, .new_u256 = 9 } },
+        .{ .state_change = .{ .address = @as([20]u8, @splat(1)), .field = .code, .old_bytes = &old_code, .new_bytes = &new_code } },
+        .{ .state_change = .{ .address = @as([20]u8, @splat(1)), .field = .storage, .storage_slot = 3, .old_u256 = 0, .new_u256 = 9 } },
         .{ .fork_changed = .{ .enabled = true, .url = &url, .block_number = 100, .follow = false } },
         .{ .fork_changed = .{ .enabled = false, .url = null, .block_number = null, .follow = false } },
         testDropped(1, &reason),
@@ -1028,7 +1030,7 @@ test "Event clone frees partial copies on allocation failure" {
     var new_code = [_]u8{0x00};
     var old_code = [_]u8{0x01};
     const event: Event = .{ .state_change = .{
-        .address = [_]u8{1} ** 20,
+        .address = @as([20]u8, @splat(1)),
         .field = .code,
         .old_bytes = &old_code,
         .new_bytes = &new_code,

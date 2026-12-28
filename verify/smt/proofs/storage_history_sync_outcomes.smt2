@@ -12,11 +12,15 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/database/kv/durable.zig:45 (fsyncDescriptor)
+;; --- src/database/kv/durable.zig:46 (fsyncDescriptor)
 ;;   | fn fsyncDescriptor(fd: std.posix.fd_t) SyncError!Outcome {
 ;;   |     var interrupts: u32 = 0;
 ;;   |     while (interrupts < max_interrupts) : (interrupts += 1) {
-;;   |         switch (std.posix.errno(std.posix.system.fsync(fd))) {
+;;   |         const errno = if (comptime builtin.os.tag == .linux and !builtin.link_libc)
+;;   |             std.os.linux.errno(std.os.linux.fsync(fd))
+;;   |         else
+;;   |             std.c.errno(std.c.fsync(fd));
+;;   |         switch (errno) {
 ;;   |             .SUCCESS => return .synced,
 ;;   |             .INTR => continue,
 ;;   |             .INVAL => return .unsupported,
@@ -30,13 +34,18 @@
 ;;   |     }
 ;;   |     return error.Unexpected;
 ;;   | }
-;; --- src/database/kv/durable.zig:69 (syncFile)
-;;   | pub fn syncFile(file: std.fs.File, full: bool) !void {
-;;   |     if (comptime !has_posix_fsync) return file.sync();
+;; --- src/database/kv/durable.zig:74 (syncFile)
+;;   | pub fn syncFile(file: std.Io.File, full: bool) !void {
+;;   |     if (comptime !has_posix_fsync) return file.sync(native_io.handle());
 ;;   |     if (comptime builtin.os.tag.isDarwin()) {
 ;;   |         if (full) {
 ;;   |             // Not every file system supports the full flush; fall back to fsync.
-;;   |             if (std.posix.fcntl(file.handle, darwin_full_fsync, 0)) |_| return else |_| {}
+;;   |             // A shutdown signal is not that case: retry, or data stays in the drive cache.
+;;   |             for (0..max_interrupts) |_| {
+;;   |                 const rc = std.c.fcntl(file.handle, darwin_full_fsync, @as(c_int, 0));
+;;   |                 if (rc >= 0) return;
+;;   |                 if (std.c.errno(rc) != .INTR) break;
+;;   |             }
 ;;   |         }
 ;;   |     }
 ;;   |     switch (try fsyncDescriptor(file.handle)) {
@@ -45,21 +54,21 @@
 ;;   |         .unsupported => return error.SyncUnsupported,
 ;;   |     }
 ;;   | }
-;; --- src/database/kv/durable.zig:84 (syncDir)
-;;   | pub fn syncDir(dir: std.fs.Dir) !void {
+;; --- src/database/kv/durable.zig:94 (syncDir)
+;;   | pub fn syncDir(dir: std.Io.Dir) !void {
 ;;   |     if (comptime !has_posix_fsync) return;
-;;   |     var readable = try dir.openDir(".", .{ .iterate = true });
-;;   |     defer readable.close();
+;;   |     const readable = try dir.openDir(native_io.handle(), ".", .{ .iterate = true });
+;;   |     defer readable.close(native_io.handle());
 ;;   |     // `unsupported` means the file system has no directory fsync. The rename
 ;;   |     // or create it would have covered is still atomic, so this is not an error.
-;;   |     _ = try fsyncDescriptor(readable.fd);
+;;   |     _ = try fsyncDescriptor(readable.handle);
 ;;   | }
-;; --- src/database/disk_store.zig:78 (openWithOptions)
+;; --- src/database/disk_store.zig:79 (openWithOptions)
 ;;   |     pub fn openWithOptions(allocator: std.mem.Allocator, path: []const u8, options: Options) !DiskStore {
-;;   |         try std.fs.cwd().makePath(path);
-;;   |         var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-;;   |         errdefer dir.close();
-;;   |         const kv_path = try std.fs.path.join(allocator, &.{ path, kv_dir_name });
+;;   |         try std.Io.Dir.cwd().createDirPath(native_io.handle(), path);
+;;   |         const dir = try std.Io.Dir.cwd().openDir(native_io.handle(), path, .{ .iterate = true });
+;;   |         errdefer dir.close(native_io.handle());
+;;   |         const kv_path = try std.Io.Dir.path.join(allocator, &.{ path, kv_dir_name });
 ;;   |         defer allocator.free(kv_path);
 ;;   |         const db = try allocator.create(kv.Db);
 ;;   |         errdefer allocator.destroy(db);

@@ -77,8 +77,8 @@ pub fn blobPrice(
 test "light query selectors distinguish unsupported pending and malformed selectors" {
     try std.testing.expectError(error.ModeUnsupported, Selector.parse(.{ .string = "pending" }, true));
     try std.testing.expectError(error.InvalidParams, Selector.parse(.{ .string = "0x001" }, true));
-    const hash = try Selector.parse(.{ .string = "0x" ++ "ab" ** 32 }, true);
-    try std.testing.expectEqual([_]u8{0xab} ** 32, hash.hash);
+    const hash = try Selector.parse(.{ .string = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("ab".*)))) }, true);
+    try std.testing.expectEqual(@as([32]u8, @splat(0xab)), hash.hash);
 }
 
 test "light query blob pricing changes at the network BPO timestamp" {

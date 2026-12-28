@@ -2,6 +2,7 @@
 //! from the on-disk `FlatDb` columns, verified against the persisted state
 //! root, and produced without a `snap_state.build` RAM snapshot.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const snap_flat_serve = @import("snap_flat_serve.zig");
 const snap_serve = @import("snap_serve.zig");
@@ -14,18 +15,18 @@ const evm_backend = @import("../evm_backend.zig");
 const flat_keys = @import("../flat/keys.zig");
 
 const t = std.testing;
-const zero_hash = [_]u8{0x00} ** 32;
-const max_hash = [_]u8{0xff} ** 32;
+const zero_hash = @as([32]u8, @splat(0x00));
+const max_hash = @as([32]u8, @splat(0xff));
 const plain_accounts: u64 = 60;
 const whale_slots: u64 = 48;
-const whale = primitives.Address{ .bytes = [_]u8{0xcc} ** 20 };
-const minnow = primitives.Address{ .bytes = [_]u8{0xdd} ** 20 };
+const whale = primitives.Address{ .bytes = @as([20]u8, @splat(0xcc)) };
+const minnow = primitives.Address{ .bytes = @as([20]u8, @splat(0xdd)) };
 const whale_code = "\x60\x2a\x60\x01\x55\x00";
 const minnow_code = "\x60\x01\x60\x00\x55\x00\xfe";
 
 const Fixture = struct {
     tmp: std.testing.TmpDir,
-    datadir: []u8,
+    datadir: [:0]u8,
     rt: runtime_mod.NodeRuntime,
     server: snap_serve.Server,
     busy: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -38,7 +39,7 @@ const Fixture = struct {
         errdefer t.allocator.destroy(self);
         self.tmp = t.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        self.datadir = try self.tmp.dir.realpathAlloc(t.allocator, ".");
+        self.datadir = try self.tmp.dir.realPathFileAlloc(std.testing.io, ".", t.allocator);
         errdefer t.allocator.free(self.datadir);
         self.rt = try runtime_mod.NodeRuntime.init(t.allocator, .{
             .datadir = self.datadir,
@@ -82,7 +83,7 @@ const Fixture = struct {
 fn seed(rt: *runtime_mod.NodeRuntime) ![32]u8 {
     var index: u64 = 0;
     while (index < plain_accounts) : (index += 1) {
-        var raw = [_]u8{0} ** 20;
+        var raw = @as([20]u8, @splat(0));
         std.mem.writeInt(u64, raw[12..20], 1000 + index, .big);
         try rt.state.setBalance(.{ .bytes = raw }, (1000 + index) * 100);
     }
@@ -93,7 +94,7 @@ fn seed(rt: *runtime_mod.NodeRuntime) ![32]u8 {
     try rt.state.setCode(minnow, minnow_code);
     try rt.state.setNonce(minnow, 1);
     try rt.state.setStorage(minnow, 3, 0x1234);
-    const block_hash = [_]u8{0x01} ** 32;
+    const block_hash = @as([32]u8, @splat(0x01));
     const root = try runtime_full.commitBlock(rt, .{
         .block_number = 1,
         .block_hash = block_hash,
@@ -164,7 +165,7 @@ test "snap_flat_serve: GetAccountRange is proven against the persisted root with
     // Resuming past the prefix with a limit: the first key at or past the limit ends the range.
     var origin = head.last;
     origin[31] +%= 1;
-    const limit = [_]u8{0xc0} ++ [_]u8{0x00} ** 31;
+    const limit = [_]u8{0xc0} ++ @as([31]u8, @splat(0x00));
     const tail_reply = try fx.ask(.get_account_range, try accountRequest(fx.root, origin, limit, 1 << 30));
     defer t.allocator.free(tail_reply);
     const tail = try verifyAccounts(tail_reply, fx.root, origin);
@@ -254,8 +255,8 @@ test "snap_flat_serve: GetStorageRanges returns complete and proven partial slot
 /// Holds the runtime lock on its own thread until released.
 const LockHolder = struct {
     rt: *runtime_mod.NodeRuntime,
-    locked: std.Thread.ResetEvent = .{},
-    release: std.Thread.ResetEvent = .{},
+    locked: native_io.ResetEvent = .{},
+    release: native_io.ResetEvent = .{},
 
     fn run(self: *LockHolder) void {
         self.rt.runtime_mutex.lock();

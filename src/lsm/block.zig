@@ -155,7 +155,7 @@ pub fn crcUpdate(seed: u32, bytes: []const u8) u32 {
             if (x86HasSse42()) return crc32cX86(seed, bytes);
         }
     }
-    var hasher = std.hash.crc.Crc32Iscsi{ .crc = ~seed };
+    var hasher = std.hash.crc.@"CRC-32/ISCSI"{ .crc = ~seed };
     hasher.update(bytes);
     return hasher.final();
 }
@@ -192,8 +192,8 @@ pub fn appendEntry(
 
 /// Accumulates one block on an arena. Keys must ascend.
 pub const Builder = struct {
-    bytes: std.ArrayList(u8) = .{},
-    restarts: std.ArrayList(u32) = .{},
+    bytes: std.ArrayList(u8) = .empty,
+    restarts: std.ArrayList(u32) = .empty,
     count: usize = 0,
 
     pub fn add(self: *Builder, allocator: std.mem.Allocator, key: []const u8, value: ?[]const u8) !void {
@@ -347,11 +347,11 @@ test "hardware CRC32C matches std Crc32Iscsi across lengths, alignments, and cha
     for (0..8) |off| {
         for (lengths) |len| {
             const slice = buf[off..][0..len];
-            try std.testing.expectEqual(std.hash.crc.Crc32Iscsi.hash(slice), crc(slice));
+            try std.testing.expectEqual(std.hash.crc.@"CRC-32/ISCSI".hash(slice), crc(slice));
         }
     }
 
-    var sw = std.hash.crc.Crc32Iscsi.init();
+    var sw = std.hash.crc.@"CRC-32/ISCSI".init();
     sw.update(buf[0..8]);
     sw.update(buf[8..4104]);
     const chained = crcUpdate(crcUpdate(0, buf[0..8]), buf[8..4104]);

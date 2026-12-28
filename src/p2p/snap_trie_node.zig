@@ -156,7 +156,7 @@ test "p2p snap trie node compact path roundtrip" {
     try std.testing.expectError(error.InvalidNode, compactToNibbles(&.{}, &nibble_buf));
     try std.testing.expectError(error.InvalidNode, compactToNibbles(&.{0x40}, &nibble_buf));
     try std.testing.expectError(error.InvalidNode, compactToNibbles(&.{ 0x01, 0x23 }, &nibble_buf));
-    try std.testing.expectError(error.InvalidNode, compactToNibbles(&([_]u8{0x11} ** 33), &nibble_buf));
+    try std.testing.expectError(error.InvalidNode, compactToNibbles(&(@as([33]u8, @splat(0x11))), &nibble_buf));
 }
 
 test "p2p snap trie node decode rejects malformed nodes" {
@@ -170,10 +170,10 @@ test "p2p snap trie node decode rejects malformed nodes" {
     // Extension with an empty path.
     try std.testing.expectError(error.InvalidNode, decodeNode(&.{ 0xc4, 0x00, 0xc2, 0x20, 0x01 }, &buf));
     // Branch with a value.
-    const with_value = [_]u8{0xd1} ++ [_]u8{0x80} ** 16 ++ [_]u8{0x01};
+    const with_value = [_]u8{0xd1} ++ @as([16]u8, @splat(0x80)) ++ [_]u8{0x01};
     try std.testing.expectError(error.InvalidNode, decodeNode(&with_value, &buf));
     // Branch child that is neither empty, a hash, nor an embedded node.
-    const bad_child = [_]u8{ 0xd2, 0x82, 0x01, 0x02 } ++ [_]u8{0x80} ** 16;
+    const bad_child = [_]u8{ 0xd2, 0x82, 0x01, 0x02 } ++ @as([16]u8, @splat(0x80));
     try std.testing.expectError(error.InvalidNode, decodeNode(&bad_child, &buf));
     const leaf = try decodeNode(&.{ 0xc2, 0x31, 0x07 }, &buf);
     try std.testing.expectEqualSlices(u8, &.{1}, leaf.leaf.path);

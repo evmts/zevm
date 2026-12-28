@@ -48,12 +48,12 @@ pub const BlobScheduleError = error{
 /// in `ChainConfig`. Value-copying `ChainConfig` across node, RPC, mining, and
 /// block builder never allocates or produces dangling slices.
 pub const BlobSchedule = struct {
-    buffer: [MAX_BLOB_SCHEDULE_ENTRIES]BlobScheduleEntry = [_]BlobScheduleEntry{.{
+    buffer: [MAX_BLOB_SCHEDULE_ENTRIES]BlobScheduleEntry = @splat(.{
         .timestamp = 0,
         .target = 0,
         .max = 0,
         .base_fee_update_fraction = 0,
-    }} ** MAX_BLOB_SCHEDULE_ENTRIES,
+    }),
     len: usize = 0,
 
     pub const empty = BlobSchedule{};

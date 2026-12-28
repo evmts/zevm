@@ -131,10 +131,10 @@ pub const UnsupportedKzgVerifier = struct {
 
 test "Unsupported crypto verifiers return UnsupportedCrypto cleanly" {
     const bls = UnsupportedBlsVerifier.verifier();
-    const pubkeys = [_][48]u8{[_]u8{0} ** 48} ** 512;
-    const bits = [_]u8{0} ** 64;
-    const root = [_]u8{0} ** 32;
-    const sig = [_]u8{0} ** 96;
+    const pubkeys = @as([512][48]u8, @splat(@as([48]u8, @splat(0))));
+    const bits = @as([64]u8, @splat(0));
+    const root = @as([32]u8, @splat(0));
+    const sig = @as([96]u8, @splat(0));
     try std.testing.expectError(
         error.UnsupportedCrypto,
         bls.verifySyncCommitteeSignature(&pubkeys, &bits, 1, &root, &sig),

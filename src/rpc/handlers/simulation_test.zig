@@ -393,6 +393,24 @@ test "eth_estimateGas keeps the minimum when a child CALL can fail" {
     try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(child, 0));
 }
 
+test "eth_estimateGas skips the new-account charge for an empty account before EIP-161" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
+        .hardfork_config = hardfork_schedule.chainConfigForHardfork(.HOMESTEAD),
+    });
+    defer rt.deinit();
+    const callee = primitives.Address.fromU256(0x1234);
+    // CALL the callee with no gas or value, then STOP.
+    try rt.setCode(try parseAddress(TARGET), &.{
+        0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x61, 0x12, 0x34, 0x60, 0, 0xf1, 0x00,
+    });
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 40 + 25_000);
+    // The estimate itself must not create the account.
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 40 + 25_000);
+
+    try rt.state.setBalance(callee, 0);
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 40);
+}
+
 test "eth_estimateGas respects the Prague floor above execution gas spent" {
     var cfg = runtime.DEFAULT_DEV_HARDFORK_CONFIG;
     cfg.prague_timestamp = 0;
@@ -673,7 +691,7 @@ test "light mode estimateGas accepts a tx-only tuple and waits for a verified he
         .mode = .light,
         .light = .{
             .consensus_rpc_url = "http://localhost",
-            .checkpoint = [_]u8{0x11} ** 32,
+            .checkpoint = @as([32]u8, @splat(0x11)),
         },
     });
     defer rt.deinit();
@@ -919,7 +937,7 @@ test "EIP-7951 P256VERIFY eth_call, eth_estimateGas, OOG boundary, and mainnet O
 
     // EIP-2935 canonical history contract serves block 1's canonical hash via eth_call.
     {
-        var block1_num_word: [32]u8 = [_]u8{0} ** 32;
+        var block1_num_word: [32]u8 = @as([32]u8, @splat(0));
         block1_num_word[31] = 1;
         const word_hex = std.fmt.bytesToHex(block1_num_word, .lower);
         const req_json = try std.fmt.allocPrint(
@@ -1302,7 +1320,7 @@ fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            object.deinit();
+            object.deinit(allocator);
         },
         else => {},
     }

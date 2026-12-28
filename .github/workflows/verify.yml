@@ -19,7 +19,7 @@ concurrency:
 
 env:
   # Keep in sync with build.zig.zon, mise.toml, and ci.yml.
-  ZIG_VERSION: "0.15.2"
+  ZIG_VERSION: "0.17.1"
 
 jobs:
   memory-audit:

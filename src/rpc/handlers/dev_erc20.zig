@@ -76,7 +76,7 @@ fn parseU256Json(value: std.json.Value) !u256 {
 }
 
 fn mappingSlot(key: primitives.Address, slot: u256) u256 {
-    var input = [_]u8{0} ** 64;
+    var input = @as([64]u8, @splat(0));
     @memcpy(input[12..32], &key.bytes);
     std.mem.writeInt(u256, input[32..64], slot, .big);
 

@@ -75,7 +75,7 @@ fn send(rt: *runtime.NodeRuntime, body: []const u8) !void {
     const response = (try pipeline.handleJsonRpcBytes(allocator, body, &handlers, .{})) orelse
         return error.MissingResponse;
     defer allocator.free(response);
-    if (std.mem.indexOf(u8, response, "\"error\"") != null) {
+    if (std.mem.find(u8, response, "\"error\"") != null) {
         std.log.err("rpc error for {s}: {s}", .{ body, response });
         return error.RpcFailed;
     }
@@ -149,7 +149,7 @@ test "past-block reads replay an impersonated transaction with its recorded send
     for (chains) |bodies| {
         var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
         defer rt.deinit();
-        var seen = Observations{};
+        var seen: Observations = .empty;
         defer seen.deinit(std.testing.allocator);
         try run(&rt, &seen, bodies);
         const caller = std.mem.readInt(u160, &addressOf(keyless).bytes, .big);
@@ -177,14 +177,14 @@ test "past-block reads resume from the state saved when a dev override preceded 
         &.{ mine, request("anvil_setCode", "\"" ++ recorder ++ "\",\"0x" ++ recorder_code ++ "\""), record(funder) },
         &.{
             mine,
-            request("anvil_setStorageAt", "\"" ++ recorder ++ "\",\"0x0\",\"0x" ++ "00" ** 31 ++ "2a\""),
+            request("anvil_setStorageAt", "\"" ++ recorder ++ "\",\"0x0\",\"0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2a\""),
             mine,
         },
     };
     for (chains) |bodies| {
         var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
         defer rt.deinit();
-        var seen = Observations{};
+        var seen: Observations = .empty;
         defer seen.deinit(std.testing.allocator);
         try run(&rt, &seen, bodies);
         try run(&rt, &seen, &.{ mine, transfer(coinbase, payee, "\"0x2\""), mine });
@@ -195,7 +195,7 @@ test "past-block reads resume from the state saved when a dev override preceded 
 test "past-block reads follow the restored chain after a snapshot revert" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(std.testing.allocator);
     try run(&rt, &seen, &impersonated_chain);
     const kept = seen.items.len;
@@ -215,7 +215,7 @@ test "past-block reads follow the restored chain after a snapshot revert" {
 test "a replay fails instead of guessing the sender when its receipt is gone" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(std.testing.allocator);
     try run(&rt, &seen, &impersonated_chain);
     // Block 3 holds the first impersonated transaction.
@@ -234,9 +234,9 @@ test "a reopened datadir replays impersonated transactions with their stored sen
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(allocator);
     {
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
@@ -256,7 +256,7 @@ test "a reopened datadir replays impersonated transactions with their stored sen
 /// One HTTP POST to the node's own loopback listener.
 fn post(url: []const u8, body: []const u8) ![]u8 {
     const allocator = std.testing.allocator;
-    var client = std.http.Client{ .allocator = allocator };
+    var client = std.http.Client{ .allocator = allocator, .io = std.testing.io };
     defer client.deinit();
     var response = std.Io.Writer.Allocating.init(allocator);
     defer response.deinit();
@@ -286,14 +286,14 @@ fn readAll(url: []const u8, tag: []const u8) ![]u8 {
         request("eth_getProof", "\"" ++ recorder ++ "\",[\"0x0\"],\"{s}\""),
         request("eth_call", "{\"to\":\"" ++ recorder ++ "\",\"data\":\"0x01\"},\"{s}\""),
     };
-    var out = std.ArrayList(u8){};
+    var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     for (queries) |template| {
         const body = try std.mem.replaceOwned(u8, allocator, template, "{s}", tag);
         defer allocator.free(body);
         const response = try post(url, body);
         defer allocator.free(response);
-        try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") == null);
+        try std.testing.expect(std.mem.find(u8, response, "\"error\"") == null);
         try out.appendSlice(allocator, response);
         try out.append(allocator, '\n');
     }
@@ -312,7 +312,7 @@ test "loopback JSON-RPC answers for a past block equal the answers it gave as th
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/", .{listener.address().getPort()});
 
-    var answers = std.ArrayList([]u8){};
+    var answers = std.ArrayList([]u8).empty;
     defer {
         for (answers.items) |answer| allocator.free(answer);
         answers.deinit(allocator);
@@ -331,7 +331,7 @@ test "loopback JSON-RPC answers for a past block equal the answers it gave as th
         const head = rt.head_block_number;
         const response = try post(url, body);
         defer allocator.free(response);
-        try std.testing.expect(std.mem.indexOf(u8, response, "\"error\"") == null);
+        try std.testing.expect(std.mem.find(u8, response, "\"error\"") == null);
         if (rt.head_block_number != head) try answers.append(allocator, try readAll(url, "latest"));
     }
     try std.testing.expectEqual(@as(usize, 6), answers.items.len);
@@ -346,7 +346,7 @@ test "loopback JSON-RPC answers for a past block equal the answers it gave as th
 test "warm replay skips missing receipts before the nearest override checkpoint" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(std.testing.allocator);
     try run(&rt, &seen, &impersonated_chain);
     const fund = request("anvil_setBalance", "\"" ++ payee ++ "\"," ++ large_balance);

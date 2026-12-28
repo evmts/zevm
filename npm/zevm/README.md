@@ -6,7 +6,7 @@ ZEVM runs Ethereum bytecode using the same Zig runtime in Node.js and browsers. 
 npm install @evmts/zevm
 ```
 
-For the source checkout, use Node.js 22.12+, Zig 0.15.2, Rust/Cargo and [jj](https://jj-vcs.dev). From the repository root, build the native addon and select it for this shell. The build script checks out the pinned native dependencies.
+For the source checkout, use Node.js 22.12+, Zig 0.17.1, Rust/Cargo and [jj](https://jj-vcs.dev). From the repository root, build the native addon and select it for this shell. The build script checks out the pinned native dependencies.
 
 ```sh
 bash tools/build.sh npm-native -Doptimize=ReleaseSafe
@@ -191,4 +191,4 @@ The browser runtime supports local trusted execution, forking over `fetch`, manu
 
 `createWasmLightClient` fetches `zevm-light.wasm`, a light-client-only reactor about 452 KB gzip, instead of `zevm.wasm` (about 750 KB gzip). It leaves out the KZG setup, so calls to the point evaluation precompile (`0x0A`) fail. It verifies sync committees, execution proofs, and `eth_call`/`eth_estimateGas`/`eth_createAccessList` like `zevm.wasm` in light mode, but has no trusted dev node, Engine API, mining, txpool, debug tracers, `eth_simulateV1`, forking, or blob KZG verification. Pass `{ wasm }` to load `zevm.wasm` instead.
 
-Build locally with Zig 0.15.2 and the Rust `wasm32-unknown-unknown` target. `zig build wasm` writes `zig-out/npm/browser/zevm.wasm` and `zig build wasm-light` writes `zig-out/npm/browser/zevm-light.wasm`. Both run Binaryen `wasm-opt -Oz` (without single-caller inlining or `remove-unused-brs`, which slow the EVM interpreter in V8) when a `wasm-opt` that accepts `--skip-pass` is on `PATH`; `-Dwasm-opt=true` requires it and `-Dwasm-opt=false` skips it. `zig build wasm-opt` also writes `zig-out/npm/browser/zevm.opt.wasm`.
+Build locally with Zig 0.17.1 and the Rust `wasm32-unknown-unknown` target. `zig build wasm` writes `zig-out/npm/browser/zevm.wasm` and `zig build wasm-light` writes `zig-out/npm/browser/zevm-light.wasm`. Both run Binaryen `wasm-opt -Oz` (without single-caller inlining or `remove-unused-brs`, which slow the EVM interpreter in V8) when a `wasm-opt` that accepts `--skip-pass` is on `PATH`; `-Dwasm-opt=true` requires it and `-Dwasm-opt=false` skips it. `zig build wasm-opt` also writes `zig-out/npm/browser/zevm.opt.wasm`.

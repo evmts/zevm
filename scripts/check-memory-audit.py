@@ -115,6 +115,8 @@ ALLOC_METHODS = (
     "valueAlloc",
     "readToEndAlloc",
     "readFileAlloc",
+    "allocRemaining",
+    "realPathFileAlloc",
 )
 
 CONTAINER_METHODS = (

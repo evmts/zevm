@@ -70,8 +70,8 @@ pub fn BoundedLru(comptime K: type, comptime V: type, comptime entry_bytes: usiz
         // Each power-of-two bucket heads a chain of node indices. Keys live
         // only in nodes. Removing an entry unlinks it without leaving a tombstone.
         buckets: []usize = &.{},
-        nodes: std.ArrayListUnmanaged(Node) = .empty,
-        free_list: std.ArrayListUnmanaged(usize) = .empty,
+        nodes: std.ArrayList(Node) = .empty,
+        free_list: std.ArrayList(usize) = .empty,
         head: ?usize = null,
         tail: ?usize = null,
         hits: u64 = 0,
@@ -222,7 +222,7 @@ pub const CodeCache = struct {
     max_bytes: usize,
     used_bytes: usize = 0,
     map: KeyMapType([32]u8, []u8) = .empty,
-    order: std.ArrayListUnmanaged([32]u8) = .empty,
+    order: std.ArrayList([32]u8) = .empty,
     evict_cursor: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator, max_bytes: usize) CodeCache {
@@ -320,7 +320,7 @@ fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
 
 pub const ReadCache = struct {
     const Page = struct { hashes: [1024][32]u8 align(64) };
-    const empty = [_]u8{0} ** 32;
+    const empty = @as([32]u8, @splat(0));
     const slot_bytes_per_entry = 144;
     const entries_per_page = (@sizeOf(Page) + slot_bytes_per_entry - 1) / slot_bytes_per_entry;
     accounts: BoundedLru([32]u8, ?codec.AccountRecord, 192),
@@ -445,7 +445,7 @@ test "ReadCache respects byte budget for accounts, slots, and code" {
     var cache = ReadCache.init(allocator, 4096);
     defer cache.deinit();
 
-    const k1 = [_]u8{1} ** 32;
+    const k1 = @as([32]u8, @splat(1));
     try cache.accounts.put(k1, .{ .nonce = 3, .balance = 99 });
     try std.testing.expectEqual(@as(u64, 3), cache.accounts.get(k1).?.?.nonce);
     try cache.codes.put(k1, "bytecode");
@@ -455,8 +455,8 @@ test "ReadCache respects byte budget for accounts, slots, and code" {
 fn putOneCodeForTest(allocator: std.mem.Allocator) !void {
     var cache = CodeCache.init(allocator, 4096);
     defer cache.deinit();
-    try cache.put([_]u8{7} ** 32, "bytecode");
-    try std.testing.expectEqualStrings("bytecode", cache.get([_]u8{7} ** 32).?);
+    try cache.put(@as([32]u8, @splat(7)), "bytecode");
+    try std.testing.expectEqualStrings("bytecode", cache.get(@as([32]u8, @splat(7))).?);
 }
 
 test "memaudit: CodeCache.put frees nothing the map still references on OOM" {
@@ -467,7 +467,7 @@ test "memaudit: CodeCache eviction order stays proportional to live entries unde
     var cache = CodeCache.init(std.testing.allocator, 200);
     defer cache.deinit();
     for (0..1000) |i| {
-        var hash = [_]u8{0} ** 32;
+        var hash = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, hash[0..8], i, .little);
         try cache.put(hash, "code");
     }
@@ -493,7 +493,7 @@ test "ReadCache checks full hash preimages on collision and across clears" {
     cache.addresses.capacity = 1;
     cache.slots.capacity = 1;
     for ([_]u8{ 0, 1, 1, 0, 255, 0 }) |i| {
-        var addr = [_]u8{0} ** 20;
+        var addr = @as([20]u8, @splat(0));
         addr[19] = i;
         const slot = @as(u256, i) << 248;
         try std.testing.expectEqual(keys.accountHash(addr), cache.accountHash(addr));
@@ -509,7 +509,7 @@ test "ReadCache computes hashes directly for small budgets and allocation failur
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
         var cache = ReadCache.init(failing.allocator(), budget);
         defer cache.deinit();
-        const addr = [_]u8{0xfa} ** 20;
+        const addr = @as([20]u8, @splat(0xfa));
         try std.testing.expectEqual(keys.accountHash(addr), cache.accountHash(addr));
         try std.testing.expectEqual(keys.slotHash(42), cache.slotHash(42));
         try std.testing.expectEqual(budget >= 256 * 1024, failing.has_induced_failure);
@@ -570,7 +570,7 @@ test "BoundedLru unlinks colliding entries independently of LRU order" {
     var cache = BoundedLru(u64, u64, 16).init(std.testing.allocator, 4 * 16);
     defer cache.deinit();
     try cache.put(0, 0);
-    var colliding = [_]u64{0} ** 6;
+    var colliding = @as([6]u64, @splat(0));
     var n: usize = 1;
     for (1..1024) |i| {
         if (cache.bucket(i) != cache.bucket(0)) continue;
@@ -696,7 +696,7 @@ test "slot hash pages do not shrink a full storage cache or evict live slots" {
     try std.testing.expectEqual(keys.slotHash(0), cache.slotHash(0));
     try std.testing.expectEqual(original - ReadCache.entries_per_page, cache.storage.max_entries);
     cache.storage.max_entries = ReadCache.entries_per_page;
-    const key = [_]u8{0x55} ** 64;
+    const key = @as([64]u8, @splat(0x55));
     try cache.storage.put(key, 7);
     try std.testing.expectEqual(keys.slotHash(1024), cache.slotHash(1024));
     try std.testing.expect(cache.pages[1] == null);
@@ -708,8 +708,8 @@ test "exactly enough free entries for a hash page leaves the LRU able to evict" 
     var cache = ReadCache.init(std.testing.allocator, 64 * 1024 * 1024);
     defer cache.deinit();
     cache.storage.max_entries = ReadCache.entries_per_page + 1;
-    const a = [_]u8{1} ** 64;
-    const b = [_]u8{2} ** 64;
+    const a = @as([64]u8, @splat(1));
+    const b = @as([64]u8, @splat(2));
     try cache.storage.put(a, 1);
     try std.testing.expectEqual(keys.slotHash(0), cache.slotHash(0));
     try std.testing.expectEqual(@as(usize, 1), cache.storage.max_entries);
@@ -730,14 +730,14 @@ test "history: mixed LRU operations match a recency list with no allocations aft
         for (0..limit) |i| try cache.put(i, i);
         cache.clear();
         counting.fail_index = counting.alloc_index;
-        var order = std.ArrayList(u64){};
+        var order = std.ArrayList(u64).empty;
         defer order.deinit(allocator);
-        var values = [_]?u64{null} ** 41;
+        var values = @as([41]?u64, @splat(null));
         var hits: u64 = 0;
         var misses: u64 = 0;
         for (0..2048) |step| {
             const key = random.uintLessThan(usize, values.len);
-            const index = std.mem.indexOfScalar(u64, order.items, key);
+            const index = std.mem.findScalar(u64, order.items, key);
             const action = random.uintLessThan(u8, 32);
             switch (action) {
                 0 => {

@@ -136,7 +136,7 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     try out.ensureTotalCapacity(allocator, maxCompressedLen(input.len));
     writeVarint(&out, input.len);
 
-    var table = [_]u32{0} ** hash_size;
+    var table = @as([hash_size]u32, @splat(0));
     var literal_start: usize = 0;
     var pos: usize = 0;
     while (pos + min_match <= input.len) {
@@ -259,7 +259,7 @@ test "p2p snappy long-distance match uses copy4" {
 
 test "p2p snappy compresses repetitive data" {
     const allocator = std.testing.allocator;
-    const input = [_]u8{'z'} ** 4096;
+    const input = @as([4096]u8, @splat('z'));
     const packed_bytes = try compress(allocator, &input);
     defer allocator.free(packed_bytes);
     try std.testing.expect(packed_bytes.len < 200);

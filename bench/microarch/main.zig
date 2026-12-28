@@ -1,5 +1,5 @@
 //! Architecture-aware CPU cache pressure, branch prediction, and hot-struct
-//! cache-line layout regression suite for ZEVM (Zig 0.15.2).
+//! cache-line layout regression suite for ZEVM (Zig 0.17.1).
 //!
 //! Measures what macro-benchmarks hide across ZEVM's execution-client hot paths:
 //!   1. `comptime` hot-struct cache-line layout regression gates (64B x86 / 128B Apple Silicon).
@@ -230,9 +230,9 @@ fn runPathTrieHpBranchProbe(allocator: std.mem.Allocator, chaotic: bool, ops: us
     return acc;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "microarch");
+    const cfg = try harness.parseArgs(allocator, init.args, "microarch");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -429,7 +429,7 @@ pub fn main() !void {
 
     // Print hot-struct cache-line summary + derived cache-knee / branch-penalty table
     var out_buf: [8192]u8 = undefined;
-    var stdout_writer = std.fs.File.stdout().writer(&out_buf);
+    var stdout_writer = std.Io.File.stdout().writer(harness.io(), &out_buf);
     const w = &stdout_writer.interface;
     try w.print("\n=== ZEVM Hot-Struct Cache-Line Budgets ({s}-{s}, pmu={s}) ===\n", .{
         @tagName(builtin.cpu.arch),

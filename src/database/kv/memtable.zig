@@ -21,7 +21,7 @@ const Node = struct {
 
 pub const Memtable = struct {
     arena: std.heap.ArenaAllocator,
-    head: [max_level]?*Node = [_]?*Node{null} ** max_level,
+    head: [max_level]?*Node = @as([max_level]?*Node, @splat(null)),
     level: usize = 1,
     prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0x5eed_cafe),
     /// Approximate arena bytes held by live and superseded entries.
@@ -39,7 +39,7 @@ pub const Memtable = struct {
     /// Drops every entry and returns the arena memory to the parent allocator.
     pub fn reset(self: *Memtable) void {
         _ = self.arena.reset(.free_all);
-        self.head = [_]?*Node{null} ** max_level;
+        self.head = @as([max_level]?*Node, @splat(null));
         self.level = 1;
         self.bytes = 0;
         self.count = 0;
@@ -77,7 +77,7 @@ pub const Memtable = struct {
     }
 
     pub fn put(self: *Memtable, key: []const u8, value: ?[]const u8) !void {
-        var update = [_]?*Node{null} ** max_level;
+        var update = @as([max_level]?*Node, @splat(null));
         const found = self.seekNode(key, &update);
         const arena = self.arena.allocator();
         const owned_value: ?[]const u8 = if (value) |v| try arena.dupe(u8, v) else null;
@@ -149,8 +149,8 @@ test "memtable matches a sorted model under random writes" {
     const allocator = std.testing.allocator;
     var table = Memtable.init(allocator);
     defer table.deinit();
-    var model = std.AutoArrayHashMap(u16, ?u32).init(allocator);
-    defer model.deinit();
+    var model: std.array_hash_map.Auto(u16, ?u32) = .empty;
+    defer model.deinit(allocator);
     var prng = std.Random.DefaultPrng.init(42);
     const random = prng.random();
     for (0..4000) |_| {
@@ -162,10 +162,10 @@ test "memtable matches a sorted model under random writes" {
             var value: [4]u8 = undefined;
             std.mem.writeInt(u32, &value, v, .big);
             try table.put(&key, &value);
-            try model.put(k, v);
+            try model.put(allocator, k, v);
         } else {
             try table.put(&key, null);
-            try model.put(k, null);
+            try model.put(allocator, k, null);
         }
     }
     const Ctx = struct {

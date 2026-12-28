@@ -1,6 +1,8 @@
 //! Blocking UDP Discovery v4 service: answers Ping/FindNode, tracks endpoint proofs,
 //! and fills the Kademlia table from Pong and Neighbors packets.
 const std = @import("std");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const discv4 = @import("discv4.zig");
 const ecies = @import("ecies.zig");
 const table_mod = @import("discv4_table.zig");
@@ -18,19 +20,19 @@ pub const EventKind = enum { timeout, rejected, ping, pong, find_node, neighbors
 
 pub const Event = struct {
     kind: EventKind,
-    sender: [64]u8 = [_]u8{0} ** 64,
+    sender: [64]u8 = @as([64]u8, @splat(0)),
     /// Nodes added to the table by a Neighbors packet.
     added: usize = 0,
 };
 
-pub fn endpointToAddress(endpoint: discv4.Endpoint) std.net.Address {
+pub fn endpointToAddress(endpoint: discv4.Endpoint) native_net.Address {
     return switch (endpoint.ip) {
-        .v4 => |ip| std.net.Address.initIp4(ip, endpoint.udp_port),
-        .v6 => |ip| std.net.Address.initIp6(ip, endpoint.udp_port, 0, 0),
+        .v4 => |ip| native_net.Address.initIp4(ip, endpoint.udp_port),
+        .v6 => |ip| native_net.Address.initIp6(ip, endpoint.udp_port, 0, 0),
     };
 }
 
-pub fn addressToEndpoint(address: std.net.Address, tcp_port: u16) !discv4.Endpoint {
+pub fn addressToEndpoint(address: native_net.Address, tcp_port: u16) !discv4.Endpoint {
     return switch (address.any.family) {
         std.posix.AF.INET => .{
             .ip = .{ .v4 = @bitCast(address.in.sa.addr) },
@@ -47,19 +49,19 @@ pub fn addressToEndpoint(address: std.net.Address, tcp_port: u16) !discv4.Endpoi
 }
 
 fn now() u64 {
-    return @intCast(@max(std.time.timestamp(), 0));
+    return @intCast(@max(native_io.timestamp(), 0));
 }
 
 const PendingPing = struct {
     active: bool = false,
-    hash: [32]u8 = [_]u8{0} ** 32,
+    hash: [32]u8 = @as([32]u8, @splat(0)),
     target_ip: discv4.Ip = .{ .v4 = .{ 0, 0, 0, 0 } },
     target_udp_port: u16 = 0,
     target_tcp_port: u16 = 0,
     expires_at: u64 = 0,
 };
 
-fn endpointMatchesAddress(ip: discv4.Ip, udp_port: u16, address: std.net.Address) bool {
+fn endpointMatchesAddress(ip: discv4.Ip, udp_port: u16, address: native_net.Address) bool {
     if (address.getPort() != udp_port) return false;
     return switch (ip) {
         .v4 => |v4| address.any.family == std.posix.AF.INET and
@@ -71,32 +73,25 @@ fn endpointMatchesAddress(ip: discv4.Ip, udp_port: u16, address: std.net.Address
 
 pub const Service = struct {
     allocator: std.mem.Allocator,
-    socket: std.posix.socket_t,
+    socket: native_net.Handle,
     private_key: [32]u8,
     public_key: [64]u8,
     endpoint: discv4.Endpoint,
     table: table_mod.Table,
-    pending_pings: [pending_capacity]PendingPing = [_]PendingPing{.{}} ** pending_capacity,
+    pending_pings: [pending_capacity]PendingPing = @as([pending_capacity]PendingPing, @splat(.{})),
     pending_next: usize = 0,
     recent_neighbors: [recent_neighbors_cap]discv4.Node = undefined,
     recent_neighbors_len: usize = 0,
 
     /// Binds a UDP socket. Port 0 picks an ephemeral port; `endpoint` reports the bound one.
-    pub fn bind(allocator: std.mem.Allocator, private_key: [32]u8, address: std.net.Address) !Service {
-        const socket = try std.posix.socket(
-            address.any.family,
-            std.posix.SOCK.DGRAM | std.posix.SOCK.CLOEXEC,
-            std.posix.IPPROTO.UDP,
-        );
-        errdefer std.posix.close(socket);
-        try std.posix.bind(socket, &address.any, address.getOsSockLen());
-        var bound: std.net.Address = address;
-        var bound_len: std.posix.socklen_t = address.getOsSockLen();
-        try std.posix.getsockname(socket, &bound.any, &bound_len);
+    pub fn bind(allocator: std.mem.Allocator, private_key: [32]u8, address: native_net.Address) !Service {
+        const bound_socket = try native_net.bindUdp(address);
+        errdefer native_net.close(bound_socket.handle);
+        const bound = native_net.Address.fromIo(bound_socket.address);
         const public_key = try ecies.publicKeyFromPrivate(private_key);
         return .{
             .allocator = allocator,
-            .socket = socket,
+            .socket = bound_socket.handle,
             .private_key = private_key,
             .public_key = public_key,
             .endpoint = try addressToEndpoint(bound, bound.getPort()),
@@ -106,7 +101,7 @@ pub const Service = struct {
 
     pub fn deinit(self: *Service) void {
         self.table.deinit(self.allocator);
-        std.posix.close(self.socket);
+        native_net.close(self.socket);
         std.crypto.secureZero(u8, &self.private_key);
     }
 
@@ -127,8 +122,7 @@ pub const Service = struct {
         const bytes = try discv4.encodePacket(self.allocator, self.private_key, packet);
         defer self.allocator.free(bytes);
         const address = endpointToAddress(to);
-        const sent = try std.posix.sendto(self.socket, bytes, 0, &address.any, address.getOsSockLen());
-        std.debug.assert(sent == bytes.len);
+        try native_net.sendTo(self.socket, address, bytes);
         return bytes[0..32].*;
     }
 
@@ -174,18 +168,18 @@ pub const Service = struct {
 
     /// Waits up to `timeout_ms` for one datagram and handles it.
     pub fn poll(self: *Service, timeout_ms: i32) !Event {
-        var fds = [_]std.posix.pollfd{.{ .fd = self.socket, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (try std.posix.poll(&fds, timeout_ms) == 0) return .{ .kind = .timeout };
+        var fds = [_]native_net.PollFd{.{ .fd = self.socket, .events = native_net.POLL.IN, .revents = 0 }};
+        if (try native_net.poll(&fds, timeout_ms) == 0) return .{ .kind = .timeout };
         var buffer: [discv4.max_packet_size]u8 = undefined;
-        var source: std.net.Address = undefined;
-        var source_len: std.posix.socklen_t = @sizeOf(std.net.Address);
-        const received = try std.posix.recvfrom(self.socket, &buffer, 0, &source.any, &source_len);
+        const message = try native_net.receiveFrom(self.socket, &buffer);
+        const source = message.address;
+        const received = message.len;
         var decoded = discv4.decodePacket(self.allocator, buffer[0..received]) catch return .{ .kind = .rejected };
         defer decoded.deinit(self.allocator);
         return self.handle(decoded, source);
     }
 
-    fn handle(self: *Service, decoded: discv4.Decoded, source: std.net.Address) !Event {
+    fn handle(self: *Service, decoded: discv4.Decoded, source: native_net.Address) !Event {
         const sender = decoded.sender;
         switch (decoded.packet) {
             .ping => |packet| {
@@ -246,13 +240,13 @@ pub const Service = struct {
         }
     }
 
-    fn isProvenFrom(self: *Service, id: [64]u8, source: std.net.Address) bool {
+    fn isProvenFrom(self: *Service, id: [64]u8, source: native_net.Address) bool {
         const entry = self.table.find(id) orelse return false;
         if (!entry.proven) return false;
         return endpointMatchesAddress(entry.endpoint.ip, entry.endpoint.udp_port, source);
     }
 
-    fn takePending(self: *Service, hash: [32]u8, source: std.net.Address) ?u16 {
+    fn takePending(self: *Service, hash: [32]u8, source: native_net.Address) ?u16 {
         const current = now();
         for (&self.pending_pings) |*pending| {
             if (!pending.active) continue;

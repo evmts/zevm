@@ -23,7 +23,7 @@ pub const RequestPolicy = struct {
 };
 
 /// Validates an Engine API `Authorization: Bearer <jwt>` header using an
-/// injected `platform.Clock` instead of wall-clock `std.time.timestamp()`.
+/// injected `platform.Clock` instead of wall-clock `timestamp()`.
 pub fn validateJwtBearerWithClock(
     auth_header: []const u8,
     secret: []const u8,
@@ -43,10 +43,10 @@ fn validateJwtToken(
     max_drift_seconds: i64,
 ) bool {
     if (secret.len != 32) return false;
-    const dot1 = std.mem.indexOfScalar(u8, token, '.') orelse return false;
+    const dot1 = std.mem.findScalar(u8, token, '.') orelse return false;
     const rest = token[dot1 + 1 ..];
-    const dot2_rel = std.mem.indexOfScalar(u8, rest, '.') orelse return false;
-    if (std.mem.indexOfScalar(u8, rest[dot2_rel + 1 ..], '.') != null) return false;
+    const dot2_rel = std.mem.findScalar(u8, rest, '.') orelse return false;
+    if (std.mem.findScalar(u8, rest[dot2_rel + 1 ..], '.') != null) return false;
 
     const header_b64 = token[0..dot1];
     const payload_b64 = rest[0..dot2_rel];
@@ -68,11 +68,12 @@ fn validateJwtToken(
     if (header_len == 0 or header_len > header_buf.len) return false;
     std.base64.url_safe_no_pad.Decoder.decode(header_buf[0..header_len], header_b64) catch return false;
 
-    var fba_buf: [2048]u8 = undefined;
+    // Parsed straight into this buffer: an arena on top would outgrow it.
+    var fba_buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
-    const header_parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), header_buf[0..header_len], .{}) catch return false;
-    if (header_parsed.value != .object) return false;
-    const alg = header_parsed.value.object.get("alg") orelse return false;
+    const header_parsed = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), header_buf[0..header_len], .{}) catch return false;
+    if (header_parsed != .object) return false;
+    const alg = header_parsed.object.get("alg") orelse return false;
     if (alg != .string or !std.mem.eql(u8, alg.string, "HS256")) return false;
 
     // Decode payload and verify `iat` within max_drift_seconds of injected clock.
@@ -81,15 +82,16 @@ fn validateJwtToken(
     if (payload_len == 0 or payload_len > payload_buf.len) return false;
     std.base64.url_safe_no_pad.Decoder.decode(payload_buf[0..payload_len], payload_b64) catch return false;
 
-    const payload_parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), payload_buf[0..payload_len], .{}) catch return false;
-    if (payload_parsed.value != .object) return false;
-    const iat_val = payload_parsed.value.object.get("iat") orelse return false;
+    const payload_parsed = std.json.parseFromSliceLeaky(std.json.Value, fba.allocator(), payload_buf[0..payload_len], .{}) catch return false;
+    if (payload_parsed != .object) return false;
+    const iat_val = payload_parsed.object.get("iat") orelse return false;
     const iat: i64 = switch (iat_val) {
         .integer => |n| n,
         else => return false,
     };
-    const drift = @abs(now_seconds - iat);
-    return drift <= @as(u64, @intCast(@max(max_drift_seconds, 0)));
+    // Widen to i128 so `now - iat` cannot overflow for any pair of i64 values.
+    const drift = @abs(@as(i128, now_seconds) - iat);
+    return drift <= @max(max_drift_seconds, 0);
 }
 
 /// Executes a single raw JSON-RPC 2.0 request (object or batch) against
@@ -128,7 +130,7 @@ pub fn handleJsonRpcBytes(
             if (arr.items.len == 0 or arr.items.len > policy.max_batch_size) {
                 return try encodeErrorEnvelope(allocator, null, jsonrpc.envelope.ErrorCode.INVALID_REQUEST, "Invalid Request");
             }
-            var responses = std.ArrayListUnmanaged(DispatchedItem){};
+            var responses: std.ArrayList(DispatchedItem) = .empty;
             for (arr.items) |item| {
                 const resp: ?DispatchedItem = switch (item) {
                     .object => |obj| try dispatchObject(scratch, obj, handlers, policy),
@@ -286,10 +288,25 @@ fn stringifyBatch(allocator: std.mem.Allocator, responses: []const DispatchedIte
 test "validateJwtBearerWithClock verifies HS256 token against injected ManualClock" {
     const secret = "0123456789abcdef0123456789abcdef";
     const header = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
-    const payload = "{\"iat\":1700000000}";
+    // Consensus clients may add the optional `id` and `clv` claims.
+    for ([_][]const u8{
+        "{\"iat\":1700000000}",
+        "{\"iat\":1700000000,\"exp\":1700000060,\"id\":\"beacon-node-1\",\"clv\":\"Lighthouse/v8.0.0-abcdef12/x86_64-linux\"}",
+    }) |payload| try expectJwtDrift(secret, header, payload);
 
+    // A signed token with an extreme time is refused; it must not overflow.
+    var clock = platform_clock.ManualClock{ .unix_seconds = 1_700_000_000 };
+    for ([_][]const u8{ "{\"iat\":-9223372036854775808}", "{\"iat\":9223372036854775807}" }) |payload| {
+        const auth = try signJwt(secret, header, payload);
+        defer std.testing.allocator.free(auth);
+        try std.testing.expect(!validateJwtBearerWithClock(auth, secret, clock.clock(), 60));
+    }
+}
+
+/// Returns an `Authorization` header value the caller frees.
+fn signJwt(secret: []const u8, header: []const u8, payload: []const u8) ![]u8 {
     var h_buf: [128]u8 = undefined;
-    var p_buf: [128]u8 = undefined;
+    var p_buf: [256]u8 = undefined;
     const h_b64 = std.base64.url_safe_no_pad.Encoder.encode(&h_buf, header);
     const p_b64 = std.base64.url_safe_no_pad.Encoder.encode(&p_buf, payload);
 
@@ -301,7 +318,11 @@ test "validateJwtBearerWithClock verifies HS256 token against injected ManualClo
     var s_buf: [64]u8 = undefined;
     const s_b64 = std.base64.url_safe_no_pad.Encoder.encode(&s_buf, &mac);
 
-    const auth = try std.fmt.allocPrint(std.testing.allocator, "Bearer {s}.{s}", .{ signing_input, s_b64 });
+    return std.fmt.allocPrint(std.testing.allocator, "Bearer {s}.{s}", .{ signing_input, s_b64 });
+}
+
+fn expectJwtDrift(secret: []const u8, header: []const u8, payload: []const u8) !void {
+    const auth = try signJwt(secret, header, payload);
     defer std.testing.allocator.free(auth);
 
     var clock = platform_clock.ManualClock{ .unix_seconds = 1_700_000_030 };
@@ -347,7 +368,7 @@ test "handleJsonRpcBytes enforces policy and dispatches cleanly without sockets"
         .{ .allow_engine_methods = false },
     )).?;
     defer std.testing.allocator.free(blocked);
-    try std.testing.expect(std.mem.indexOf(u8, blocked, "-32601") != null);
+    try std.testing.expect(std.mem.find(u8, blocked, "-32601") != null);
 
     // Notification returns null.
     const notif = try handleJsonRpcBytes(

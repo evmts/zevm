@@ -7,14 +7,14 @@ const runtime = @import("runtime.zig");
 const fixture = @import("fork_root_test.zig");
 
 const url = "https://rpc.example/";
-const h1 = "0x" ++ "11" ** 32;
-const h2 = "0x" ++ "22" ** 32;
-const first_hash = [_]u8{0x11} ** 32;
-const second_hash = [_]u8{0x22} ** 32;
-const a = "0x" ++ "aa" ** 20;
-const b = "0x" ++ "bb" ** 20;
-const c = "0x" ++ "cc" ** 20;
-const zero = "0x" ++ "00" ** 32;
+const h1 = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("11".*))));
+const h2 = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("22".*))));
+const first_hash = @as([32]u8, @splat(0x11));
+const second_hash = @as([32]u8, @splat(0x22));
+const a = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("aa".*))));
+const b = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("bb".*))));
+const c = "0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("cc".*))));
+const zero = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
 
 const Archive = struct {
     canonical: []const u8 = h1,
@@ -124,7 +124,7 @@ test "fork_root_test strict H1 and H2 stay separate across read orders, reorg an
         inline for (.{ .{ a, b }, .{ b, a } }) |order| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
-            const dir = try tmp.dir.realpathAlloc(allocator, ".");
+            const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
             defer allocator.free(dir);
             var archive = Archive{ .scalar = scalar };
             {
@@ -187,7 +187,7 @@ test "fork_root_test strict header failures never poison a retry or change the k
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
     var archive = Archive{};
     inline for (.{ .missing, .wrong_hash, .wrong_height }) |condition| {
@@ -259,7 +259,7 @@ test "fork_root_test malformed proof and code cannot populate strict memory or d
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const dir = try tmp.dir.realpathAlloc(allocator, ".");
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(dir);
     var archive = Archive{};
     {
@@ -296,7 +296,7 @@ test "fork_root_test persistent datadirs reject replacement forks before changin
         if (engine == .flat_lsm and !runtime.NodeRuntime.full_node_enabled) continue;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const dir = try tmp.dir.realpathAlloc(allocator, ".");
+        const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
         defer allocator.free(dir);
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = dir, .storage_engine = engine });
         defer rt.deinit();

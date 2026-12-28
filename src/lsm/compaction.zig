@@ -1,6 +1,7 @@
 //! Leveled compaction: picks what to merge and writes the result.
 //! Level 0 is merged whole; a deeper level gives up its cheapest table.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const durable = @import("../database/kv/durable.zig");
 const native_flat_kv = @import("native_flat_kv.zig");
@@ -135,7 +136,7 @@ const Output = struct {
     column: usize,
     level: usize,
     base_version: *const version_mod.Version,
-    tables: std.ArrayList(*sstable.Table) = .{},
+    tables: std.ArrayList(*sstable.Table) = .empty,
 
     fn nextLive(self: *Output, source: *version_mod.MergeIterator) !?block.Entry {
         // A flush adds to level 0; a compaction consumed its output level's overlap.
@@ -152,14 +153,14 @@ const Output = struct {
         const dir = store.columns[self.column].dir;
         const id = store.next_table_id.fetchAdd(1, .acq_rel);
         var name: sstable.NameBuffer = undefined;
-        const file = try dir.createFile(sstable.fileName(&name, id), .{});
+        const file = try dir.createFile(native_io.handle(), sstable.fileName(&name, id), .{});
         errdefer sstable.deleteFile(dir, id);
-        defer file.close();
+        defer file.close(native_io.handle());
         var arena = std.heap.ArenaAllocator.init(store.allocator);
         defer arena.deinit();
         var writer = sstable.TableWriter{
             .allocator = arena.allocator(),
-            .out = file.writer(try arena.allocator().alloc(u8, 256 * 1024)),
+            .out = file.writer(native_io.handle(), try arena.allocator().alloc(u8, 256 * 1024)),
             .block_bytes = store.options.block_bytes,
         };
         var pending: ?block.Entry = first;

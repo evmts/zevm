@@ -34,7 +34,7 @@ const RunningState = struct {
     codes: std.AutoHashMapUnmanaged([32]u8, []const u8) = .empty,
     trie_accounts: std.StringHashMapUnmanaged(?[]const u8) = .empty,
     trie_storage: std.StringHashMapUnmanaged(?[]const u8) = .empty,
-    history_ops: std.ArrayListUnmanaged(kv_mod.Op) = .empty,
+    history_ops: std.ArrayList(kv_mod.Op) = .empty,
 
     fn currentAccount(self: *RunningState, ah: [32]u8) !?codec.AccountRecord {
         if (self.accounts.get(ah)) |rec| return rec;
@@ -122,7 +122,7 @@ pub fn flushChainAtomic(
         }
     }
 
-    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var ops = std.ArrayList(kv_mod.Op).empty;
     const est_ops = state.codes.count() + state.accounts.count() + state.storage.count() +
         state.trie_accounts.count() + state.trie_storage.count() + state.history_ops.items.len + 2;
     try ops.ensureTotalCapacity(arena, est_ops);
@@ -163,7 +163,7 @@ fn flushSingleLayerAtomic(
     const total_cap = blk.codes.count() + blk.accounts.count() + blk.storage.count() +
         blk.trie_accounts.count() + blk.trie_storage.count() + hist_cap + 2;
 
-    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    var ops = std.ArrayList(kv_mod.Op).empty;
     try ops.ensureTotalCapacity(arena, total_cap);
 
     var code_it = blk.codes.iterator();
@@ -249,7 +249,7 @@ fn readBaseStorage(db: *flat_db.FlatDb, sk: [64]u8) !u256 {
 
 fn appendAccountPreimageOps(
     arena: std.mem.Allocator,
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
     block_num: u64,
     ah: [32]u8,
     prev: ?codec.AccountRecord,
@@ -266,7 +266,7 @@ fn appendAccountPreimageOps(
 
 fn appendStoragePreimageOps(
     arena: std.mem.Allocator,
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
     block_num: u64,
     sk: [64]u8,
     prev: u256,
@@ -350,7 +350,7 @@ fn applyContractWipe(
     rec_hist: bool,
     wiped_recorded: *std.AutoHashMapUnmanaged([64]u8, void),
 ) !void {
-    var live_keys = std.ArrayListUnmanaged([64]u8).empty;
+    var live_keys = std.ArrayList([64]u8).empty;
     var s_it = state.storage.iterator();
     while (s_it.next()) |entry| {
         if (!std.mem.eql(u8, entry.key_ptr.*[0..32], &ah)) continue;
@@ -384,7 +384,7 @@ fn dropStorageTriePrefix(
     map: *std.StringHashMapUnmanaged(?[]const u8),
     ah: [32]u8,
 ) !void {
-    var doomed = std.ArrayListUnmanaged([]const u8).empty;
+    var doomed = std.ArrayList([]const u8).empty;
     var it = map.keyIterator();
     while (it.next()) |k| {
         if (k.len >= 32 and std.mem.eql(u8, k.*[0..32], &ah)) {
@@ -406,7 +406,7 @@ fn mergeTrieMap(
     }
 }
 
-fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv_mod.Op)) !void {
+fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayList(kv_mod.Op)) !void {
     var wipe_it = state.wiped.keyIterator();
     while (wipe_it.next()) |ah_ptr| {
         const ah = ah_ptr.*;
@@ -435,7 +435,7 @@ fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv
     }
 }
 
-fn emitFinalStateOps(state: *RunningState, ops: *std.ArrayListUnmanaged(kv_mod.Op)) !void {
+fn emitFinalStateOps(state: *RunningState, ops: *std.ArrayList(kv_mod.Op)) !void {
     var code_it = state.codes.iterator();
     while (code_it.next()) |entry| {
         const k = try state.arena.dupe(u8, &entry.key_ptr.*);
@@ -471,7 +471,7 @@ fn emitTrieMap(
     arena: std.mem.Allocator,
     column: kv_mod.Column,
     map: *const std.StringHashMapUnmanaged(?[]const u8),
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
 ) !void {
     var it = map.iterator();
     while (it.next()) |entry| {
@@ -488,7 +488,7 @@ fn appendHistoryPruning(
     db: *flat_db.FlatDb,
     arena: std.mem.Allocator,
     new_floor: u64,
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
 ) !PruneResult {
     if (new_floor <= db.history_floor) return .{ .floor = db.history_floor };
 
@@ -528,7 +528,7 @@ fn appendCorrespondingIndexDelete(
     blk_num: u64,
     kind: u8,
     subject: []const u8,
-    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+    ops: *std.ArrayList(kv_mod.Op),
 ) !void {
     if (kind == keys.kind_account and subject.len == 32) {
         const ik = keys.historyAccountIndex(subject[0..32].*, blk_num);
@@ -646,23 +646,23 @@ test "multi-block flush preserves exact history across repeated writes, wipes, a
     defer db.deinit();
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const h3 = [_]u8{3} ** 32;
-    const ah = keys.accountHash([_]u8{0xaa} ** 20);
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const h3 = @as([32]u8, @splat(3));
+    const ah = keys.accountHash(@as([20]u8, @splat(0xaa)));
     const sh1 = keys.slotHash(1);
     const sh2 = keys.slotHash(2);
     const sk1 = keys.storageKey(ah, sh1);
     const sk2 = keys.storageKey(ah, sh2);
 
     // Block 1: create account (bal=100) and slot 1 = 55.
-    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x11} ** 32);
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, @as([32]u8, @splat(0x11)));
     try l1.putAccount(ah, .{ .nonce = 1, .balance = 100 });
     try l1.putStorage(sk1, 55);
     try db.pushLayer(l1);
 
     // Block 2: update bal=200, wipe storage (SELFDESTRUCT/recreate), write slot 2 = 77.
-    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, [_]u8{0x22} ** 32);
+    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, @as([32]u8, @splat(0x22)));
     try l2.putAccount(ah, .{ .nonce = 2, .balance = 200 });
     try l2.markStorageWiped(ah);
     try l2.putStorage(sk2, 77);
@@ -672,7 +672,7 @@ test "multi-block flush preserves exact history across repeated writes, wipes, a
     try db.flushTo(h2, true);
 
     // Block 3 stays unpersisted in LayerTree: update bal=300, slot 2 = 88.
-    var l3 = layer_mod.BlockLayer.init(allocator, 3, h3, h2, [_]u8{0x33} ** 32);
+    var l3 = layer_mod.BlockLayer.init(allocator, 3, h3, h2, @as([32]u8, @splat(0x33)));
     try l3.putAccount(ah, .{ .nonce = 3, .balance = 300 });
     try l3.putStorage(sk2, 88);
     try db.pushLayer(l3);
@@ -757,14 +757,14 @@ test "single-layer flush fast path preserves exact history and next_prune_block 
     });
     defer db.deinit();
 
-    const ah = keys.accountHash([_]u8{0x55} ** 20);
+    const ah = keys.accountHash(@as([20]u8, @splat(0x55)));
     const sh = keys.slotHash(9);
     const sk = keys.storageKey(ah, sh);
     var parent = db.persistedMarker().hash;
 
     // Flush blocks 1001..1010 one by one via single-layer fast path.
     for (1001..1011) |bn| {
-        var bh = [_]u8{0} ** 32;
+        var bh = @as([32]u8, @splat(0));
         std.mem.writeInt(u64, bh[0..8], bn, .big);
         var l = layer_mod.BlockLayer.init(allocator, bn, bh, parent, bh);
         try l.putAccount(ah, .{ .nonce = bn, .balance = bn * 10 });
@@ -789,7 +789,7 @@ test "single-layer flush fast path preserves exact history and next_prune_block 
     // Lower retention so block 1011 advances floor to 1002 (>= next_prune_block 1001): must scan & prune!
     const scans_before = counting.history_iter_calls;
     db.options.history_retention = 9;
-    var bh11 = [_]u8{0} ** 32;
+    var bh11 = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, bh11[0..8], 1011, .big);
     var l11 = layer_mod.BlockLayer.init(allocator, 1011, bh11, parent, bh11);
     try l11.putAccount(ah, .{ .nonce = 1011, .balance = 10110 });

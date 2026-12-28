@@ -55,19 +55,19 @@ pub fn runCase(parent_allocator: std.mem.Allocator, case: std.json.Value) !void 
 
 /// Returns sorted fixture paths relative to `root_path`. Free with
 /// `freeFixtureFiles`.
-pub fn listFixtureFiles(allocator: std.mem.Allocator, root_path: []const u8) ![][]u8 {
-    var dir = try std.fs.openDirAbsolute(root_path, .{ .iterate = true });
-    defer dir.close();
+pub fn listFixtureFiles(io: std.Io, allocator: std.mem.Allocator, root_path: []const u8) ![][]u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true });
+    defer dir.close(io);
 
     var walker = try dir.walk(allocator);
     defer walker.deinit();
 
-    var files = std.ArrayList([]u8){};
+    var files: std.ArrayList([]u8) = .empty;
     errdefer {
         for (files.items) |file| allocator.free(file);
         files.deinit(allocator);
     }
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".json")) continue;
         try files.append(allocator, try allocator.dupe(u8, entry.path));
     }
@@ -106,7 +106,7 @@ fn encodeJson(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
             return primitives.Rlp.encode(allocator, @as(u64, @intCast(number)));
         },
         .array => |items| {
-            var payload = std.ArrayList(u8){};
+            var payload: std.ArrayList(u8) = .empty;
             defer payload.deinit(allocator);
             for (items.items) |item| {
                 const encoded = try encodeJson(allocator, item);
@@ -123,7 +123,7 @@ fn encodeData(allocator: std.mem.Allocator, data: primitives.Rlp.Data) ![]u8 {
     switch (data) {
         .String => |bytes| return primitives.Rlp.encodeBytes(allocator, bytes),
         .List => |items| {
-            var payload = std.ArrayList(u8){};
+            var payload: std.ArrayList(u8) = .empty;
             defer payload.deinit(allocator);
             for (items) |item| {
                 const encoded = try encodeData(allocator, item);
@@ -136,7 +136,7 @@ fn encodeData(allocator: std.mem.Allocator, data: primitives.Rlp.Data) ![]u8 {
 }
 
 fn wrapList(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
-    var result = std.ArrayList(u8){};
+    var result: std.ArrayList(u8) = .empty;
     errdefer result.deinit(allocator);
     if (payload.len < 56) {
         try result.append(allocator, 0xc0 + @as(u8, @intCast(payload.len)));
@@ -153,7 +153,7 @@ fn wrapList(allocator: std.mem.Allocator, payload: []const u8) ![]u8 {
 /// Converts an unsigned decimal string to minimal big-endian bytes. Zero is empty.
 fn decimalToBytes(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     if (text.len == 0) return CaseError.InvalidFixture;
-    var bytes = std.ArrayList(u8){};
+    var bytes: std.ArrayList(u8) = .empty;
     errdefer bytes.deinit(allocator);
     for (text) |char| {
         if (char < '0' or char > '9') return CaseError.InvalidFixture;
@@ -170,13 +170,13 @@ fn decimalToBytes(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
     return bytes.toOwnedSlice(allocator);
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     var gpa = std.heap.DebugAllocator(.{}){};
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) {
         std.debug.print("usage: rlp-tests <repo-root>\n", .{});
         return error.MissingArgument;
@@ -184,7 +184,7 @@ pub fn main() !void {
 
     const root_path = try std.fs.path.join(allocator, &.{ args[1], fixture_root });
     defer allocator.free(root_path);
-    const files = try listFixtureFiles(allocator, root_path);
+    const files = try listFixtureFiles(io, allocator, root_path);
     defer freeFixtureFiles(allocator, files);
     if (files.len == 0) return CaseError.InvalidFixture;
 
@@ -193,7 +193,7 @@ pub fn main() !void {
     for (files) |relative_path| {
         const path = try std.fs.path.join(allocator, &.{ root_path, relative_path });
         defer allocator.free(path);
-        const bytes = try std.fs.cwd().readFileAlloc(allocator, path, 32 * 1024 * 1024);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(32 * 1024 * 1024));
         defer allocator.free(bytes);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
         defer parsed.deinit();

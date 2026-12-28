@@ -15,7 +15,7 @@ pub const CompareOptions = struct {
 };
 
 pub const CompareResult = struct {
-    payload_pairs: std.ArrayListUnmanaged(PayloadIdPair) = .empty,
+    payload_pairs: std.ArrayList(PayloadIdPair) = .empty,
 };
 
 /// Returns true for client-local or inherently nondeterministic RPC methods
@@ -57,11 +57,11 @@ pub fn compareRawJsonResponses(
     method: []const u8,
     geth_raw: []const u8,
     zevm_raw: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
+    diffs: *std.ArrayList([]const u8),
 ) !void {
     const g = try std.json.parseFromSliceLeaky(std.json.Value, arena, geth_raw, .{});
     const z = try std.json.parseFromSliceLeaky(std.json.Value, arena, zevm_raw, .{});
-    var pairs = std.ArrayListUnmanaged(PayloadIdPair).empty;
+    var pairs = std.ArrayList(PayloadIdPair).empty;
     try compareEnvelopes(arena, method, g, z, "$", diffs, &pairs, .{ .include_values = true });
 }
 
@@ -70,7 +70,7 @@ pub fn compareResponsesWithRequest(
     request_raw: []const u8,
     geth_raw: []const u8,
     zevm_raw: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
+    diffs: *std.ArrayList([]const u8),
 ) !CompareResult {
     return compareResponsesWithOptions(arena, request_raw, geth_raw, zevm_raw, diffs, .{});
 }
@@ -83,7 +83,7 @@ pub fn compareResponsesWithOptions(
     request_raw: []const u8,
     geth_raw: []const u8,
     zevm_raw: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
+    diffs: *std.ArrayList([]const u8),
     opts: CompareOptions,
 ) !CompareResult {
     const req = std.json.parseFromSliceLeaky(std.json.Value, arena, request_raw, .{}) catch std.json.Value.null;
@@ -108,8 +108,8 @@ fn compareBatchById(
     req: std.json.Value,
     g: std.json.Value,
     z: std.json.Value,
-    diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    diffs: *std.ArrayList([]const u8),
+    out_pairs: *std.ArrayList(PayloadIdPair),
     opts: CompareOptions,
 ) !void {
     if (g != .array or z != .array) {
@@ -205,8 +205,8 @@ fn compareEnvelopes(
     g: std.json.Value,
     z: std.json.Value,
     path: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    diffs: *std.ArrayList([]const u8),
+    out_pairs: *std.ArrayList(PayloadIdPair),
     opts: CompareOptions,
 ) anyerror!void {
     if (g != .object or z != .object) {
@@ -285,12 +285,12 @@ pub fn deepDiffJson(
     g: std.json.Value,
     z: std.json.Value,
     path: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    diffs: *std.ArrayList([]const u8),
+    out_pairs: *std.ArrayList(PayloadIdPair),
     opts: CompareOptions,
 ) anyerror!void {
     if (diffs.items.len >= MAX_DIFFS_COLLECTED) return;
-    if (@intFromEnum(g) != @intFromEnum(z)) {
+    if (@backingInt(g) != @backingInt(z)) {
         try appendDiff(arena, diffs, "{s}: type mismatch geth={s} zevm={s}", .{ path, @tagName(g), @tagName(z) });
         return;
     }
@@ -365,8 +365,8 @@ fn diffArrays(
     ga: std.json.Array,
     za: std.json.Array,
     path: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    diffs: *std.ArrayList([]const u8),
+    out_pairs: *std.ArrayList(PayloadIdPair),
     opts: CompareOptions,
 ) !void {
     if (ga.items.len != za.items.len) {
@@ -385,8 +385,8 @@ fn diffObjects(
     go: std.json.ObjectMap,
     zo: std.json.ObjectMap,
     path: []const u8,
-    diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    diffs: *std.ArrayList([]const u8),
+    out_pairs: *std.ArrayList(PayloadIdPair),
     opts: CompareOptions,
 ) !void {
     var git = go.iterator();
@@ -445,11 +445,11 @@ fn handleEngineSpecialField(
     zv: std.json.Value,
     path: []const u8,
     arena: std.mem.Allocator,
-    diffs: *std.ArrayListUnmanaged([]const u8),
-    out_pairs: *std.ArrayListUnmanaged(PayloadIdPair),
+    diffs: *std.ArrayList([]const u8),
+    out_pairs: *std.ArrayList(PayloadIdPair),
 ) !bool {
     if (std.mem.eql(u8, key, "payloadId") and std.mem.startsWith(u8, method, "engine_forkchoiceUpdated")) {
-        if (@intFromEnum(gv) != @intFromEnum(zv)) {
+        if (@backingInt(gv) != @backingInt(zv)) {
             try appendDiff(arena, diffs, "{s}: nullability/type mismatch geth={s} zevm={s}", .{
                 path,
                 @tagName(gv),
@@ -465,13 +465,13 @@ fn handleEngineSpecialField(
     if (std.mem.startsWith(u8, method, "engine_getPayload") and
         (std.mem.eql(u8, key, "extraData") or std.mem.eql(u8, key, "gasLimit") or std.mem.eql(u8, key, "blockHash")))
     {
-        if (@intFromEnum(gv) != @intFromEnum(zv)) {
+        if (@backingInt(gv) != @backingInt(zv)) {
             try appendDiff(arena, diffs, "{s}: type mismatch geth={s} zevm={s}", .{ path, @tagName(gv), @tagName(zv) });
         }
         return true;
     }
     if (std.mem.eql(u8, key, "validationError") and std.mem.startsWith(u8, method, "engine_")) {
-        if (@intFromEnum(gv) != @intFromEnum(zv)) {
+        if (@backingInt(gv) != @backingInt(zv)) {
             try appendDiff(arena, diffs, "{s}: nullability/type mismatch geth={s} zevm={s}", .{
                 path,
                 @tagName(gv),
@@ -485,7 +485,7 @@ fn handleEngineSpecialField(
 
 fn appendDiff(
     arena: std.mem.Allocator,
-    diffs: *std.ArrayListUnmanaged([]const u8),
+    diffs: *std.ArrayList([]const u8),
     comptime fmt: []const u8,
     args: anytype,
 ) !void {
@@ -494,7 +494,7 @@ fn appendDiff(
 }
 
 pub fn joinDiffs(arena: std.mem.Allocator, items: []const []const u8) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out: std.ArrayList(u8) = .empty;
     for (items, 0..) |item, i| {
         if (i > 0) try out.appendSlice(arena, " | ");
         try out.appendSlice(arena, item);
@@ -585,19 +585,19 @@ fn redactJsonValue(
             break :blk .{ .array = copy };
         },
         .object => |obj| blk: {
-            var copy = std.json.ObjectMap.init(arena);
+            var copy: std.json.ObjectMap = .empty;
             var it = obj.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
                 // Always normalize/hash long or punctuation-bearing keys at every depth.
                 const out_key = formatPathKey(arena, k, false);
                 if (isSensitiveKey(k)) {
-                    try copy.put(out_key, .{ .string = "[REDACTED]" });
+                    try copy.put(arena, out_key, .{ .string = "[REDACTED]" });
                 } else if (in_envelope_error and std.mem.eql(u8, k, "code") and
                     (e.value_ptr.* == .integer or e.value_ptr.* == .float or e.value_ptr.* == .number_string))
                 {
                     // Preserve strictly an immediate numeric `error.code` under top-level envelope `error`.
-                    try copy.put(out_key, e.value_ptr.*);
+                    try copy.put(arena, out_key, e.value_ptr.*);
                 } else {
                     const child_is_env_err = is_envelope_root and
                         std.mem.eql(u8, k, "error") and e.value_ptr.* == .object;
@@ -610,7 +610,7 @@ fn redactJsonValue(
                         false,
                         child_is_env_err,
                     );
-                    try copy.put(out_key, child_val);
+                    try copy.put(arena, out_key, child_val);
                 }
             }
             break :blk .{ .object = copy };
@@ -651,7 +651,7 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
     const arena = arena_state.allocator();
 
     // 1. Batched 2x FCU captures BOTH payloadId pairs.
-    var diffs = std.ArrayListUnmanaged([]const u8).empty;
+    var diffs = std.ArrayList([]const u8).empty;
     const fcu_batch_req =
         "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}," ++
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"engine_forkchoiceUpdatedV3\",\"params\":[]}]";
@@ -674,13 +674,13 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
     const secret_z = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"SECRET_ZEVM_MARKER_456\"}";
     _ = try compareResponsesWithOptions(arena, call_req, secret_g, secret_z, &diffs, .{ .include_values = false });
     try std.testing.expectEqual(@as(usize, 1), diffs.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, diffs.items[0], "SECRET_GETH_MARKER_123") == null);
-    try std.testing.expect(std.mem.indexOf(u8, diffs.items[0], "SECRET_ZEVM_MARKER_456") == null);
-    try std.testing.expect(std.mem.indexOf(u8, diffs.items[0], "sha256=") != null);
+    try std.testing.expect(std.mem.find(u8, diffs.items[0], "SECRET_GETH_MARKER_123") == null);
+    try std.testing.expect(std.mem.find(u8, diffs.items[0], "SECRET_ZEVM_MARKER_456") == null);
+    try std.testing.expect(std.mem.find(u8, diffs.items[0], "sha256=") != null);
 
     // 3. Redacted body is valid JSON and strips sensitive values completely.
     const red = redactForDiagnostics(arena, secret_g, 4096);
-    try std.testing.expect(std.mem.indexOf(u8, red, "SECRET_GETH_MARKER_123") == null);
+    try std.testing.expect(std.mem.find(u8, red, "SECRET_GETH_MARKER_123") == null);
     var parsed_red = try std.json.parseFromSlice(std.json.Value, allocator, red, .{});
     defer parsed_red.deinit();
 
@@ -708,24 +708,24 @@ test "shadow_diff_compare validates multi-FCU payloadId pairs, redacted summarie
     try std.testing.expect(diffs.items.len >= 3);
     const joined = try joinDiffs(arena, diffs.items);
     for ([_][]const u8{ "SECRET_REQ_ID", "987654321", "123456789", "424242", "true", "false", "secret!punct!key" }) |tok| {
-        try std.testing.expect(std.mem.indexOf(u8, joined, tok) == null);
+        try std.testing.expect(std.mem.find(u8, joined, tok) == null);
     }
     const red_scalar = redactForDiagnostics(arena, scalar_g, 4096);
     for ([_][]const u8{ "SECRET_REQ_ID", "987654321", "424242", "true", "secret!punct!key" }) |tok| {
-        try std.testing.expect(std.mem.indexOf(u8, red_scalar, tok) == null);
+        try std.testing.expect(std.mem.find(u8, red_scalar, tok) == null);
     }
     // Top-level error.code IS preserved, while nested result.error.code MUST be redacted!
     const red_err = redactForDiagnostics(arena, err_g, 4096);
-    try std.testing.expect(std.mem.indexOf(u8, red_err, "\"code\":3") != null);
+    try std.testing.expect(std.mem.find(u8, red_err, "\"code\":3") != null);
     const nested_err = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"error\":{\"code\":77777}}}";
     const red_nested = redactForDiagnostics(arena, nested_err, 4096);
-    try std.testing.expect(std.mem.indexOf(u8, red_nested, "77777") == null);
+    try std.testing.expect(std.mem.find(u8, red_nested, "77777") == null);
     const malformed_code_obj = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":{\"code\":88888}}}";
     const red_malformed = redactForDiagnostics(arena, malformed_code_obj, 4096);
-    try std.testing.expect(std.mem.indexOf(u8, red_malformed, "88888") == null);
+    try std.testing.expect(std.mem.find(u8, red_malformed, "88888") == null);
     const batch_err = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000}}]";
     const red_batch_err = redactForDiagnostics(arena, batch_err, 4096);
-    try std.testing.expect(std.mem.indexOf(u8, red_batch_err, "-32000") != null);
+    try std.testing.expect(std.mem.find(u8, red_batch_err, "-32000") != null);
 
     // 7. Batch comparison MUST reject duplicate response IDs (1 Geth vs 2 identical ZEVM, or 2 Geth vs 1 ZEVM).
     diffs.clearRetainingCapacity();
@@ -764,7 +764,7 @@ test "history: preserve only an immediate numeric error code under object and ba
         const input = if (batched) try std.mem.concat(arena, u8, &.{ "[", envelope, "]" }) else envelope;
         const clean = redactForDiagnostics(arena, input, 4096);
         const decoded = try std.json.parseFromSliceLeaky(std.json.Value, arena, clean, .{});
-        try std.testing.expectEqual(variant == 0, std.mem.indexOf(u8, clean, number) != null);
+        try std.testing.expectEqual(variant == 0, std.mem.find(u8, clean, number) != null);
         if (variant == 0) {
             const root = if (batched) decoded.array.items[0] else decoded;
             try std.testing.expectEqual(@as(i64, marker), root.object.get("error").?.object.get("code").?.integer);
@@ -800,10 +800,10 @@ test "history: correlate reordered payload IDs and reject duplicate responses wi
                 return std.mem.concat(a, u8, &.{ "[", try std.mem.join(a, ",", rows), "]" });
             }
         }.batch;
-        var diffs = std.ArrayListUnmanaged([]const u8).empty;
+        var diffs = std.ArrayList([]const u8).empty;
         const result = try compareResponsesWithRequest(arena, try render(arena, &requests), try render(arena, left), try render(arena, right), &diffs);
         try std.testing.expectEqual(@as(usize, 4), result.payload_pairs.items.len);
-        var seen = [_]bool{false} ** 4;
+        var seen = @as([4]bool, @splat(false));
         for (result.payload_pairs.items) |pair| {
             try std.testing.expectEqual(pair.geth_id[3], pair.zevm_id[3]);
             seen[pair.geth_id[3] - '0'] = true;
@@ -811,8 +811,8 @@ test "history: correlate reordered payload IDs and reject duplicate responses wi
         try std.testing.expectEqualSlices(bool, &.{ true, true, true, true }, &seen);
         try std.testing.expectEqual(left.len + right.len - 8, diffs.items.len);
         for (diffs.items) |diff| {
-            try std.testing.expect(std.mem.indexOf(u8, diff, "duplicate response id") != null);
-            try std.testing.expect(std.mem.indexOf(u8, diff, "private-request-id") == null);
+            try std.testing.expect(std.mem.find(u8, diff, "duplicate response id") != null);
+            try std.testing.expect(std.mem.find(u8, diff, "private-request-id") == null);
         }
     }
 }

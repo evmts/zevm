@@ -82,7 +82,7 @@ fn gather(out: *[max_forks]u64, forks: []const u64, floor: u64) usize {
     var len: usize = 0;
     for (forks) |fork| {
         if (fork <= floor or fork == unscheduled) continue;
-        if (std.mem.indexOfScalar(u64, out[0..len], fork) != null) continue;
+        if (std.mem.findScalar(u64, out[0..len], fork) != null) continue;
         if (len == max_forks) break;
         out[len] = fork;
         len += 1;

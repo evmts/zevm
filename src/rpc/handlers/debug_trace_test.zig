@@ -6,12 +6,12 @@ const server = @import("../server.zig");
 const runtime = @import("../../node/runtime.zig");
 
 const sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
-const recipient = "0x" ++ "00" ** 19 ++ "20";
-const contract = "0x" ++ "00" ** 19 ++ "10";
-const nested = "0x" ++ "00" ** 19 ++ "11";
+const recipient = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "20";
+const contract = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "10";
+const nested = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "11";
 const call_config = "{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true}}";
 const only_top_config = "{\"tracer\":\"callTracer\",\"tracerConfig\":{\"withLog\":true,\"onlyTopCall\":true}}";
-const call_value = "00" ** 31 ++ "2a";
+const call_value = (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "2a";
 
 fn rpc(
     handlers: *const dispatcher.HandlerRegistry,
@@ -87,7 +87,7 @@ test "historical plain transfer returns the receipt gas and an EOA call frame" {
     try std.testing.expectEqualStrings("0x5208", frame.get("gasUsed").?.string);
     try std.testing.expectEqualStrings("0x1", frame.get("value").?.string);
 
-    const missing = try trace(&handlers, "debug_traceTransaction", "0x" ++ "00" ** 32, null);
+    const missing = try trace(&handlers, "debug_traceTransaction", "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*)))), null);
     defer missing.deinit();
     try std.testing.expectEqual(@as(i64, -32000), missing.value.object.get("error").?.object.get("code").?.integer);
 }
@@ -149,7 +149,7 @@ test "historical block traces replay same-block writes, nested reverts and logs 
         if (std.mem.eql(u8, op, "SLOAD")) {
             saw_storage = true;
             const storage = step.object.get("storage").?.object;
-            try std.testing.expectEqualStrings("0x" ++ call_value, storage.get("0x" ++ "00" ** 32).?.string);
+            try std.testing.expectEqualStrings("0x" ++ call_value, storage.get("0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))))).?.string);
         }
     }
     try std.testing.expect(saw_nested_revert and saw_storage);

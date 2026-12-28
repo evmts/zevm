@@ -54,9 +54,9 @@ pub fn extractBlockHints(
     var seen_slots = std.AutoHashMapUnmanaged(SlotHint, void).empty;
     defer seen_slots.deinit(allocator);
 
-    var addrs = std.ArrayListUnmanaged([20]u8).empty;
+    var addrs = std.ArrayList([20]u8).empty;
     errdefer addrs.deinit(allocator);
-    var slots = std.ArrayListUnmanaged(SlotHint).empty;
+    var slots = std.ArrayList(SlotHint).empty;
     errdefer slots.deinit(allocator);
 
     try addUniqueAddr(allocator, &seen_addrs, &addrs, block.header.beneficiary.bytes);
@@ -97,9 +97,9 @@ pub fn extractPreparedHints(
     var seen_slots = std.AutoHashMapUnmanaged(SlotHint, void).empty;
     defer seen_slots.deinit(allocator);
 
-    var addrs = std.ArrayListUnmanaged([20]u8).empty;
+    var addrs = std.ArrayList([20]u8).empty;
     errdefer addrs.deinit(allocator);
-    var slots = std.ArrayListUnmanaged(SlotHint).empty;
+    var slots = std.ArrayList(SlotHint).empty;
     errdefer slots.deinit(allocator);
 
     try addUniqueAddr(allocator, &seen_addrs, &addrs, block.header.beneficiary.bytes);
@@ -124,9 +124,9 @@ pub fn extractPreparedHints(
 fn addEnvelopeHints(
     allocator: std.mem.Allocator,
     seen_addrs: *std.AutoHashMapUnmanaged([20]u8, void),
-    addrs: *std.ArrayListUnmanaged([20]u8),
+    addrs: *std.ArrayList([20]u8),
     seen_slots: *std.AutoHashMapUnmanaged(SlotHint, void),
-    slots: *std.ArrayListUnmanaged(SlotHint),
+    slots: *std.ArrayList(SlotHint),
     decoded: tx_encoding.DecodedEnvelope,
 ) !void {
     switch (decoded) {
@@ -158,7 +158,7 @@ fn addEnvelopeHints(
 fn addUniqueAddr(
     allocator: std.mem.Allocator,
     seen: *std.AutoHashMapUnmanaged([20]u8, void),
-    out: *std.ArrayListUnmanaged([20]u8),
+    out: *std.ArrayList([20]u8),
     addr: [20]u8,
 ) !void {
     const gop = try seen.getOrPut(allocator, addr);
@@ -168,9 +168,9 @@ fn addUniqueAddr(
 fn addAccessListHints(
     allocator: std.mem.Allocator,
     seen_addrs: *std.AutoHashMapUnmanaged([20]u8, void),
-    addrs: *std.ArrayListUnmanaged([20]u8),
+    addrs: *std.ArrayList([20]u8),
     seen_slots: *std.AutoHashMapUnmanaged(SlotHint, void),
-    slots: *std.ArrayListUnmanaged(SlotHint),
+    slots: *std.ArrayList(SlotHint),
     access_list: []const primitives.Transaction.AccessListItem,
 ) !void {
     for (access_list) |item| {
@@ -195,10 +195,10 @@ const PrefetchJob = struct {
 
     fn run(raw: *anyopaque) void {
         const self: *PrefetchJob = @ptrCast(@alignCast(raw));
-        var scratch = std.ArrayList(u8){};
+        var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(self.allocator);
 
-        var acct_hashes = std.ArrayListUnmanaged([32]u8).empty;
+        var acct_hashes = std.ArrayList([32]u8).empty;
         defer acct_hashes.deinit(self.allocator);
         acct_hashes.ensureTotalCapacity(self.allocator, self.addresses.len) catch {};
 
@@ -221,7 +221,7 @@ const PrefetchJob = struct {
             }
         }
 
-        var slot_keys = std.ArrayListUnmanaged([64]u8).empty;
+        var slot_keys = std.ArrayList([64]u8).empty;
         defer slot_keys.deinit(self.allocator);
         slot_keys.ensureTotalCapacity(self.allocator, self.slots.len) catch {};
         for (self.slots) |s| {
@@ -241,7 +241,7 @@ const PrefetchJob = struct {
         // deep SSTable blocks are resident in `BlockCache` before merkleization.
         if (acct_hashes.items.len > 0) {
             if (self.cancelled.load(.acquire)) return;
-            var root_buf = std.ArrayList(u8){};
+            var root_buf = std.ArrayList(u8).empty;
             defer root_buf.deinit(self.allocator);
             const root_pk = path_key.encodePath(&.{});
             const has_root = self.kv.get(.trie_accounts, root_pk.slice(), &root_buf, self.allocator) catch false;
@@ -331,7 +331,7 @@ pub const Prewarmer = struct {
     kv: kv_mod.KvBackend,
     exec: executor_mod.Executor,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    jobs: std.ArrayListUnmanaged(PrefetchJob) = .empty,
+    jobs: std.ArrayList(PrefetchJob) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, exec: executor_mod.Executor) Prewarmer {
         return .{ .allocator = allocator, .kv = kv, .exec = exec };
@@ -394,7 +394,7 @@ test "Prewarmer is a clean no-op on InlineExecutor and drains cleanly" {
     var pw = Prewarmer.init(allocator, mem.backend(), executor_mod.InlineExecutor.executor());
     defer pw.deinit();
 
-    const addrs = [_][20]u8{ [_]u8{1} ** 20, [_]u8{2} ** 20 };
+    const addrs = [_][20]u8{ @as([20]u8, @splat(1)), @as([20]u8, @splat(2)) };
     const slots = [_]SlotHint{.{ .address = addrs[0], .slot = 9 }};
     try std.testing.expectEqual(@as(usize, 0), try pw.start(.{ .addresses = &addrs, .slots = &slots }));
     pw.cancelAndDrain();
@@ -402,12 +402,12 @@ test "Prewarmer is a clean no-op on InlineExecutor and drains cleanly" {
 
 test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and access-list slots" {
     const allocator = std.testing.allocator;
-    const beneficiary = primitives.Address{ .bytes = [_]u8{0x11} ** 20 };
-    const w_addr = primitives.Address{ .bytes = [_]u8{0x22} ** 20 };
-    const sender = [_]u8{0x33} ** 20;
-    const target = primitives.Address{ .bytes = [_]u8{0x44} ** 20 };
-    const al_addr = primitives.Address{ .bytes = [_]u8{0x55} ** 20 };
-    var slot_be: [32]u8 = [_]u8{0} ** 32;
+    const beneficiary = primitives.Address{ .bytes = @as([20]u8, @splat(0x11)) };
+    const w_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) };
+    const sender = @as([20]u8, @splat(0x33));
+    const target = primitives.Address{ .bytes = @as([20]u8, @splat(0x44)) };
+    const al_addr = primitives.Address{ .bytes = @as([20]u8, @splat(0x55)) };
+    var slot_be: [32]u8 = @as([32]u8, @splat(0));
     slot_be[31] = 0x2a;
 
     // Build a real EIP-1559 envelope (0x02 || RLP([chain_id, nonce, tip, ...])).
@@ -415,7 +415,7 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
         fn call(a: std.mem.Allocator, items: []const []const u8) ![]u8 {
             var total: usize = 0;
             for (items) |it| total += it.len;
-            var out = std.ArrayList(u8){};
+            var out: std.ArrayList(u8) = .empty;
             if (total <= 55) {
                 try out.append(a, @intCast(0xc0 + total));
             } else {
@@ -435,8 +435,8 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
     const slot_list = try wrapList(a, &.{ enc_slot, enc_slot });
     const al_entry = try wrapList(a, &.{ try primitives.Rlp.encodeBytes(a, &al_addr.bytes), slot_list });
     const al_list = try wrapList(a, &.{al_entry});
-    const r_bytes = [_]u8{1} ** 32;
-    const s_bytes = [_]u8{1} ** 32;
+    const r_bytes = @as([32]u8, @splat(1));
+    const s_bytes = @as([32]u8, @splat(1));
     const tx_body = try wrapList(a, &.{
         try primitives.Rlp.encode(a, @as(u64, 1)),
         try primitives.Rlp.encode(a, @as(u64, 0)),
@@ -470,7 +470,7 @@ test "extractBlockHints deduplicates beneficiary, withdrawals, senders, and acce
             .ommers = &.{},
             .withdrawals = &withdrawals,
         },
-        .hash = [_]u8{0} ** 32,
+        .hash = @as([32]u8, @splat(0)),
         .size = 0,
     };
 
@@ -491,7 +491,7 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
 
     const CountingKv = struct {
         inner: kv_mod.KvBackend,
-        reads: [kv_mod.Column.count]usize = [_]usize{0} ** kv_mod.Column.count,
+        reads: [kv_mod.Column.count]usize = @as([kv_mod.Column.count]usize, @splat(0)),
 
         const vtable = kv_mod.KvBackend.VTable{
             .get = getFn,
@@ -513,7 +513,7 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
             alloc: std.mem.Allocator,
         ) kv_mod.Error!bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.reads[@intFromEnum(col)] += 1;
+            self.reads[@backingInt(col)] += 1;
             return self.inner.get(col, key, out, alloc);
         }
 
@@ -571,7 +571,7 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
         fn drainFn(_: *anyopaque) void {}
     };
 
-    const addr = [_]u8{0xaa} ** 20;
+    const addr = @as([20]u8, @splat(0xaa));
     var ah: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(&addr, &ah, .{});
     const code_bytes = [_]u8{ 0x60, 0x00, 0x60, 0x00, 0xf3 };
@@ -587,7 +587,7 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
 
     // Build a 2-level branch -> leaf account trie and storage trie along `ah` and `sh`.
     const acct_nibs = path_key.Nibbles.fromHash(ah);
-    var leaf_val = [_]u8{0x42} ** 40;
+    var leaf_val = @as([40]u8, @splat(0x42));
     const acct_leaf = node_codec.Node{ .leaf = .{
         .suffix = path_key.Nibbles.fromSlice(acct_nibs.buf[1..]),
         .value = &leaf_val,
@@ -597,11 +597,11 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
 
     var acct_root = node_codec.Node{ .branch = .{} };
     acct_root.branch.children[acct_nibs.buf[0]] = node_codec.ChildRef.fromNodeRlp(acct_leaf_rlp);
-    acct_root.branch.children[(acct_nibs.buf[0] + 1) % 16] = .{ .hash = [_]u8{0x11} ** 32 };
+    acct_root.branch.children[(acct_nibs.buf[0] + 1) % 16] = .{ .hash = @as([32]u8, @splat(0x11)) };
     const acct_root_rlp = try node_codec.encodeNode(allocator, &acct_root);
     defer allocator.free(acct_root_rlp);
 
-    var slot_be: [32]u8 = [_]u8{0} ** 32;
+    var slot_be: [32]u8 = @as([32]u8, @splat(0));
     slot_be[31] = 7;
     var sh: [32]u8 = undefined;
     std.crypto.hash.sha3.Keccak256.hash(&slot_be, &sh, .{});
@@ -615,7 +615,7 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
 
     var stor_root = node_codec.Node{ .branch = .{} };
     stor_root.branch.children[slot_nibs.buf[0]] = node_codec.ChildRef.fromNodeRlp(stor_leaf_rlp);
-    stor_root.branch.children[(slot_nibs.buf[0] + 1) % 16] = .{ .hash = [_]u8{0x22} ** 32 };
+    stor_root.branch.children[(slot_nibs.buf[0] + 1) % 16] = .{ .hash = @as([32]u8, @splat(0x22)) };
     const stor_root_rlp = try node_codec.encodeNode(allocator, &stor_root);
     defer allocator.free(stor_root_rlp);
 
@@ -645,11 +645,11 @@ test "Prewarmer prefetches contract bytecode and walks HalfPath account and stor
     try std.testing.expectEqual(@as(usize, 1), spawned);
     pw.cancelAndDrain();
 
-    try std.testing.expectEqual(@as(usize, 1), counting.reads[@intFromEnum(kv_mod.Column.accounts)]);
-    try std.testing.expectEqual(@as(usize, 1), counting.reads[@intFromEnum(kv_mod.Column.code)]);
-    try std.testing.expectEqual(@as(usize, 1), counting.reads[@intFromEnum(kv_mod.Column.storage)]);
+    try std.testing.expectEqual(@as(usize, 1), counting.reads[@backingInt(kv_mod.Column.accounts)]);
+    try std.testing.expectEqual(@as(usize, 1), counting.reads[@backingInt(kv_mod.Column.code)]);
+    try std.testing.expectEqual(@as(usize, 1), counting.reads[@backingInt(kv_mod.Column.storage)]);
     // root + depth-1 child leaf
-    try std.testing.expectEqual(@as(usize, 2), counting.reads[@intFromEnum(kv_mod.Column.trie_accounts)]);
+    try std.testing.expectEqual(@as(usize, 2), counting.reads[@backingInt(kv_mod.Column.trie_accounts)]);
     // storage root + depth-1 child leaf
-    try std.testing.expectEqual(@as(usize, 2), counting.reads[@intFromEnum(kv_mod.Column.trie_storage)]);
+    try std.testing.expectEqual(@as(usize, 2), counting.reads[@backingInt(kv_mod.Column.trie_storage)]);
 }

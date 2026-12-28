@@ -12,13 +12,13 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/server.zig:893 (handleRequest)
+;; --- src/rpc/server.zig:896 (handleRequest)
 ;;   | fn handleRequest(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     handlers: *const dispatcher.HandlerRegistry,
 ;;   |     request: *std.http.Server.Request,
 ;;   |     connection_reader: *DeadlineStreamReader,
-;;   |     dispatch_mutex: ?*std.Thread.Mutex,
+;;   |     dispatch_mutex: ?*native_io.Mutex,
 ;;   |     limits: RpcServer.Options,
 ;;   |     stop_requested: ?*const std.atomic.Value(bool),
 ;;   | ) !bool {
@@ -64,7 +64,7 @@
 ;;   | 
 ;;   |     if (limits.jwt_secret) |jwt_secret| {
 ;;   |         const authorized = if (req_headers.authorization) |header_value|
-;;   |             validateJwtAuthorizationNoAlloc(header_value, jwt_secret, std.time.timestamp(), limits.jwt_max_time_drift_seconds)
+;;   |             validateJwtAuthorizationNoAlloc(header_value, jwt_secret, native_io.timestamp(), limits.jwt_max_time_drift_seconds)
 ;;   |         else
 ;;   |             false;
 ;;   |         if (!authorized) {
@@ -108,7 +108,7 @@
 ;;   |     }
 ;;   | 
 ;;   |     const policy = limits.requestPolicy();
-;;   |     var resp_fb = std.heap.stackFallback(4096, allocator);
+;;   |     var resp_fb = native_io.stackFallback(4096, allocator);
 ;;   |     const resp_alloc = resp_fb.get();
 ;;   |     const response_body = blk: {
 ;;   |         if (dispatch_mutex) |mutex| {
@@ -160,11 +160,11 @@
 ;;   |     });
 ;;   |     return keep_alive;
 ;;   | }
-;; --- src/rpc/server.zig:1194 (isRootTarget)
+;; --- src/rpc/server.zig:1197 (isRootTarget)
 ;;   | fn isRootTarget(target: []const u8) bool {
 ;;   |     return std.mem.eql(u8, target, "/");
 ;;   | }
-;; --- src/rpc/server.zig:1198 (isJsonContentType)
+;; --- src/rpc/server.zig:1201 (isJsonContentType)
 ;;   | fn isJsonContentType(content_type: ?[]const u8) bool {
 ;;   |     const raw_content_type = content_type orelse return false;
 ;;   |     var parts = std.mem.splitScalar(u8, raw_content_type, ';');
@@ -172,7 +172,7 @@
 ;;   | 
 ;;   |     return std.ascii.eqlIgnoreCase(media_type, "application/json");
 ;;   | }
-;; --- src/rpc/server.zig:852 (respondEarlyAndClose)
+;; --- src/rpc/server.zig:855 (respondEarlyAndClose)
 ;;   | fn respondEarlyAndClose(
 ;;   |     request: *std.http.Server.Request,
 ;;   |     status: std.http.Status,

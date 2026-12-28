@@ -87,7 +87,7 @@ test "snappy frames refuse a chunk above 64 KiB even with a valid checksum" {
     const data = try allocator.alloc(u8, limit + 1);
     defer allocator.free(data);
     @memset(data, 'x');
-    var stream = std.ArrayList(u8){};
+    var stream = std.ArrayList(u8).empty;
     defer stream.deinit(allocator);
     try stream.appendSlice(allocator, stream_start);
     try appendPlain(&stream, data[0..limit]);
@@ -112,7 +112,7 @@ test "snappy frames skip padding and reserved skippable chunks and refuse the ot
         .{ .chunk = "\xff\x06\x00\x00snappy", .failure = error.InvalidStreamHeader },
         .{ .chunk = "\xff\x00\x00\x00", .failure = error.InvalidStreamHeader },
     }) |case| {
-        var stream = std.ArrayList(u8){};
+        var stream = std.ArrayList(u8).empty;
         defer stream.deinit(allocator);
         try stream.appendSlice(allocator, stream_start);
         try appendPlain(&stream, "before ");
@@ -126,7 +126,7 @@ test "snappy frames skip padding and reserved skippable chunks and refuse the ot
 
 test "snappy frames bound the whole stream and never return part of a cut chunk" {
     const allocator = std.testing.allocator;
-    var stream = std.ArrayList(u8){};
+    var stream = std.ArrayList(u8).empty;
     defer stream.deinit(allocator);
     try stream.appendSlice(allocator, stream_start);
     try appendPlain(&stream, "first");

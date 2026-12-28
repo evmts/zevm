@@ -50,13 +50,13 @@ pub fn parseConfig(value: std.json.Value) !Options {
 }
 
 const Touched = struct {
-    slots: std.AutoArrayHashMapUnmanaged(u256, void) = .{},
+    slots: std.array_hash_map.Auto(u256, void) = .empty,
     selfdestructed: bool = false,
 };
 
 pub const Collector = struct {
     allocator: std.mem.Allocator,
-    accounts: std.AutoArrayHashMapUnmanaged(primitives.Address, Touched) = .{},
+    accounts: std.array_hash_map.Auto(primitives.Address, Touched) = .empty,
     err: ?anyerror = null,
 
     const opcodes = [_]u8{ 0x31, 0x3b, 0x3c, 0x3f, 0x54, 0x55, 0xf1, 0xf2, 0xf4, 0xfa, 0xff };

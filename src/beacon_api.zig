@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const platform_http = @import("platform/http.zig");
+const native_net = @import("platform/native/net.zig");
 const platform_native_http = @import("platform/native/http.zig");
 
 const MAX_EXTRA_DATA_BYTES: usize = 32;
@@ -167,7 +168,7 @@ pub const BeaconApi = struct {
         const base = std.mem.trimEnd(u8, parts.first(), "/");
         if (base.len == 0) return error.InvalidEndpointUrl;
         const query = parts.rest();
-        const separator = if (query.len == 0) "" else if (comptime std.mem.indexOfScalar(u8, path, '?') != null)
+        const separator = if (query.len == 0) "" else if (comptime std.mem.findScalar(u8, path, '?') != null)
             "&"
         else
             "?";
@@ -455,7 +456,7 @@ fn hexBytesMax(comptime N: usize, input: []const u8) ![N]u8 {
         return error.InvalidHexLength;
     }
 
-    var out = [_]u8{0} ** N;
+    var out = @as([N]u8, @splat(0));
     _ = std.fmt.hexToBytes(out[0 .. raw.len / 2], raw) catch {
         return error.InvalidHexValue;
     };
@@ -642,7 +643,7 @@ fn parseExecutionHeader(
     const extra_data = if (extra_data_hex) |bytes_hex|
         try hexBytesMax(32, bytes_hex)
     else
-        [_]u8{0} ** 32;
+        @as([32]u8, @splat(0));
     const extra_data_len: usize = if (extra_data_hex) |bytes_hex|
         (bytes_hex.len - 2) / 2
     else
@@ -652,7 +653,7 @@ fn parseExecutionHeader(
     else if (try getOptionalStringField(value, "withdrawals_root")) |withdrawals|
         try hexToBytes(32, withdrawals)
     else
-        [_]u8{0} ** 32;
+        @as([32]u8, @splat(0));
     const blob_gas_used = if (fork.hasBlobGasFields())
         try parseU64(try getStringField(value, "blob_gas_used"))
     else if (try getOptionalStringField(value, "blob_gas_used")) |blob_gas_used_text|
@@ -769,7 +770,7 @@ test "parseFork recognizes Fulu as an Electra layout and rejects unknown forks" 
 
 test "socket idle timeout and total deadline interrupt an unfinished upstream read" {
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
-    var server = try std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 0).listen(.{});
+    var server = try native_net.Address.initIp4(.{ 127, 0, 0, 1 }, 0).listen(.{});
     defer server.deinit();
 
     const cases = [_]struct { idle_ms: u32, budget_ns: u64, expect_idle: bool }{
@@ -777,12 +778,12 @@ test "socket idle timeout and total deadline interrupt an unfinished upstream re
         .{ .idle_ms = 5000, .budget_ns = 20 * std.time.ns_per_ms, .expect_idle = false },
     };
     for (cases) |case| {
-        var client: std.http.Client = .{ .allocator = std.testing.allocator };
+        var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = native_net.socketIo() };
         defer client.deinit();
-        const connection = try client.connectTcp("127.0.0.1", server.listen_address.getPort(), .plain);
+        const connection = try client.connectTcp(try std.Io.net.HostName.init("127.0.0.1"), server.listen_address.getPort(), .plain);
         defer {
             connection.closing = true;
-            client.connection_pool.release(connection);
+            client.connection_pool.release(connection, client.io);
         }
         const peer = try server.accept();
         defer peer.stream.close();
@@ -794,7 +795,7 @@ test "socket idle timeout and total deadline interrupt an unfinished upstream re
         defer deadline.stop();
         try std.testing.expect(std.meta.isError(connection.reader().takeByte()));
         try std.testing.expectError(error.UpstreamTimeout, deadline.check(connection));
-        try std.testing.expectEqual(case.expect_idle, UpstreamDeadline.isTimeout(connection.stream_reader.getError()));
+        try std.testing.expectEqual(case.expect_idle, UpstreamDeadline.isTimeout(connection.stream_reader.err));
     }
 }
 

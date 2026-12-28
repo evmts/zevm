@@ -115,7 +115,7 @@
 ;;   |     std.debug.assert(item.end() <= data.len);
 ;;   |     return item;
 ;;   | }
-;; --- src/p2p/snap_stream_client.zig:805 (decodeSlotRlpScalar)
+;; --- src/p2p/snap_stream_client.zig:806 (decodeSlotRlpScalar)
 ;;   | pub fn decodeSlotRlpScalar(rlp: []const u8) !u256 {
 ;;   |     if (rlp.len == 0) return error.Corrupt;
 ;;   |     const b0 = rlp[0];

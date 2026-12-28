@@ -1,5 +1,6 @@
 //! Multi-peer round-robin `snap/1` & header client for disk-streaming sync.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const block_builder = @import("../block_builder.zig");
 const chain_import = @import("../chain_import.zig");
@@ -17,7 +18,7 @@ const snap_fetch = @import("snap_fetch.zig");
 const snap_trie = @import("snap_trie.zig");
 const snap_account = @import("snap_account.zig");
 
-const max_hash = [_]u8{0xff} ** 32;
+const max_hash = @as([32]u8, @splat(0xff));
 pub const empty_body_rlp = "\xc2\xc0\xc0";
 const empty_body_shanghai_rlp = "\xc3\xc0\xc0\xc0";
 const empty_ommers_hash: [32]u8 = .{
@@ -63,7 +64,7 @@ pub const SnapPeerClient = struct {
     link: sync_link.Link,
     timeout_ms: u64,
     rr_cursor: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    unable_mutex: std.Thread.Mutex = .{},
+    unable_mutex: native_io.Mutex = .{},
     unable: [64]UnableEntry = undefined,
     unable_len: usize = 0,
     strikes: [64]StrikeEntry = undefined,
@@ -521,7 +522,7 @@ pub const SnapPeerClient = struct {
         const req = snap_messages.GetAccountRange{
             .request_id = 0,
             .root = root,
-            .origin = [_]u8{0} ** 32,
+            .origin = @as([32]u8, @splat(0)),
             .limit = max_hash,
             .response_bytes = 4096,
         };
@@ -751,7 +752,7 @@ pub const SnapPeerClient = struct {
         max_ancestors: u64,
     ) ![]AncestorHeader {
         if (pivot_num <= 1 or max_ancestors == 0) return &.{};
-        var out = std.ArrayListUnmanaged(AncestorHeader).empty;
+        var out = std.ArrayList(AncestorHeader).empty;
         errdefer {
             for (out.items) |h| allocator.free(h.header_rlp);
             out.deinit(allocator);
@@ -795,7 +796,7 @@ pub const SnapPeerClient = struct {
     }
 };
 
-pub fn appendUniqueHash(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([32]u8), hash: [32]u8) !void {
+pub fn appendUniqueHash(allocator: std.mem.Allocator, list: *std.ArrayList([32]u8), hash: [32]u8) !void {
     for (list.items) |item| {
         if (std.mem.eql(u8, &item, &hash)) return;
     }

@@ -10,8 +10,8 @@ individual `eth_call` requests stay on their existing paths.
 Use an Apple silicon Mac with macOS 15 or later, Metal 3, tier 2 argument
 buffers, and Xcode with the Metal compiler. Follow the [normal installation
 instructions](../../docs/quickstart/installation.mdx) for zEVM, including Zig
-0.15.2, Rust, Bun, and jj. Install Zig 0.17.1 separately for Metal. Keep
-0.15.2 on PATH for zEVM. Run these commands at the zEVM repository root.
+0.17.1, Rust, Bun, and jj. The Metal kernel uses the same Zig. Run these
+commands at the zEVM repository root.
 
 ```sh
 bash tools/checkout-native.sh
@@ -246,7 +246,7 @@ Its candidates per second measure a different workload from node throughput.
 
 ## Measure log comparison
 
-After building the archive, use Zig 0.15.2 to time submission through
+After building the archive, use Zig 0.17.1 to time submission through
 completion, including the callback. Each transaction emits a LOG4 with
 31 bytes of data and an empty LOG0. Each pair uses identical inputs and
 alternates which path runs first. The benchmark drops two warmup pairs
@@ -305,7 +305,7 @@ contribute an address. Zero-valued slots are omitted. Each nonempty slot list
 is allocated at its exact live length. The bridge consumes borrowed code before
 returning from submit. No cache pointers survive submission.
 
-Run these checks from the repository root with Zig 0.15.2, Bitwuzla and Z3.
+Run these checks from the repository root with Zig 0.17.1, Bitwuzla and Z3.
 They work without Metal. The first test uses the previous temporary address map as a
 differential oracle and exercises allocation failures. The SMT suite checks the
 per-address partition, slot filter and index bounds under immutable map

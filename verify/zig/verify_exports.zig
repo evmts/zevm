@@ -1,7 +1,7 @@
-//! C-ABI export harness for direct LLVM 20 SSA IR formal verification (`zig build verify-ir`).
+//! C-ABI export harness for direct LLVM 22 SSA IR formal verification (`zig build verify-ir`).
 //!
 //! Modeled directly on Guillotine's `verify/zig/verify_exports.zig`. Compiles ZEVM's
-//! actual production Zig client kernels under `-fllvm -OReleaseFast` to LLVM 20 IR (`.ll`),
+//! actual production Zig client kernels under `-fllvm -OReleaseFast` to LLVM 22 IR (`.ll`),
 //! where `verify/llvm/llvm_ir_verify.py` verifies every `<name>_ref` vs `<name>_fast` pair
 //! via Bitwuzla/Z3 for:
 //!   1. Bit-exact functional equivalence across ALL inputs (64-bit, 128-bit, and 256-bit).
@@ -147,8 +147,8 @@ export fn flat_persisted_marker_num_ref(block_num: u64, hash_lo: u64, root_lo: u
 }
 
 export fn flat_persisted_marker_num_fast(block_num: u64, hash_lo: u64, root_lo: u64) u64 {
-    var h = [_]u8{0} ** 32;
-    var sr = [_]u8{0} ** 32;
+    var h = @as([32]u8, @splat(0));
+    var sr = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, h[0..8], hash_lo, .big);
     std.mem.writeInt(u64, sr[0..8], root_lo, .big);
     const enc = zevm.flat.codec.encodePersistedMarker(.{
@@ -160,11 +160,13 @@ export fn flat_persisted_marker_num_fast(block_num: u64, hash_lo: u64, root_lo: 
     return dec.number;
 }
 
-export fn flat_account_is_empty_ref(nonce: u64, balance: U256Abi, is_empty_code: bool) bool {
+export fn flat_account_is_empty_ref(nonce: u64, balance: U256Abi, is_empty_code_raw: u8) bool {
+    const is_empty_code = is_empty_code_raw & 1 == 1;
     return nonce == 0 and fromAbi(balance) == 0 and is_empty_code;
 }
 
-export fn flat_account_is_empty_fast(nonce: u64, balance: U256Abi, is_empty_code: bool) bool {
+export fn flat_account_is_empty_fast(nonce: u64, balance: U256Abi, is_empty_code_raw: u8) bool {
+    const is_empty_code = is_empty_code_raw & 1 == 1;
     var code_hash = zevm.flat.codec.empty_code_hash;
     if (!is_empty_code) code_hash[0] ^= 0xff;
     const rec = zevm.flat.codec.AccountRecord{
@@ -212,7 +214,8 @@ export fn pathtrie_encode_path_even4_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, n3
     return @as(u32, pk.buf[0]) | (@as(u32, pk.buf[1]) << 8) | (@as(u32, pk.buf[2]) << 16) | (@as(u32, pk.len) << 24);
 }
 
-export fn pathtrie_hp_roundtrip_odd3_ref(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_odd3_ref(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const n0: u32 = n0_raw & 0x0f;
     const n1: u32 = n1_raw & 0x0f;
     const n2: u32 = n2_raw & 0x0f;
@@ -220,7 +223,8 @@ export fn pathtrie_hp_roundtrip_odd3_ref(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_
     return n0 | (n1 << 4) | (n2 << 8) | (lf << 12) | (@as(u32, 3) << 16);
 }
 
-export fn pathtrie_hp_roundtrip_odd3_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_odd3_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const nibs = [_]u8{ n0_raw & 0x0f, n1_raw & 0x0f, n2_raw & 0x0f };
     var buf: [33]u8 = undefined;
     const enc = zevm.pathtrie.path_key.hpEncode(&buf, &nibs, is_leaf);
@@ -232,14 +236,16 @@ export fn pathtrie_hp_roundtrip_odd3_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, is
         (@as(u32, dec.nibbles.len) << 16);
 }
 
-export fn pathtrie_hp_roundtrip_even2_ref(n0_raw: u8, n1_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_even2_ref(n0_raw: u8, n1_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const n0: u32 = n0_raw & 0x0f;
     const n1: u32 = n1_raw & 0x0f;
     const lf: u32 = @intFromBool(is_leaf);
     return n0 | (n1 << 4) | (lf << 12) | (@as(u32, 2) << 16);
 }
 
-export fn pathtrie_hp_roundtrip_even2_fast(n0_raw: u8, n1_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_even2_fast(n0_raw: u8, n1_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const nibs = [_]u8{ n0_raw & 0x0f, n1_raw & 0x0f };
     var buf: [33]u8 = undefined;
     const enc = zevm.pathtrie.path_key.hpEncode(&buf, &nibs, is_leaf);
@@ -278,7 +284,7 @@ export fn pathtrie_childref_inline_tag_ref(len_raw: u8) u8 {
 
 export fn pathtrie_childref_inline_tag_fast(len_raw: u8) u8 {
     const len: usize = len_raw & 0x1f;
-    const buf = [_]u8{0xab} ** 31;
+    const buf = @as([31]u8, @splat(0xab));
     return switch (zevm.pathtrie.node_codec.ChildRef.fromNodeRlp(buf[0..len])) {
         .empty => 0,
         .inline_rlp => 1,
@@ -291,7 +297,7 @@ export fn flat_history_account_index_be_ref(block_num: u64) u64 {
 }
 
 export fn flat_history_account_index_be_fast(block_num: u64) u64 {
-    const ah = [_]u8{0x11} ** 32;
+    const ah = @as([32]u8, @splat(0x11));
     const hk = zevm.flat.keys.historyAccountIndex(ah, block_num);
     return std.mem.readInt(u64, hk.buf[34..42], .big);
 }
@@ -301,8 +307,8 @@ export fn flat_storage_key_parts_ref(ah_lo: u64, sh_lo: u64) u128 {
 }
 
 export fn flat_storage_key_parts_fast(ah_lo: u64, sh_lo: u64) u128 {
-    var ah = [_]u8{0} ** 32;
-    var sh = [_]u8{0} ** 32;
+    var ah = @as([32]u8, @splat(0));
+    var sh = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, ah[0..8], ah_lo, .big);
     std.mem.writeInt(u64, sh[0..8], sh_lo, .big);
     const sk = zevm.flat.keys.storageKey(ah, sh);
@@ -315,7 +321,8 @@ export fn flat_storage_key_parts_fast(ah_lo: u64, sh_lo: u64) u128 {
 // 8. Pre-Merge PoW Difficulty & Mainnet Fork Schedule (src/difficulty.zig, premerge.zig)
 // ============================================================================
 
-export fn difficulty_merge_zero_lo_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_lo_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     _ = pts;
     _ = cts;
     _ = pd;
@@ -324,11 +331,13 @@ export fn difficulty_merge_zero_lo_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64,
     return 0;
 }
 
-export fn difficulty_merge_zero_lo_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_lo_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     return @truncate(zevm.difficulty.calcDifficulty(.merge, pts, cts, fromAbi(pd), bn, uncles));
 }
 
-export fn difficulty_merge_zero_hi_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_hi_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     _ = pts;
     _ = cts;
     _ = pd;
@@ -337,7 +346,8 @@ export fn difficulty_merge_zero_hi_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64,
     return 0;
 }
 
-export fn difficulty_merge_zero_hi_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_hi_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     return @truncate(zevm.difficulty.calcDifficulty(.merge, pts, cts, fromAbi(pd), bn, uncles) >> 128);
 }
 
@@ -375,19 +385,19 @@ export fn difficulty_frontier_early_hi_fast(pts: u64, cts: u64, pd_raw: U256Abi,
 }
 
 export fn premerge_difficulty_fork_mainnet_ref(block_number: u64) u8 {
-    if (block_number >= 15_537_394) return @intFromEnum(zevm.difficulty.DifficultyFork.merge);
-    if (block_number >= 15_050_000) return @intFromEnum(zevm.difficulty.DifficultyFork.gray_glacier);
-    if (block_number >= 13_773_000) return @intFromEnum(zevm.difficulty.DifficultyFork.arrow_glacier);
-    if (block_number >= 12_965_000) return @intFromEnum(zevm.difficulty.DifficultyFork.london);
-    if (block_number >= 9_200_000) return @intFromEnum(zevm.difficulty.DifficultyFork.muir_glacier);
-    if (block_number >= 7_280_000) return @intFromEnum(zevm.difficulty.DifficultyFork.constantinople);
-    if (block_number >= 4_370_000) return @intFromEnum(zevm.difficulty.DifficultyFork.byzantium);
-    if (block_number >= 1_150_000) return @intFromEnum(zevm.difficulty.DifficultyFork.homestead);
-    return @intFromEnum(zevm.difficulty.DifficultyFork.frontier);
+    if (block_number >= 15_537_394) return @backingInt(zevm.difficulty.DifficultyFork.merge);
+    if (block_number >= 15_050_000) return @backingInt(zevm.difficulty.DifficultyFork.gray_glacier);
+    if (block_number >= 13_773_000) return @backingInt(zevm.difficulty.DifficultyFork.arrow_glacier);
+    if (block_number >= 12_965_000) return @backingInt(zevm.difficulty.DifficultyFork.london);
+    if (block_number >= 9_200_000) return @backingInt(zevm.difficulty.DifficultyFork.muir_glacier);
+    if (block_number >= 7_280_000) return @backingInt(zevm.difficulty.DifficultyFork.constantinople);
+    if (block_number >= 4_370_000) return @backingInt(zevm.difficulty.DifficultyFork.byzantium);
+    if (block_number >= 1_150_000) return @backingInt(zevm.difficulty.DifficultyFork.homestead);
+    return @backingInt(zevm.difficulty.DifficultyFork.frontier);
 }
 
 export fn premerge_difficulty_fork_mainnet_fast(block_number: u64) u8 {
-    return @intFromEnum(zevm.fullnode.premerge.difficultyForkForBlock(
+    return @backingInt(zevm.fullnode.premerge.difficultyForkForBlock(
         zevm.hardfork_schedule.MAINNET_CHAIN_CONFIG,
         block_number,
     ));
@@ -404,7 +414,7 @@ export fn era_e2store_read_hdr8_ref(entry_type: u16, length: u32, reserved: u16)
 }
 
 export fn era_e2store_read_hdr8_fast(entry_type: u16, length: u32, reserved: u16) u32 {
-    var buf = [_]u8{0} ** 16;
+    var buf = @as([16]u8, @splat(0));
     std.mem.writeInt(u16, buf[0..2], entry_type, .little);
     std.mem.writeInt(u32, buf[2..6], length, .little);
     std.mem.writeInt(u16, buf[6..8], reserved, .little);

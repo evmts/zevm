@@ -19,7 +19,7 @@ import path from "node:path";
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 
 function parseArgs(argv) {
-  const opts = { hosts: ["local"], suite: "microarch", quick: false, out: null, dryRun: false, zigVersion: "0.15.2" };
+  const opts = { hosts: ["local"], suite: "microarch", quick: false, out: null, dryRun: false, zigVersion: "0.17.1" };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === "--hosts") opts.hosts = argv[++i].split(",").map((s) => s.trim()).filter(Boolean);

@@ -504,7 +504,7 @@ pub const LayerTree = struct {
         allocator: std.mem.Allocator,
         target_hash: [32]u8,
     ) ![]*const layer_mod.BlockLayer {
-        var reversed = std.ArrayListUnmanaged(*const layer_mod.BlockLayer).empty;
+        var reversed = std.ArrayList(*const layer_mod.BlockLayer).empty;
         defer reversed.deinit(allocator);
         if (std.mem.eql(u8, &target_hash, &self.persisted.hash)) {
             return reversed.toOwnedSlice(allocator);
@@ -539,7 +539,7 @@ pub const LayerTree = struct {
     pub fn planAdvance(self: *const LayerTree, allocator: std.mem.Allocator, target_hash: [32]u8) !AdvancePlan {
         if (std.mem.eql(u8, &target_hash, &self.persisted.hash)) return .{ .marker = self.persisted, .doomed = &.{} };
         const target = self.layers.get(target_hash) orelse return error.UnknownLayerTarget;
-        var doomed = std.ArrayListUnmanaged([32]u8).empty;
+        var doomed = std.ArrayList([32]u8).empty;
         errdefer doomed.deinit(allocator);
         var it = self.layers.iterator();
         while (it.next()) |entry| {
@@ -629,7 +629,7 @@ pub const LayerTree = struct {
     /// rollback). On OOM, leaves overlay cleared and reads fall back to parent_ptr walk.
     fn rebuildOverlayForTip(self: *LayerTree, tip: *layer_mod.BlockLayer) void {
         self.clearOverlay();
-        var chain = std.ArrayListUnmanaged(*layer_mod.BlockLayer).empty;
+        var chain = std.ArrayList(*layer_mod.BlockLayer).empty;
         defer chain.deinit(self.allocator);
 
         var cur: ?*layer_mod.BlockLayer = tip;
@@ -683,26 +683,26 @@ pub const LayerTree = struct {
 
 test "LayerTree supports forked branches, storage wipe barriers, and persisted advance" {
     const allocator = std.testing.allocator;
-    const h0 = [_]u8{0} ** 32;
-    const h1a = [_]u8{1} ** 32;
-    const h1b = [_]u8{2} ** 32;
-    const h2a = [_]u8{3} ** 32;
-    const ah = [_]u8{0xaa} ** 32;
-    const sk = [_]u8{0xaa} ** 32 ++ [_]u8{0x01} ** 32;
+    const h0 = @as([32]u8, @splat(0));
+    const h1a = @as([32]u8, @splat(1));
+    const h1b = @as([32]u8, @splat(2));
+    const h2a = @as([32]u8, @splat(3));
+    const ah = @as([32]u8, @splat(0xaa));
+    const sk = @as([32]u8, @splat(0xaa)) ++ @as([32]u8, @splat(0x01));
 
     var tree = LayerTree.init(allocator, .{ .number = 0, .hash = h0, .state_root = codec.empty_trie_root });
     defer tree.deinit();
 
-    var l1a = layer_mod.BlockLayer.init(allocator, 1, h1a, h0, [_]u8{0x11} ** 32);
+    var l1a = layer_mod.BlockLayer.init(allocator, 1, h1a, h0, @as([32]u8, @splat(0x11)));
     try l1a.putAccount(ah, .{ .nonce = 1, .balance = 100 });
     try l1a.putStorage(sk, 77);
     try tree.push(l1a);
 
-    var l1b = layer_mod.BlockLayer.init(allocator, 1, h1b, h0, [_]u8{0x22} ** 32);
+    var l1b = layer_mod.BlockLayer.init(allocator, 1, h1b, h0, @as([32]u8, @splat(0x22)));
     try l1b.putAccount(ah, .{ .nonce = 2, .balance = 200 });
     try tree.push(l1b);
 
-    var l2a = layer_mod.BlockLayer.init(allocator, 2, h2a, h1a, [_]u8{0x33} ** 32);
+    var l2a = layer_mod.BlockLayer.init(allocator, 2, h2a, h1a, @as([32]u8, @splat(0x33)));
     try l2a.markStorageWiped(ah);
     try tree.push(l2a);
 
@@ -816,7 +816,7 @@ fn pageTestKey(h: u8, slot: u8) [40]u8 {
 fn pageTestLayer(a: std.mem.Allocator, h: u8, pack: bool) !layer_mod.BlockLayer {
     var layer = layer_mod.BlockLayer.init(a, h, testHash(h), testHash(h - 1), testHash(h));
     errdefer layer.deinit();
-    const val = [_]u8{h} ** 512;
+    const val = @as([512]u8, @splat(h));
     for (0..24) |slot| try layer.putTrieStorage(&pageTestKey(h, @intCast(slot)), &val);
     try layer.putTrieAccount(&.{h}, &.{h});
     if (pack) try layer.putTrieAccount(&.{h}, &.{ h, h });
@@ -835,7 +835,7 @@ fn expectPageLayer(tree: *const LayerTree, tip: u8, h: u8, compacted: bool) !voi
         try std.testing.expect(tree.getTrieStorage(testHash(tip), testHash(h), &key).present == null);
     };
 
-    const val = [_]u8{h} ** 512;
+    const val = @as([512]u8, @splat(h));
     for (0..24) |slot| {
         const key = pageTestKey(h, @intCast(slot));
         const got = tree.getTrieStorage(testHash(tip), testHash(h), &key);
@@ -867,7 +867,7 @@ test "LayerTree push failures preserve slices and retry ownership" {
                 try std.testing.expectEqual(0, tree.total_bytes);
                 try std.testing.expectEqual(before, tree.next_seq);
                 try std.testing.expect(old.ptr == layer.trie_storage.get(&pageTestKey(1, 17)).?.?.ptr);
-                try std.testing.expectEqualSlices(u8, &([_]u8{1} ** 512), old);
+                try std.testing.expectEqualSlices(u8, &(@as([512]u8, @splat(1))), old);
                 count += 1;
                 try tree.push(layer);
             };

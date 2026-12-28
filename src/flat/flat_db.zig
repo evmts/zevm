@@ -31,11 +31,11 @@ pub const FlatDb = struct {
     /// Earliest block number known to potentially hold unpruned `'d'` history entries
     /// (`null` = not yet scanned; `maxInt(u64)` = no unpruned entries in `.history`).
     next_prune_block: ?u64 = null,
-    scratch: std.ArrayList(u8) = .{},
+    scratch: std.ArrayList(u8) = .empty,
 
     /// Opens an existing or fresh FlatDB in O(1) time without hydrating state.
     pub fn open(allocator: std.mem.Allocator, kv: kv_mod.KvBackend, options: Options) !FlatDb {
-        var scratch = std.ArrayList(u8){};
+        var scratch: std.ArrayList(u8) = .empty;
         errdefer scratch.deinit(allocator);
 
         var persisted = codec.PersistedMarker{};
@@ -433,15 +433,15 @@ test "FlatDb cascades layers, flushes atomically, reopens in O(1), and bounds ca
     defer db.deinit();
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
-    const alice = [_]u8{0xa1} ** 20;
+    const h1 = @as([32]u8, @splat(1));
+    const alice = @as([20]u8, @splat(0xa1));
     const ah = keys.accountHash(alice);
     const sk = keys.storageKeyFromRaw(alice, 7);
 
-    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x55} ** 32);
-    try l1.putAccount(ah, .{ .nonce = 2, .balance = 500, .storage_root = [_]u8{0x99} ** 32 });
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, @as([32]u8, @splat(0x55)));
+    try l1.putAccount(ah, .{ .nonce = 2, .balance = 500, .storage_root = @as([32]u8, @splat(0x99)) });
     try l1.putStorage(sk, 12345);
-    try l1.putCode([_]u8{0xcc} ** 32, "\x60\x2a");
+    try l1.putCode(@as([32]u8, @splat(0xcc)), "\x60\x2a");
     try db.pushLayer(l1);
 
     try std.testing.expectEqual(@as(u256, 500), (try db.getAccount(h1, alice)).?.balance);
@@ -459,17 +459,17 @@ test "FlatDb cascades layers, flushes atomically, reopens in O(1), and bounds ca
     try std.testing.expectEqual(@as(u256, 500), (try reopened.getAccount(h1, alice)).?.balance);
     try std.testing.expectEqual(@as(u256, 12345), try reopened.getStorage(h1, alice, 7));
 
-    var code_buf = std.ArrayList(u8){};
+    var code_buf: std.ArrayList(u8) = .empty;
     defer code_buf.deinit(allocator);
-    try std.testing.expect(try reopened.getCode(h1, [_]u8{0xcc} ** 32, &code_buf, allocator));
+    try std.testing.expect(try reopened.getCode(h1, @as([32]u8, @splat(0xcc)), &code_buf, allocator));
     try std.testing.expectEqualStrings("\x60\x2a", code_buf.items);
 
     // An unknown or evicted sibling tip MUST fail with UnknownParentLayer
     // rather than silently falling through to persisted head state.
-    const unknown_tip = [_]u8{0xde} ** 32;
+    const unknown_tip = @as([32]u8, @splat(0xde));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getAccount(unknown_tip, alice));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getStorage(unknown_tip, alice, 7));
-    try std.testing.expectError(error.UnknownParentLayer, reopened.getCode(unknown_tip, [_]u8{0xcc} ** 32, &code_buf, allocator));
+    try std.testing.expectError(error.UnknownParentLayer, reopened.getCode(unknown_tip, @as([32]u8, @splat(0xcc)), &code_buf, allocator));
     try std.testing.expectError(error.UnknownParentLayer, reopened.getTrieAccount(unknown_tip, &.{}, &code_buf, allocator));
 }
 
@@ -482,14 +482,14 @@ test "FlatDb.flushTo refreshes ReadCache in place and preserves accounts cache a
     defer db.deinit();
 
     const h0 = db.persistedMarker().hash;
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const ah1 = keys.accountHash([_]u8{0xa1} ** 20);
-    const ah2 = keys.accountHash([_]u8{0xa2} ** 20);
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const ah1 = keys.accountHash(@as([20]u8, @splat(0xa1)));
+    const ah2 = keys.accountHash(@as([20]u8, @splat(0xa2)));
     const sk1 = keys.storageKey(ah1, keys.slotHash(1));
     const sk2 = keys.storageKey(ah1, keys.slotHash(2));
 
-    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, [_]u8{0x11} ** 32);
+    var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, h0, @as([32]u8, @splat(0x11)));
     try l1.putAccount(ah1, .{ .nonce = 1, .balance = 100 });
     try l1.putAccount(ah2, .{ .nonce = 7, .balance = 700 });
     try l1.putStorage(sk1, 42);
@@ -506,7 +506,7 @@ test "FlatDb.flushTo refreshes ReadCache in place and preserves accounts cache a
     try std.testing.expectEqual(misses_before, db.cache.accounts.misses);
 
     // Block 2 wipes ah1 storage and updates ah1 balance, leaving ah2 untouched.
-    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, [_]u8{0x22} ** 32);
+    var l2 = layer_mod.BlockLayer.init(allocator, 2, h2, h1, @as([32]u8, @splat(0x22)));
     try l2.putAccount(ah1, .{ .nonce = 2, .balance = 250 });
     try l2.markStorageWiped(ah1);
     try l2.putStorage(sk2, 99);
@@ -528,7 +528,7 @@ test "FlatDb partial flush preserves indexed writes and wipe barriers through re
     defer mem.deinit();
     var db = try FlatDb.open(a, mem.backend(), .{ .cache_bytes = 4096 });
     defer db.deinit();
-    const alice = [_]u8{0xab} ** 20;
+    const alice = @as([20]u8, @splat(0xab));
     const ah = keys.accountHash(alice);
     var hashes: [13][32]u8 = undefined;
     hashes[0] = db.persistedMarker().hash;
@@ -564,10 +564,10 @@ test "FlatDb.flushTo storage wipe evicts only the slots it erased" {
     var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
     defer db.deinit();
 
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const victim = keys.accountHash([_]u8{0xa1} ** 20);
-    const bystander = keys.accountHash([_]u8{0xb2} ** 20);
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const victim = keys.accountHash(@as([20]u8, @splat(0xa1)));
+    const bystander = keys.accountHash(@as([20]u8, @splat(0xb2)));
 
     var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, db.persistedMarker().hash, h1);
     for (0..32) |i| try l1.putStorage(keys.storageKey(bystander, keys.slotHash(i)), i + 1);
@@ -605,7 +605,7 @@ test "FlatDb.flushTo never caches a slot that a later layer of the same chain wi
     var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
     defer db.deinit();
 
-    const ah = keys.accountHash([_]u8{0xa1} ** 20);
+    const ah = keys.accountHash(@as([20]u8, @splat(0xa1)));
     var sks: [4][64]u8 = undefined;
     for (&sks, 0..) |*sk, i| sk.* = keys.storageKey(ah, keys.slotHash(i));
     var hashes: [5][32]u8 = undefined;
@@ -647,9 +647,9 @@ test "FlatDb.flushTo leaves cached slots untouched when the wipe batch fails to 
     var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 64 * 1024 });
     defer db.deinit();
 
-    const h1 = [_]u8{1} ** 32;
-    const h2 = [_]u8{2} ** 32;
-    const ah = keys.accountHash([_]u8{0xa1} ** 20);
+    const h1 = @as([32]u8, @splat(1));
+    const h2 = @as([32]u8, @splat(2));
+    const ah = keys.accountHash(@as([20]u8, @splat(0xa1)));
     const sk = keys.storageKey(ah, keys.slotHash(1));
     var l1 = layer_mod.BlockLayer.init(allocator, 1, h1, db.persistedMarker().hash, h1);
     try l1.putStorage(sk, 42);
@@ -685,7 +685,7 @@ test "FlatDb randomized wipes keep the warm cache equal to a cold reopen and exa
     defer db.deinit();
 
     var accounts: [4][32]u8 = undefined;
-    for (&accounts, 1..) |*ah, i| ah.* = keys.accountHash([_]u8{@intCast(i)} ** 20);
+    for (&accounts, 1..) |*ah, i| ah.* = keys.accountHash(@as([20]u8, @splat(@intCast(i))));
     var states: [1 + rounds * max_chain]State = undefined;
     var hashes: [1 + rounds * max_chain][32]u8 = undefined;
     states[0] = @splat(@splat(0));
@@ -751,9 +751,9 @@ test "FlatDb randomized wipes keep the warm cache equal to a cold reopen and exa
 
 test "history: exhaustive write and wipe schedules agree across hot eviction and cold replay" {
     const allocator = std.testing.allocator;
-    const account = [_]u8{0x41} ** 32;
-    const other = [_]u8{0x42} ** 32;
-    const slot = [_]u8{0x37} ** 32;
+    const account = @as([32]u8, @splat(0x41));
+    const other = @as([32]u8, @splat(0x42));
+    const slot = @as([32]u8, @splat(0x37));
     // Four actions (no-op, write, wipe, wipe + rewrite) over four layers.
     // The two-bit symbols are also used by the source-pinned SMT model.
     for (0..256) |schedule| {
@@ -761,7 +761,7 @@ test "history: exhaustive write and wipe schedules agree across hot eviction and
         defer mem.deinit();
         var db = try FlatDb.open(allocator, mem.backend(), .{ .cache_bytes = 4096, .history_retention = null });
         defer db.deinit();
-        const base = [_]u8{1} ** 32;
+        const base = @as([32]u8, @splat(1));
         var initial = layer_mod.BlockLayer.init(allocator, 1, base, db.persistedMarker().hash, base);
         try initial.putStorage(keys.storageKey(account, slot), 91);
         try initial.putStorage(keys.storageKey(other, slot), 92);
@@ -774,7 +774,7 @@ test "history: exhaustive write and wipe schedules agree across hot eviction and
         expected[0] = 91;
         for (0..4) |i| {
             const action = (schedule >> @intCast(2 * i)) & 3;
-            const hash = [_]u8{@intCast(i + 2)} ** 32;
+            const hash = @as([32]u8, @splat(@intCast(i + 2)));
             var layer = layer_mod.BlockLayer.init(allocator, i + 2, hash, parent, hash);
             if (action & 2 != 0) try layer.markStorageWiped(account);
             if (action & 1 != 0) try layer.putStorage(keys.storageKey(account, slot), i + 1);

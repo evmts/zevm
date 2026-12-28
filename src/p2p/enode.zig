@@ -30,18 +30,18 @@ pub const Enode = struct {
         const scheme = "enode://";
         if (!std.mem.startsWith(u8, text, scheme)) return error.InvalidScheme;
         const rest = text[scheme.len..];
-        const at = std.mem.indexOfScalar(u8, rest, '@') orelse return error.InvalidPublicKey;
+        const at = std.mem.findScalar(u8, rest, '@') orelse return error.InvalidPublicKey;
         if (at != 128) return error.InvalidPublicKey;
         var node: Enode = undefined;
         _ = std.fmt.hexToBytes(&node.pubkey, rest[0..at]) catch return error.InvalidPublicKey;
 
         var address = rest[at + 1 ..];
         var query: ?[]const u8 = null;
-        if (std.mem.indexOfScalar(u8, address, '?')) |q| {
+        if (std.mem.findScalar(u8, address, '?')) |q| {
             query = address[q + 1 ..];
             address = address[0..q];
         }
-        const colon = std.mem.lastIndexOfScalar(u8, address, ':') orelse return error.InvalidPort;
+        const colon = std.mem.findScalarLast(u8, address, ':') orelse return error.InvalidPort;
         node.ip = try parseIpv4(address[0..colon]);
         node.tcp_port = try parsePort(address[colon + 1 ..]);
         node.udp_port = node.tcp_port;
@@ -115,7 +115,7 @@ pub const NodeKey = struct {
         return key;
     }
 
-    /// Draws a fresh key from `random`. Pass a CSPRNG (e.g. `std.crypto.random`)
+    /// Draws a fresh key from `random`. Pass a securely seeded CSPRNG
     /// outside tests.
     pub fn generate(random: std.Random) Error!NodeKey {
         var attempt: usize = 0;
@@ -151,7 +151,7 @@ const generator_hex = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b1
     "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
 
 test "p2p enode private key one derives the generator point" {
-    var private_key = [_]u8{0} ** 32;
+    var private_key = @as([32]u8, @splat(0));
     private_key[31] = 1;
     const key = try NodeKey.fromPrivateKey(private_key);
     const hex = std.fmt.bytesToHex(key.public_key, .lower);
@@ -160,8 +160,8 @@ test "p2p enode private key one derives the generator point" {
 }
 
 test "p2p enode rejects out-of-range private keys" {
-    try std.testing.expectError(error.InvalidPrivateKey, NodeKey.fromPrivateKey([_]u8{0} ** 32));
-    try std.testing.expectError(error.InvalidPrivateKey, NodeKey.fromPrivateKey([_]u8{0xff} ** 32));
+    try std.testing.expectError(error.InvalidPrivateKey, NodeKey.fromPrivateKey(@as([32]u8, @splat(0))));
+    try std.testing.expectError(error.InvalidPrivateKey, NodeKey.fromPrivateKey(@as([32]u8, @splat(0xff))));
 }
 
 test "p2p enode generate yields a usable key" {
@@ -198,7 +198,7 @@ test "p2p enode rejects bad urls" {
     const pk = generator_hex;
     try t.expectError(error.InvalidScheme, Enode.parse("enr://" ++ pk ++ "@1.2.3.4:1"));
     try t.expectError(error.InvalidPublicKey, Enode.parse("enode://abcd@1.2.3.4:1"));
-    try t.expectError(error.InvalidPublicKey, Enode.parse("enode://" ++ ("zz" ** 64) ++ "@1.2.3.4:1"));
+    try t.expectError(error.InvalidPublicKey, Enode.parse("enode://" ++ ((std.mem.asBytes(&@as([64][2]u8, @splat("zz".*))))) ++ "@1.2.3.4:1"));
     try t.expectError(error.InvalidPort, Enode.parse("enode://" ++ pk ++ "@1.2.3.4"));
     try t.expectError(error.InvalidPort, Enode.parse("enode://" ++ pk ++ "@1.2.3.4:70000"));
     try t.expectError(error.InvalidPort, Enode.parse("enode://" ++ pk ++ "@1.2.3.4:+1"));

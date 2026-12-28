@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: "0.15.2"
+  ZIG_VERSION: "0.17.1"
   # Official fixture revisions. .gitmodules names these paths, but the tree has no gitlinks.
   EXECUTION_APIS_REVISION: e263bc914fcd417d53ba71566ad03a8c49edd043
   ETHEREUM_TESTS_REVISION: c67e485ff8b5be9abc8ad15345ec21aa22e290d9

@@ -21,7 +21,7 @@ pub fn paramsArrayItems(params: ?std.json.Value) ![]const std.json.Value {
 
 const HEX_INVALID: u8 = 0xff;
 const HEX_LUT: [256]u8 = blk: {
-    var table = [_]u8{HEX_INVALID} ** 256;
+    var table = @as([256]u8, @splat(HEX_INVALID));
     for ('0'..'9' + 1) |c| table[c] = @intCast(c - '0');
     for ('a'..'f' + 1) |c| table[c] = @intCast(c - 'a' + 10);
     for ('A'..'F' + 1) |c| table[c] = @intCast(c - 'A' + 10);
@@ -300,12 +300,12 @@ test "QuantityHex rejects negative and non-string numbers instead of reinterpret
     try std.testing.expectError(error.InvalidParams, parseQuantityString(u64, "0x1_0"));
     try std.testing.expectError(error.InvalidParams, parseQuantityString(u64, "0x"));
     try std.testing.expectError(error.InvalidParams, parseQuantityString(u64, "0x10000000000000000"));
-    try std.testing.expectEqual(std.math.maxInt(u256), try parseQuantityString(u256, "0x" ++ "f" ** 64));
-    try std.testing.expectError(error.InvalidParams, parseQuantityString(u256, "0x1" ++ "0" ** 64));
+    try std.testing.expectEqual(std.math.maxInt(u256), try parseQuantityString(u256, "0x" ++ (&@as([64]u8, @splat("f"[0])))));
+    try std.testing.expectError(error.InvalidParams, parseQuantityString(u256, "0x1" ++ (&@as([64]u8, @splat("0"[0])))));
 }
 
 test "parseHexDataBytes matches scalar decoding at vector boundaries" {
-    const text = "0x" ++ "0aB1C2d3E4f56789" ** 8;
+    const text = "0x" ++ (std.mem.asBytes(&@as([8][16]u8, @splat("0aB1C2d3E4f56789".*))));
     for (0..65) |len| {
         const decoded = try parseHexDataBytes(std.testing.allocator, .{ .string = text[0 .. 2 + 2 * len] });
         defer std.testing.allocator.free(decoded);
@@ -317,11 +317,11 @@ test "parseHexDataBytes matches scalar decoding at vector boundaries" {
     for ([_][]const u8{ "", "0Xaa", "ab", "0x1", text[0 .. text.len - 1] }) |bad| {
         try std.testing.expectError(error.InvalidParams, parseHexDataBytes(std.testing.allocator, .{ .string = bad }));
     }
-    try std.testing.expectError(error.InvalidParams, parseHexDataBytes(std.testing.allocator, .{ .string = "0x" ++ "ff" ** 31 ++ "fg" }));
+    try std.testing.expectError(error.InvalidParams, parseHexDataBytes(std.testing.allocator, .{ .string = "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("ff".*)))) ++ "fg" }));
 }
 
 test "parseHexDataBytes checks every byte value in each vector lane and tail" {
-    var text = ("0x" ++ "aB" ** 33).*;
+    var text = ("0x" ++ (std.mem.asBytes(&@as([33][2]u8, @splat("aB".*))))).*;
     for (text[2..], 0..) |*slot, index| {
         const original = slot.*;
         defer slot.* = original;
@@ -341,7 +341,7 @@ test "parseHexDataBytes checks every byte value in each vector lane and tail" {
 }
 
 test "quantity and data differ on padded bytes and agree on full words (#44, #48)" {
-    var text = [_]u8{'f'} ** 67;
+    var text = @as([67]u8, @splat('f'));
     text[0] = '0';
     text[1] = 'x';
     for (1..66) |digits| {

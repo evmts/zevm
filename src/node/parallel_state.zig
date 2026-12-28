@@ -7,6 +7,7 @@
 //! validate by value against `StateManager` before serial commit.
 
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const primitives = @import("primitives");
 const state_manager = @import("state-manager");
 const guillotine_mini = @import("guillotine_mini");
@@ -16,7 +17,7 @@ const flat_layer = @import("../flat/layer.zig");
 const flat_codec = @import("../flat/codec.zig");
 
 const stripe_count: usize = 64;
-const zero_hash = [_]u8{0} ** 32;
+const zero_hash = @as([32]u8, @splat(0));
 
 pub const StorageKey = struct {
     address: [20]u8,
@@ -348,11 +349,11 @@ const StorageVersion = struct {
 };
 
 const Stripe = struct {
-    mutex: std.Thread.Mutex align(std.atomic.cache_line) = .{},
-    accounts: std.AutoHashMapUnmanaged([20]u8, std.ArrayListUnmanaged(AccountVersion)) = .empty,
+    mutex: native_io.Mutex align(std.atomic.cache_line) = .{},
+    accounts: std.AutoHashMapUnmanaged([20]u8, std.ArrayList(AccountVersion)) = .empty,
     storage: std.HashMapUnmanaged(
         StorageKey,
-        std.ArrayListUnmanaged(StorageVersion),
+        std.ArrayList(StorageVersion),
         StorageKeyContext,
         std.hash_map.default_max_load_percentage,
     ) = .empty,
@@ -491,9 +492,9 @@ pub const SpeculativeHost = struct {
     scratch: *std.ArrayList(u8),
     accounts: std.AutoHashMapUnmanaged([20]u8, LocalAccount) = .empty,
     storage: std.HashMapUnmanaged(StorageKey, LocalSlot, StorageKeyContext, std.hash_map.default_max_load_percentage) = .empty,
-    read_accounts: std.ArrayListUnmanaged(AccountRead) = .empty,
-    read_storage: std.ArrayListUnmanaged(StorageRead) = .empty,
-    read_has_storage: std.ArrayListUnmanaged(HasStorageRead) = .empty,
+    read_accounts: std.ArrayList(AccountRead) = .empty,
+    read_storage: std.ArrayList(StorageRead) = .empty,
+    read_has_storage: std.ArrayList(HasStorageRead) = .empty,
     accessed_coinbase: bool = false,
     force_serial: bool = false,
     host_err: ?anyerror = null,
@@ -663,8 +664,8 @@ pub const SpeculativeHost = struct {
 
     pub fn publishWrites(
         self: *SpeculativeHost,
-        out_accounts: *std.ArrayListUnmanaged(AccountWrite),
-        out_storage: *std.ArrayListUnmanaged(StorageWrite),
+        out_accounts: *std.ArrayList(AccountWrite),
+        out_storage: *std.ArrayList(StorageWrite),
     ) !void {
         var ait = self.accounts.iterator();
         while (ait.next()) |entry| {

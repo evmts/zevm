@@ -2,6 +2,9 @@
 //! One test pairs two eth/69 `Peer`s; the other pairs a `Peer` with a scripted
 //! eth/68-only remote to prove the fallback.
 const std = @import("std");
+const entropy = @import("entropy.zig");
+const native_net = @import("../platform/native/net.zig");
+const native_io = @import("../platform/native/io.zig");
 const rlpx = @import("rlpx.zig");
 const eth68 = @import("eth68.zig");
 const eth69 = @import("eth69.zig");
@@ -17,9 +20,9 @@ const timeout_ms: u32 = 10_000;
 
 /// Records what the peer's reader thread forwards to its host.
 const Recorder = struct {
-    mutex: std.Thread.Mutex = .{},
+    mutex: native_io.Mutex = .{},
     announces: u32 = 0,
-    hash: [32]u8 = [_]u8{0} ** 32,
+    hash: [32]u8 = @as([32]u8, @splat(0)),
     number: ?u64 = null,
     snap_replies: u32 = 0,
     snap_code: ?snap_messages.MessageCode = null,
@@ -75,7 +78,7 @@ const Recorder = struct {
                 defer self.mutex.unlock();
                 if (self.announces >= want) return;
             }
-            std.Thread.sleep(2 * std.time.ns_per_ms);
+            native_io.sleep(2 * std.time.ns_per_ms);
         }
         return error.Timeout;
     }
@@ -88,7 +91,7 @@ const Recorder = struct {
                 defer self.mutex.unlock();
                 if (self.snap_replies >= want) return;
             }
-            std.Thread.sleep(2 * std.time.ns_per_ms);
+            native_io.sleep(2 * std.time.ns_per_ms);
         }
         return error.Timeout;
     }
@@ -98,27 +101,31 @@ fn localKey(key: enode.NodeKey) rlpx.LocalKey {
     return .{ .private_key = key.private_key, .public_key = key.public_key };
 }
 
-fn listen() !std.net.Server {
-    return std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 0).listen(.{ .reuse_address = true });
+fn listen() !native_net.Server {
+    return native_net.Address.initIp4(.{ 127, 0, 0, 1 }, 0).listen(.{ .reuse_address = true });
 }
 
-fn acceptConn(server: *std.net.Server, key: enode.NodeKey) !rlpx.Conn {
+fn acceptConn(server: *native_net.Server, key: enode.NodeKey) !rlpx.Conn {
     const accepted = try server.accept();
     errdefer accepted.stream.close();
     try rlpx.setTimeouts(accepted.stream, timeout_ms);
-    return rlpx.Conn.accept(t.allocator, std.crypto.random, accepted.stream, localKey(key));
+    var generator = try entropy.init();
+    defer entropy.clear(&generator);
+    return rlpx.Conn.accept(t.allocator, generator.random(), accepted.stream, localKey(key));
 }
 
-fn dialConn(server: *std.net.Server, key: enode.NodeKey, remote: enode.NodeKey) !rlpx.Conn {
+fn dialConn(server: *native_net.Server, key: enode.NodeKey, remote: enode.NodeKey) !rlpx.Conn {
     const address = server.listen_address;
-    const conn = try rlpx.Conn.dial(t.allocator, std.crypto.random, address, localKey(key), remote.public_key);
+    var generator = try entropy.init();
+    defer entropy.clear(&generator);
+    const conn = try rlpx.Conn.dial(t.allocator, generator.random(), address, localKey(key), remote.public_key);
     try rlpx.setTimeouts(conn.stream, timeout_ms);
     return conn;
 }
 
 /// Accepting side running the real `Peer.handshake`.
 const PeerAcceptor = struct {
-    server: *std.net.Server,
+    server: *native_net.Server,
     rt: *runtime_mod.NodeRuntime,
     key: enode.NodeKey,
     host: peer_mod.Host,
@@ -145,7 +152,7 @@ const PeerAcceptor = struct {
 
 /// Accepting side scripted as a legacy client: eth/68 + snap/1 only.
 const LegacyRemote = struct {
-    server: *std.net.Server,
+    server: *native_net.Server,
     rt: *runtime_mod.NodeRuntime,
     key: enode.NodeKey,
     offered_eth68: bool = false,
@@ -190,7 +197,7 @@ const LegacyRemote = struct {
         if (msg.code != peer_mod.ethCode(.status)) return error.ExpectedStatus;
         self.status_version = (try eth68.Status.decode(msg.data)).version;
         // snap/1 sits right after eth/68's 17 codes: AccountRange is 0x10 + 17 + 1.
-        const account_range = 0x10 + eth68.protocol_length + @intFromEnum(snap_messages.MessageCode.account_range);
+        const account_range = 0x10 + eth68.protocol_length + @backingInt(snap_messages.MessageCode.account_range);
         try conn.writeMsg(t.allocator, account_range, &rlpx.p2p.empty_list);
         // Hold the socket open until the test side closes it.
         var closing = conn.readMsg(t.allocator) catch return;
@@ -209,8 +216,8 @@ test "p2p eth/69: loopback handshake negotiates eth/69 + snap/1 and delivers Blo
     defer node_a.deinit();
     var node_b = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
     defer node_b.deinit();
-    const key_a = try enode.NodeKey.generate(std.crypto.random);
-    const key_b = try enode.NodeKey.generate(std.crypto.random);
+    const key_a = try entropy.generateNodeKey();
+    const key_b = try entropy.generateNodeKey();
     var server = try listen();
     defer server.deinit();
     var rec_a = Recorder{};
@@ -251,7 +258,7 @@ test "p2p eth/69: loopback handshake negotiates eth/69 + snap/1 and delivers Blo
     }
 
     try peer_b.start();
-    const head_hash = [_]u8{0xab} ** 32;
+    const head_hash = @as([32]u8, @splat(0xab));
     try peer_a.sendBlockRangeUpdate(3, 42, head_hash);
     try rec_b.waitAnnounces(1);
     // snap/1 AccountRange travels at 0x10 + 18 + 1; the reader is single-threaded,
@@ -267,7 +274,7 @@ test "p2p eth/69: loopback handshake negotiates eth/69 + snap/1 and delivers Blo
 
     // The same head again moves nothing; a NewBlockHashes send becomes a BlockRangeUpdate.
     try peer_a.sendBlockRangeUpdate(3, 42, head_hash);
-    const entries = [_]eth68.BlockHashNumber{.{ .hash = [_]u8{0xcd} ** 32, .number = 43 }};
+    const entries = [_]eth68.BlockHashNumber{.{ .hash = @as([32]u8, @splat(0xcd)), .number = 43 }};
     const hashes = try (eth68.NewBlockHashes{ .entries = &entries }).encode(t.allocator);
     defer t.allocator.free(hashes);
     try peer_a.sendEth(.new_block_hashes, hashes);
@@ -285,8 +292,8 @@ test "p2p eth/69: an eth/68-only remote falls back to eth/68 with the eth/68 sna
     defer node_a.deinit();
     var node_b = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
     defer node_b.deinit();
-    const key_a = try enode.NodeKey.generate(std.crypto.random);
-    const key_b = try enode.NodeKey.generate(std.crypto.random);
+    const key_a = try entropy.generateNodeKey();
+    const key_b = try entropy.generateNodeKey();
     var server = try listen();
     defer server.deinit();
     var rec_b = Recorder{};
@@ -312,7 +319,7 @@ test "p2p eth/69: an eth/68-only remote falls back to eth/68 with the eth/68 sna
         try t.expectEqual(@as(u32, 68), peer_b.remote_status.version);
         try t.expectEqual(try genesisHash(&node_a), peer_b.remote_status.best_hash);
         // BlockRangeUpdate does not exist on eth/68: nothing is written.
-        try peer_b.sendBlockRangeUpdate(0, 7, [_]u8{0x11} ** 32);
+        try peer_b.sendBlockRangeUpdate(0, 7, @as([32]u8, @splat(0x11)));
         try peer_b.start();
         try rec_b.waitSnapReplies(1);
         try t.expectEqual(snap_messages.MessageCode.account_range, rec_b.snap_code.?);
@@ -329,14 +336,14 @@ test "p2p eth/69: an eth/68-only remote falls back to eth/68 with the eth/68 sna
 test "p2p eth/69: a remote without eth/68 or eth/69 fails the handshake" {
     var node_b = try runtime_mod.NodeRuntime.init(t.allocator, node_config);
     defer node_b.deinit();
-    const key_a = try enode.NodeKey.generate(std.crypto.random);
-    const key_b = try enode.NodeKey.generate(std.crypto.random);
+    const key_a = try entropy.generateNodeKey();
+    const key_b = try entropy.generateNodeKey();
     var server = try listen();
     defer server.deinit();
     var rec_b = Recorder{};
 
     const Old = struct {
-        server: *std.net.Server,
+        server: *native_net.Server,
         key: enode.NodeKey,
         failure: ?anyerror = null,
 
@@ -371,7 +378,7 @@ test "p2p eth/69: a remote without eth/68 or eth/69 fails the handshake" {
 }
 
 test "p2p peer: empty reply echoes the request id" {
-    const body_request = eth68.GetBlockBodies{ .request_id = 0x1234, .hashes = &.{[_]u8{7} ** 32} };
+    const body_request = eth68.GetBlockBodies{ .request_id = 0x1234, .hashes = &.{@as([32]u8, @splat(7))} };
     const request = try body_request.encode(t.allocator);
     defer t.allocator.free(request);
     const reply = try peer_mod.emptyReply(t.allocator, request);

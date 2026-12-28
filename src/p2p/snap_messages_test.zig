@@ -15,9 +15,9 @@ test "p2p snap GetAccountRange byte-exact vector" {
     };
     // Payload: 0x01 (1) + 3 x (0xa0 + 32 bytes) (99) + 0x82 0x04 0x00 (3) = 103 = 0x67 => 0xf8 0x67.
     const expected = [_]u8{ 0xf8, 0x67, 0x01 } ++
-        [_]u8{0xa0} ++ [_]u8{0x11} ** 32 ++
-        [_]u8{0xa0} ++ [_]u8{0x00} ** 32 ++
-        [_]u8{0xa0} ++ [_]u8{0xff} ** 32 ++
+        [_]u8{0xa0} ++ @as([32]u8, @splat(0x11)) ++
+        [_]u8{0xa0} ++ @as([32]u8, @splat(0x00)) ++
+        [_]u8{0xa0} ++ @as([32]u8, @splat(0xff)) ++
         [_]u8{ 0x82, 0x04, 0x00 };
     const encoded = try msg.encode(t.allocator);
     defer t.allocator.free(encoded);
@@ -27,7 +27,8 @@ test "p2p snap GetAccountRange byte-exact vector" {
     try t.expectError(error.InvalidRlp, snap.GetAccountRange.decode(encoded[0 .. encoded.len - 1]));
     try t.expectError(error.InvalidRlp, snap.GetAccountRange.decode(&(expected ++ [_]u8{0x00})));
     try t.expectError(error.InvalidRlp, snap.GetAccountRange.decode(&.{ 0xc5, 0x01, 0x80, 0x80, 0x80, 0x01 }));
-    const missing = [_]u8{ 0xf8, 0x64, 0x01 } ++ ([_]u8{0xa0} ++ [_]u8{0x11} ** 32) ** 3;
+    const hash_field = [_]u8{0xa0} ++ @as([32]u8, @splat(0x11));
+    const missing = [_]u8{ 0xf8, 0x64, 0x01 } ++ hash_field ++ hash_field ++ hash_field;
     try t.expectError(error.InvalidRlp, snap.GetAccountRange.decode(&missing));
 }
 
@@ -35,7 +36,7 @@ test "p2p snap GetByteCodes byte-exact vector" {
     const hashes = [_][32]u8{@splat(0xaa)};
     const msg = snap.GetByteCodes{ .request_id = 7, .hashes = &hashes, .response_bytes = 2 };
     // Hash list: 0xa0 + 32 bytes = 33 => 0xe1. Payload: 0x07 + 34 + 0x02 = 36 => 0xe4.
-    const expected = [_]u8{ 0xe4, 0x07, 0xe1, 0xa0 } ++ [_]u8{0xaa} ** 32 ++ [_]u8{0x02};
+    const expected = [_]u8{ 0xe4, 0x07, 0xe1, 0xa0 } ++ @as([32]u8, @splat(0xaa)) ++ [_]u8{0x02};
     const encoded = try msg.encode(t.allocator);
     defer t.allocator.free(encoded);
     try t.expectEqualSlices(u8, &expected, encoded);
@@ -45,7 +46,7 @@ test "p2p snap GetByteCodes byte-exact vector" {
     try t.expectEqual(@as(u64, 2), decoded.response_bytes);
     try t.expectEqualSlices([32]u8, &hashes, decoded.hashes);
     // A 31-byte hash is rejected.
-    const short = [_]u8{ 0xe3, 0x07, 0xe0, 0x9f } ++ [_]u8{0xaa} ** 31 ++ [_]u8{0x02};
+    const short = [_]u8{ 0xe3, 0x07, 0xe0, 0x9f } ++ @as([31]u8, @splat(0xaa)) ++ [_]u8{0x02};
     try t.expectError(error.InvalidRlp, snap.GetByteCodes.decode(t.allocator, &short));
 }
 
@@ -85,7 +86,7 @@ test "p2p snap AccountRange roundtrip and strict decode" {
         .{ .hash = @splat(0x01), .body = slim },
         .{ .hash = @splat(0x02), .body = contract },
     };
-    const proof = [_][]const u8{ &([_]u8{0xc1} ** 40), &.{ 0xc2, 0x20, 0x01 } };
+    const proof = [_][]const u8{ &(@as([40]u8, @splat(0xc1))), &.{ 0xc2, 0x20, 0x01 } };
     const msg = snap.AccountRange{ .request_id = 0xdead, .accounts = &accounts, .proof = &proof };
     const encoded = try msg.encode(t.allocator);
     defer t.allocator.free(encoded);
@@ -109,11 +110,11 @@ test "p2p snap AccountRange roundtrip and strict decode" {
     const bad = [_]snap.AccountEntry{.{ .hash = @splat(0x01), .body = &.{ 0x82, 0x01, 0x02 } }};
     try t.expectError(error.InvalidMessage, (snap.AccountRange{ .request_id = 1, .accounts = &bad, .proof = &.{} })
         .encode(t.allocator));
-    const wire_bad = [_]u8{ 0xe7, 0x01, 0xe4, 0xe3, 0xa0 } ++ [_]u8{0x01} ** 32 ++ [_]u8{ 0x81, 0x80, 0xc0 };
+    const wire_bad = [_]u8{ 0xe7, 0x01, 0xe4, 0xe3, 0xa0 } ++ @as([32]u8, @splat(0x01)) ++ [_]u8{ 0x81, 0x80, 0xc0 };
     try t.expectError(error.InvalidRlp, snap.AccountRange.decode(t.allocator, &wire_bad));
     // Missing proof list, and an entry with three fields.
     try t.expectError(error.InvalidRlp, snap.AccountRange.decode(t.allocator, &.{ 0xc2, 0x01, 0xc0 }));
-    const three = [_]u8{ 0xe8, 0x01, 0xe5, 0xe4, 0xa0 } ++ [_]u8{0x01} ** 32 ++ [_]u8{ 0xc0, 0x01, 0xc0 };
+    const three = [_]u8{ 0xe8, 0x01, 0xe5, 0xe4, 0xa0 } ++ @as([32]u8, @splat(0x01)) ++ [_]u8{ 0xc0, 0x01, 0xc0 };
     try t.expectError(error.InvalidRlp, snap.AccountRange.decode(t.allocator, &three));
     // Empty response.
     var empty = try snap.AccountRange.decode(t.allocator, &.{ 0xc3, 0x05, 0xc0, 0xc0 });
@@ -144,7 +145,7 @@ test "p2p snap GetStorageRanges roundtrip with optional bounds" {
     const open = snap.GetStorageRanges{ .request_id = 2, .root = @splat(0x44), .accounts = &.{}, .response_bytes = 1 };
     const open_bytes = try open.encode(t.allocator);
     defer t.allocator.free(open_bytes);
-    const expected = [_]u8{ 0xe6, 0x02, 0xa0 } ++ [_]u8{0x44} ** 32 ++ [_]u8{ 0xc0, 0x80, 0x80, 0x01 };
+    const expected = [_]u8{ 0xe6, 0x02, 0xa0 } ++ @as([32]u8, @splat(0x44)) ++ [_]u8{ 0xc0, 0x80, 0x80, 0x01 };
     try t.expectEqualSlices(u8, &expected, open_bytes);
     var open_decoded = try snap.GetStorageRanges.decode(t.allocator, open_bytes);
     defer open_decoded.deinit(t.allocator);
@@ -152,11 +153,11 @@ test "p2p snap GetStorageRanges roundtrip with optional bounds" {
     try t.expectEqual(@as(?[32]u8, null), open_decoded.limit);
 
     // A short origin is left-padded; an oversized one is rejected.
-    const short = [_]u8{ 0xe8, 0x02, 0xa0 } ++ [_]u8{0x44} ** 32 ++ [_]u8{ 0xc0, 0x82, 0x01, 0x02, 0x80, 0x01 };
+    const short = [_]u8{ 0xe8, 0x02, 0xa0 } ++ @as([32]u8, @splat(0x44)) ++ [_]u8{ 0xc0, 0x82, 0x01, 0x02, 0x80, 0x01 };
     var short_decoded = try snap.GetStorageRanges.decode(t.allocator, &short);
     defer short_decoded.deinit(t.allocator);
-    try t.expectEqualSlices(u8, &([_]u8{0} ** 30 ++ [_]u8{ 0x01, 0x02 }), &short_decoded.origin.?);
-    const long = [_]u8{ 0xf8, 0x47, 0x02, 0xa0 } ++ [_]u8{0x44} ** 32 ++ [_]u8{ 0xc0, 0xa1 } ++ [_]u8{0x01} ** 33 ++
+    try t.expectEqualSlices(u8, &(@as([30]u8, @splat(0)) ++ [_]u8{ 0x01, 0x02 }), &short_decoded.origin.?);
+    const long = [_]u8{ 0xf8, 0x47, 0x02, 0xa0 } ++ @as([32]u8, @splat(0x44)) ++ [_]u8{ 0xc0, 0xa1 } ++ @as([33]u8, @splat(0x01)) ++
         [_]u8{ 0x80, 0x01 };
     try t.expectError(error.InvalidMessage, snap.GetStorageRanges.decode(t.allocator, &long));
 }
@@ -166,9 +167,9 @@ test "p2p snap StorageRanges roundtrip and strict decode" {
         .{ .hash = @splat(0x01), .data = &.{0x05} },
         .{ .hash = @splat(0x02), .data = &.{ 0x82, 0x12, 0x34 } },
     };
-    const third = [_]snap.SlotEntry{.{ .hash = @splat(0x03), .data = &([_]u8{0xa0} ++ [_]u8{0xee} ** 32) }};
+    const third = [_]snap.SlotEntry{.{ .hash = @splat(0x03), .data = &([_]u8{0xa0} ++ @as([32]u8, @splat(0xee))) }};
     const slots = [_][]const snap.SlotEntry{ &first, &.{}, &third };
-    const proof = [_][]const u8{&([_]u8{0xab} ** 33)};
+    const proof = [_][]const u8{&(@as([33]u8, @splat(0xab)))};
     const msg = snap.StorageRanges{ .request_id = 77, .slots = &slots, .proof = &proof };
     const encoded = try msg.encode(t.allocator);
     defer t.allocator.free(encoded);
@@ -191,8 +192,8 @@ test "p2p snap StorageRanges roundtrip and strict decode" {
     // Geth snap/1 wire interop: `StorageData.Body` is an RLP byte string wrapping
     // the RLP-encoded trie slot value (so 33-byte `0xa0 || 32*0xee` travels as
     // `0xa1 || 0xa0 || 32*0xee` on the wire).
-    const wire_wrapped = [_]u8{ 0xa1, 0xa0 } ++ [_]u8{0xee} ** 32;
-    try t.expect(std.mem.indexOf(u8, encoded, &wire_wrapped) != null);
+    const wire_wrapped = [_]u8{ 0xa1, 0xa0 } ++ @as([32]u8, @splat(0xee));
+    try t.expect(std.mem.find(u8, encoded, &wire_wrapped) != null);
 
     // Slot data that is not exactly one RLP item cannot be encoded.
     const bad = [_]snap.SlotEntry{.{ .hash = @splat(0x01), .data = &.{ 0x01, 0x02 } }};
@@ -211,7 +212,7 @@ test "p2p snap StorageRanges roundtrip and strict decode" {
 
 test "p2p snap GetTrieNodes roundtrip and strict decode" {
     const account_set = [_][]const u8{&.{ 0x00, 0x12 }};
-    const storage_set = [_][]const u8{ &([_]u8{0x77} ** 32), &.{0x00}, &.{ 0x11, 0x23 } };
+    const storage_set = [_][]const u8{ &(@as([32]u8, @splat(0x77))), &.{0x00}, &.{ 0x11, 0x23 } };
     const paths = [_][]const []const u8{ &account_set, &storage_set, &.{} };
     const msg = snap.GetTrieNodes{ .request_id = 5, .root = @splat(0x99), .paths = &paths, .response_bytes = 4096 };
     const encoded = try msg.encode(t.allocator);
@@ -237,12 +238,12 @@ test "p2p snap GetTrieNodes roundtrip and strict decode" {
     const small = snap.GetTrieNodes{ .request_id = 1, .root = root, .paths = &single_paths, .response_bytes = 2 };
     const small_bytes = try small.encode(t.allocator);
     defer t.allocator.free(small_bytes);
-    const expected = [_]u8{ 0xe6, 0x01, 0xa0 } ++ [_]u8{0x99} ** 32 ++ [_]u8{ 0xc2, 0xc1, 0x00, 0x02 };
+    const expected = [_]u8{ 0xe6, 0x01, 0xa0 } ++ @as([32]u8, @splat(0x99)) ++ [_]u8{ 0xc2, 0xc1, 0x00, 0x02 };
     try t.expectEqualSlices(u8, &expected, small_bytes);
     // A path that is a list, and a path set that is a string.
-    const nested = [_]u8{ 0xe7, 0x01, 0xa0 } ++ [_]u8{0x99} ** 32 ++ [_]u8{ 0xc3, 0xc2, 0xc1, 0x00, 0x02 };
+    const nested = [_]u8{ 0xe7, 0x01, 0xa0 } ++ @as([32]u8, @splat(0x99)) ++ [_]u8{ 0xc3, 0xc2, 0xc1, 0x00, 0x02 };
     try t.expectError(error.InvalidRlp, snap.GetTrieNodes.decode(t.allocator, &nested));
-    const flat = [_]u8{ 0xe5, 0x01, 0xa0 } ++ [_]u8{0x99} ** 32 ++ [_]u8{ 0xc1, 0x00, 0x02 };
+    const flat = [_]u8{ 0xe5, 0x01, 0xa0 } ++ @as([32]u8, @splat(0x99)) ++ [_]u8{ 0xc1, 0x00, 0x02 };
     try t.expectError(error.InvalidRlp, snap.GetTrieNodes.decode(t.allocator, &flat));
 }
 
@@ -268,7 +269,7 @@ test "p2p snap decoders survive arbitrary bytes without leaking" {
 }
 
 test "memaudit: p2p snap range decoders reject impossible entry counts before allocating" {
-    const junk = [_]u8{0x01} ** 64;
+    const junk = @as([64]u8, @splat(0x01));
     // [request_id=1, [64 one-byte items], []]
     const accounts = [_]u8{ 0xf8, 0x44, 0x01, 0xf8, 0x40 } ++ junk ++ [_]u8{0xc0};
     // Only the backing copy may allocate (index 0); the forged count must not.

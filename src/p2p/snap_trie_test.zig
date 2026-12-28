@@ -28,7 +28,7 @@ fn randomLeaves(arena: std.mem.Allocator, seed: u64, count: usize) ![]trie.Leaf 
     return leaves;
 }
 
-fn freeProof(allocator: std.mem.Allocator, proof: *std.ArrayListUnmanaged([]const u8)) void {
+fn freeProof(allocator: std.mem.Allocator, proof: *std.ArrayList([]const u8)) void {
     for (proof.items) |item| allocator.free(item);
     proof.deinit(allocator);
 }
@@ -45,7 +45,7 @@ fn checkWindow(leaves: []const trie.Leaf, root: [32]u8, origin: [32]u8, count: u
     const start = lowerBound(leaves, origin);
     const end = @min(start + count, leaves.len);
     const selected = leaves[start..end];
-    var proof: std.ArrayListUnmanaged([]const u8) = .empty;
+    var proof: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &proof);
     try trie.prove(allocator, leaves, origin, &proof);
     if (selected.len > 0) try trie.prove(allocator, leaves, selected[selected.len - 1].key, &proof);
@@ -77,7 +77,7 @@ test "p2p snap trie root matches ethereum-tests secure trie vectors" {
     try std.testing.expectEqualSlices(u8, &trie.empty_root, &keccak(&.{0x80}));
     try expectSecureRoot(
         comptime hex32("e9e2935138352776cad724d31c9fa5266a5c593bb97726dd2a908fe6d53284df"),
-        &.{.{ "A", "a" ** 50 }},
+        &.{.{ "A", (&@as([50]u8, @splat("a"[0]))) }},
     );
     try expectSecureRoot(
         comptime hex32("d4cd937e4a4368d7931a9cf51686b7e10abb3dce38a39000fd7902a092b64585"),
@@ -97,7 +97,7 @@ test "p2p snap trie single leaf encodes to the hand-computed node" {
     const allocator = std.testing.allocator;
     const leaves = [_]trie.Leaf{.{ .key = @splat(0x11), .value = &.{0x01} }};
     // [hex-prefix(64 nibbles, leaf) = 0x20 ++ key (33 bytes -> 0xa1), value 0x01]: 35 payload bytes -> 0xe3.
-    const expected = [_]u8{ 0xe3, 0xa1, 0x20 } ++ [_]u8{0x11} ** 32 ++ [_]u8{0x01};
+    const expected = [_]u8{ 0xe3, 0xa1, 0x20 } ++ @as([32]u8, @splat(0x11)) ++ [_]u8{0x01};
     const encoded = (try trie.nodeAt(allocator, &leaves, &.{})).?;
     defer allocator.free(encoded);
     try std.testing.expectEqualSlices(u8, &expected, encoded);
@@ -137,7 +137,7 @@ const Tamper = struct {
     root: [32]u8,
     origin: [32]u8,
     selected: []const trie.Leaf,
-    proof: std.ArrayListUnmanaged([]const u8) = .empty,
+    proof: std.ArrayList([]const u8) = .empty,
 
     fn init(arena: std.mem.Allocator, start: usize, len: usize) !Tamper {
         const leaves = try randomLeaves(arena, 0x7a3b, 500);
@@ -234,13 +234,13 @@ test "p2p snap trie empty range responses" {
     var beyond = leaves[leaves.len - 1].key;
     beyond[31] +%= 1;
     std.debug.assert(lowerBound(leaves, beyond) == leaves.len);
-    var proof: std.ArrayListUnmanaged([]const u8) = .empty;
+    var proof: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &proof);
     try trie.prove(allocator, leaves, beyond, &proof);
     const result = try trie.verifyRange(allocator, root, beyond, &.{}, proof.items);
     try std.testing.expect(!result.more);
     // Origin before existing keys: an empty response hides them.
-    var hidden: std.ArrayListUnmanaged([]const u8) = .empty;
+    var hidden: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &hidden);
     try trie.prove(allocator, leaves, leaves[10].key, &hidden);
     const at_key = trie.verifyRange(allocator, root, leaves[10].key, &.{}, hidden.items);
@@ -309,7 +309,7 @@ test "p2p snap trie nodeAt walks from the root to every leaf" {
     for (leaves) |leaf| try walkToLeaf(leaves, leaf);
     try std.testing.expect(try trie.nodeAt(allocator, &.{}, &.{}) == null);
     try std.testing.expectError(error.InvalidPath, trie.nodeAt(allocator, leaves, &.{16}));
-    try std.testing.expectError(error.InvalidPath, trie.nodeAt(allocator, leaves, &([_]u8{0} ** 65)));
+    try std.testing.expectError(error.InvalidPath, trie.nodeAt(allocator, leaves, &(@as([65]u8, @splat(0)))));
 }
 
 test "p2p snap trie prove covers present and absent keys without duplicates" {
@@ -318,7 +318,7 @@ test "p2p snap trie prove covers present and absent keys without duplicates" {
     defer arena.deinit();
     const leaves = try randomLeaves(arena.allocator(), 0x9a0e, 200);
     const root = try trie.root(allocator, leaves);
-    var proof: std.ArrayListUnmanaged([]const u8) = .empty;
+    var proof: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &proof);
     try trie.prove(allocator, leaves, leaves[50].key, &proof);
     try std.testing.expectEqualSlices(u8, &root, &trie.hashOf(proof.items[0]));
@@ -333,7 +333,7 @@ test "p2p snap trie prove covers present and absent keys without duplicates" {
     try std.testing.expect(proof.items.len > first_len);
     for (proof.items[1..]) |item| try std.testing.expect(item.len >= 32);
     // Single-key range: the proof for one key verifies that key alone.
-    var single: std.ArrayListUnmanaged([]const u8) = .empty;
+    var single: std.ArrayList([]const u8) = .empty;
     defer freeProof(allocator, &single);
     try trie.prove(allocator, leaves, leaves[50].key, &single);
     const result = try trie.verifyRange(allocator, root, leaves[50].key, leaves[50..51], single.items);

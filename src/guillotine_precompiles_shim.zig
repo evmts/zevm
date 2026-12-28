@@ -19,7 +19,7 @@ pub const ecrecover = struct {
     /// Zero-allocation ECRECOVER writing a 32-byte left-padded address into `out`,
     /// returning `out[0..32]` on recovery or `&.{}` on invalid signature.
     pub fn executeInto(input: []const u8, out: *[32]u8) []const u8 {
-        var input_buf = [_]u8{0} ** 128;
+        var input_buf = @as([128]u8, @splat(0));
         const copy_len = @min(input.len, input_buf.len);
         @memcpy(input_buf[0..copy_len], input[0..copy_len]);
 
@@ -104,6 +104,9 @@ pub const p256verify = struct {
 pub const bn254_add = struct {
     pub const GAS = real_precompiles.bn254_add.GAS;
     pub const BYZANTIUM_GAS = real_precompiles.bn254_add.BYZANTIUM_GAS;
+    pub fn gasCost(hardfork: primitives.Hardfork) u64 {
+        return if (hardfork.isAtLeast(.ISTANBUL)) GAS else BYZANTIUM_GAS;
+    }
     pub const execute = real_precompiles.bn254_add.execute;
     pub fn executeAtFork(
         allocator: std.mem.Allocator,
@@ -117,6 +120,9 @@ pub const bn254_add = struct {
 pub const bn254_mul = struct {
     pub const GAS = real_precompiles.bn254_mul.GAS;
     pub const BYZANTIUM_GAS = real_precompiles.bn254_mul.BYZANTIUM_GAS;
+    pub fn gasCost(hardfork: primitives.Hardfork) u64 {
+        return if (hardfork.isAtLeast(.ISTANBUL)) GAS else BYZANTIUM_GAS;
+    }
     pub const execute = real_precompiles.executeBn254MulIstanbul;
     pub fn executeAtFork(
         allocator: std.mem.Allocator,
@@ -130,8 +136,8 @@ pub const bn254_mul = struct {
 pub const bn254_pairing = struct {
     pub const BASE_GAS = real_precompiles.bn254_pairing.BASE_GAS;
     pub const PER_POINT_GAS = real_precompiles.bn254_pairing.PER_POINT_GAS;
-    pub const BYZANTIUM_BASE_GAS = real_precompiles.bn254_pairing.BYZANTIUM_BASE_GAS;
-    pub const BYZANTIUM_PER_POINT_GAS = real_precompiles.bn254_pairing.BYZANTIUM_PER_POINT_GAS;
+    pub const BASE_GAS_BYZANTIUM = real_precompiles.bn254_pairing.BYZANTIUM_BASE_GAS;
+    pub const PER_POINT_GAS_BYZANTIUM = real_precompiles.bn254_pairing.BYZANTIUM_PER_POINT_GAS;
     pub fn execute(
         allocator: std.mem.Allocator,
         input: []const u8,

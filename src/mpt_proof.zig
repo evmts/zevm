@@ -13,7 +13,7 @@ pub const Proof = struct {
     pub fn deinit(self: *Proof, allocator: std.mem.Allocator) void {
         for (self.nodes) |node| allocator.free(node);
         allocator.free(self.nodes);
-        self.* = .{ .root = [_]u8{0} ** 32, .nodes = &.{} };
+        self.* = .{ .root = @as([32]u8, @splat(0)), .nodes = &.{} };
     }
 };
 
@@ -27,7 +27,7 @@ const EncodedNode = struct {
     is_hash: bool = false,
 
     const empty: EncodedNode = .{
-        .buf = .{0x80} ++ .{0} ** 32,
+        .buf = [_]u8{0x80} ++ @as([32]u8, @splat(0)),
         .len = 1,
         .is_hash = false,
     };
@@ -109,7 +109,7 @@ pub fn secureProof(
 
     const target_hash = crypto.Hash.keccak256(target_key);
 
-    var proof_nodes = std.ArrayList([]u8){};
+    var proof_nodes: std.ArrayList([]u8) = .empty;
     errdefer {
         for (proof_nodes.items) |node| allocator.free(node);
         proof_nodes.deinit(allocator);
@@ -242,7 +242,7 @@ fn patricializeProof(
     }
 
     // Branch node: partition sorted `order` across 16 nibble buckets in one linear pass.
-    var children: [16]EncodedNode = [_]EncodedNode{EncodedNode.empty} ** 16;
+    var children: [16]EncodedNode = @as([16]EncodedNode, @splat(EncodedNode.empty));
     const target_nib: u8 = if (on_target_path and level < 64) nibbleAt(target_hash, level) else 0xff;
     var cursor: usize = 0;
 
@@ -530,8 +530,8 @@ test "secureProof does not emit inline (sub-32-byte) children as standalone entr
 
 test "secureProof rejects duplicate keys" {
     const allocator = std.testing.allocator;
-    const key = [_]u8{0x11} ** 20;
-    const other = [_]u8{0x22} ** 20;
+    const key = @as([20]u8, @splat(0x11));
+    const other = @as([20]u8, @splat(0x22));
     const keys = [_][]const u8{ &key, &other, &key };
     const values = [_][]const u8{ &[_]u8{0x01}, &[_]u8{0x02}, &[_]u8{0x03} };
 
@@ -671,7 +671,7 @@ test "secureProof traverses and verifies inclusion and exclusion proofs" {
 
     // Verify exclusion proofs for multiple absent keys.
     for (0..16) |j| {
-        var missing_key: [32]u8 = [_]u8{0xff} ** 32;
+        var missing_key: [32]u8 = @as([32]u8, @splat(0xff));
         std.mem.writeInt(u64, missing_key[0..8], j + 9999, .big);
         var proof = try secureProof(allocator, &keys, &values, &missing_key);
         defer proof.deinit(allocator);
@@ -718,7 +718,7 @@ test "secureProof frees every node when an allocation fails" {
             var key_storage: [8][20]u8 = undefined;
             var keys: [8][]const u8 = undefined;
             var values: [8][]const u8 = undefined;
-            const value = [_]u8{0xab} ** 40;
+            const value = @as([40]u8, @splat(0xab));
             for (&key_storage, 0..) |*key, i| {
                 @memset(key, @intCast(i + 1));
                 keys[i] = key;

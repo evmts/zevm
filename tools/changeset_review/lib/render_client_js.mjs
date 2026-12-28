@@ -2325,7 +2325,7 @@ export function buildClientScript() {
         extraHtml: pinChips,
       },
       {
-        title: "Layer 3 — ReleaseFast LLVM 20 IR Kernels",
+        title: "Layer 3 — ReleaseFast LLVM 22 IR Kernels",
         status: (f.llvmTouched || []).length > 0 ? "RE-VERIFY" : (f.llvmExportCount || 0) > 0 ? "UNCHANGED" : "N/A",
         pill: (f.llvmTouched || []).length > 0 ? "pill-amber" : "pill-emerald",
         detail: (f.llvmExportCount || 0) + " exported verification kernels" + ((f.llvmTouched || []).length ? " · touched: " + f.llvmTouched.join(", ") : ""),

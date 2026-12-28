@@ -6,6 +6,7 @@
 //! are never starved by cold archive columns, while explicit per-column caps via
 //! `setBudget` remain enforced.
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const block = @import("block.zig");
 const kv = @import("../platform/kv.zig");
 const ref_count = @import("ref_count.zig");
@@ -62,9 +63,9 @@ const KeyContext = struct {
 };
 
 const Shard = struct {
-    lock: std.Thread.Mutex align(std.atomic.cache_line) = .{},
+    lock: native_io.Mutex align(std.atomic.cache_line) = .{},
     /// Dense array hash map enables O(1) Clock hand sweeps and swap-remove eviction.
-    map: std.ArrayHashMapUnmanaged(Key, *Block, KeyContext, true) = .empty,
+    map: std.array_hash_map.Custom(Key, *Block, KeyContext, true) = .empty,
     clock_hand: usize = 0,
     used: u64 = 0,
     total_budget: u64 = 0,

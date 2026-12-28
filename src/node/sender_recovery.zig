@@ -10,6 +10,7 @@
 //! the sequential path with no thread overhead.
 
 const std = @import("std");
+const native_io = @import("../platform/native/io.zig");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
@@ -108,7 +109,7 @@ const Chunk = struct {
     fn run(self: *Chunk) void {
         var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer fallback_arena.deinit();
-        var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
+        var sfa = native_io.stackFallback(4096, fallback_arena.allocator());
         const scratch = sfa.get();
         for (self.inputs, self.out, 0..) |input, *sender, i| {
             if (!input.recover) continue;
@@ -229,7 +230,7 @@ fn recoverParallel(
 ) ?Failure {
     std.debug.assert(workers >= 2 and workers <= MAX_WORKERS);
     var chunks: [MAX_WORKERS]Chunk = undefined;
-    var threads: [MAX_WORKERS]?std.Thread = [_]?std.Thread{null} ** MAX_WORKERS;
+    var threads: [MAX_WORKERS]?std.Thread = @as([MAX_WORKERS]?std.Thread, @splat(null));
     const chunk_len = std.math.divCeil(usize, inputs.len, workers) catch inputs.len;
 
     var start: usize = 0;
@@ -390,7 +391,7 @@ pub const StreamingRecovery = struct {
             const backing = if (comptime threads_available) std.heap.smp_allocator else std.heap.page_allocator;
             var fallback_arena = std.heap.ArenaAllocator.init(backing);
             defer fallback_arena.deinit();
-            var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
+            var sfa = native_io.stackFallback(4096, fallback_arena.allocator());
             const scratch = sfa.get();
             while (self.batch_ready[batch_idx].load(.acquire) == 0) {
                 const claimed = self.next_batch.fetchAdd(1, .monotonic);
@@ -491,7 +492,7 @@ pub const StreamingRecovery = struct {
     }
 
     fn warmRemaining(self: *StreamingRecovery, kv: kv_mod.KvBackend) void {
-        var warm_scratch = std.ArrayList(u8){};
+        var warm_scratch = std.ArrayList(u8).empty;
         defer warm_scratch.deinit(std.heap.smp_allocator);
         while (!self.cancel.load(.acquire)) {
             const batch_idx = self.next_warm_batch.fetchAdd(1, .monotonic);
@@ -510,7 +511,7 @@ pub const StreamingRecovery = struct {
     fn workerLoop(self: *StreamingRecovery) void {
         var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer fallback_arena.deinit();
-        var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
+        var sfa = native_io.stackFallback(4096, fallback_arena.allocator());
         const scratch = sfa.get();
 
         // Phase 1: prioritize signature recovery across all threads.
@@ -538,7 +539,7 @@ const TestBlock = struct {
 };
 
 fn testPrivateKey(index: usize) [32]u8 {
-    var key = [_]u8{0} ** 32;
+    var key = @as([32]u8, @splat(0));
     key[0] = 0x5A;
     std.mem.writeInt(u64, key[24..32], @as(u64, index) + 1, .big);
     return key;
@@ -555,12 +556,12 @@ fn makeTestBlock(allocator: std.mem.Allocator, count: usize) !TestBlock {
             .nonce = i,
             .gas_price = 1_000_000_000,
             .gas_limit = 21_000,
-            .to = primitives.Address{ .bytes = [_]u8{0x22} ** 20 },
+            .to = primitives.Address{ .bytes = @as([20]u8, @splat(0x22)) },
             .value = i,
             .data = &.{},
             .v = 0,
-            .r = [_]u8{0} ** 32,
-            .s = [_]u8{0} ** 32,
+            .r = @as([32]u8, @splat(0)),
+            .s = @as([32]u8, @splat(0)),
         };
         const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, key, 1);
         input.* = .{ .decoded = .{ .legacy = signed } };
@@ -593,7 +594,7 @@ test "recoverSenders reports the lowest failing index" {
     defer block.deinit(allocator);
     // Break two signatures in different chunks; the earlier one must win.
     for ([_]usize{ 61, 37 }) |index| {
-        block.inputs[index].decoded.legacy.s = [_]u8{0} ** 32;
+        block.inputs[index].decoded.legacy.s = @as([32]u8, @splat(0));
     }
     const out = try allocator.alloc(primitives.Address, block.inputs.len);
     defer allocator.free(out);
@@ -608,9 +609,9 @@ test "recoverSenders skips inputs the caller resolves and handles small batches"
     var block = try makeTestBlock(allocator, 4);
     defer block.deinit(allocator);
     block.inputs[2].recover = false;
-    block.inputs[2].decoded.legacy.s = [_]u8{0} ** 32;
-    const placeholder = primitives.Address{ .bytes = [_]u8{0xEE} ** 20 };
-    var out = [_]primitives.Address{placeholder} ** 4;
+    block.inputs[2].decoded.legacy.s = @as([32]u8, @splat(0));
+    const placeholder = primitives.Address{ .bytes = @as([20]u8, @splat(0xEE)) };
+    var out = @as([4]primitives.Address, @splat(placeholder));
 
     try std.testing.expectEqual(@as(usize, 1), workerCount(block.inputs.len));
     try std.testing.expect(recoverSenders(allocator, block.inputs, .CANCUN, &out) == null);

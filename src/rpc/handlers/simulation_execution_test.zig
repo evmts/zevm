@@ -8,14 +8,14 @@ const evm_backend = @import("../../evm_backend.zig");
 const wiring = @import("../dispatch_wiring.zig");
 const simulation = @import("simulation.zig");
 
-const target = primitives.Address{ .bytes = [_]u8{0x12} ** 20 };
+const target = primitives.Address{ .bytes = @as([20]u8, @splat(0x12)) };
 const target_hex = "0x1212121212121212121212121212121212121212";
 const base_call = "{\"from\":\"0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266\"," ++
     "\"to\":\"" ++ target_hex ++ "\"";
 const gas_limit = ",\"gas\":\"0x7a120\"";
-const zero = "0" ** 64;
-const one = "0" ** 63 ++ "1";
-const answer = "0" ** 62 ++ "2a";
+const zero = (&@as([64]u8, @splat("0"[0])));
+const one = (&@as([63]u8, @splat("0"[0]))) ++ "1";
+const answer = (&@as([62]u8, @splat("0"[0]))) ++ "2a";
 
 fn initNode(fork: primitives.Hardfork) !runtime.NodeRuntime {
     return runtime.NodeRuntime.init(std.testing.allocator, .{
@@ -68,7 +68,7 @@ test "simulation keeps pre-refund gas separate from receipt gas and respects the
     defer rt.deinit();
     // SSTORE(0,1), SSTORE(0,0). The refund is capped at one fifth of 43,212.
     try rt.setCode(target, &.{ 0x60, 1, 0x60, 0, 0x55, 0x60, 0, 0x60, 0, 0x55, 0 });
-    const data = ",\"data\":\"0x" ++ "ff" ** 1000 ++ "\"";
+    const data = ",\"data\":\"0x" ++ (std.mem.asBytes(&@as([1000][2]u8, @splat("ff".*)))) ++ "\"";
     for ([_]bool{ false, true }) |trace| {
         for ([_]bool{ false, true }) |floor| {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -184,10 +184,10 @@ test "simulation adds only synthetic transfers before EIP-7708 and preserves pro
         try std.testing.expectEqual(@as(usize, 1), logs.len);
         if (fork == .AMSTERDAM) {
             try std.testing.expectEqual(@as(usize, 1), canonical.len);
-            try std.testing.expectEqualStrings("0x" ++ "ff" ** 19 ++ "fe", logs[0].object.get("address").?.string);
+            try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("ff".*)))) ++ "fe", logs[0].object.get("address").?.string);
         } else {
             try std.testing.expectEqual(@as(usize, 0), canonical.len);
-            try std.testing.expectEqualStrings("0x" ++ "ee" ** 20, logs[0].object.get("address").?.string);
+            try std.testing.expectEqualStrings("0x" ++ (std.mem.asBytes(&@as([20][2]u8, @splat("ee".*)))), logs[0].object.get("address").?.string);
         }
     }
 }
@@ -203,7 +203,7 @@ test "simulation compares optional child outcomes separately from success at est
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const child = primitives.Address{ .bytes = [_]u8{0x56} ** 20 };
+    const child = primitives.Address{ .bytes = @as([20]u8, @splat(0x56)) };
     // Child reads two cold slots then returns 42. The parent saves the CALL
     // result at memory offset 0 and the child's returned word at offset 32.
     const work = [_]u8{ 0x60, 0, 0x54, 0x50, 0x60, 1, 0x54, 0x50, 0x60, 42, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3 };
@@ -286,7 +286,7 @@ test "simulation inline inspection uses the transaction pre-state and drops reve
     const success = firstCall(try runWithOptions(a, &rt, true, request_inspection, gas_limit));
     const diff = success.get("zevmInspection").?.object.get("stateDiff").?.object;
     const pre = diff.get("pre").?.object.get(target_hex).?.object;
-    const old = "0x" ++ "0" ** 63 ++ "7";
+    const old = "0x" ++ (&@as([63]u8, @splat("0"[0]))) ++ "7";
     try std.testing.expectEqualStrings(old, pre.get("storage").?.object.get("0x" ++ zero).?.string);
     try std.testing.expectEqual(@as(u256, 7), try rt.getStorage(target, 0));
 
@@ -323,7 +323,7 @@ test "simulation owns inspection bytes and compares against the overridden trans
     const a = std.testing.allocator;
     var rt = try initNode(.OSAKA);
     defer rt.deinit();
-    const old = "0x" ++ "0" ** 63 ++ "7";
+    const old = "0x" ++ (&@as([63]u8, @splat("0"[0]))) ++ "7";
     const raw = "[{\"zevmTrace\":true,\"traceTransfers\":true,\"blockStateCalls\":[{\"stateOverrides\":{\"" ++
         target_hex ++ "\":{\"code\":\"0x4360005500\",\"stateDiff\":{\"0x" ++ zero ++ "\":\"" ++ old ++
         "\"}}},\"calls\":[" ++ base_call ++ gas_limit ++ "}]}]},\"latest\"]";

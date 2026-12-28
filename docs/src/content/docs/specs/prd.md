@@ -49,7 +49,7 @@ In this PRD, phase-1 scope is declared in sections 3.1, 3.3, 3.4, and 3.5, with 
 Phase 1 installation scope is source-first with pinned native dependency checkouts and release artifact jobs.
 
 - canonical build commands: `bash tools/checkout-native.sh`, then `zig build --fetch` and `zig build`; `bash tools/build.sh` runs the checkout and `zig build` as one command
-- minimum Zig version: `0.15.2`
+- minimum Zig version: `0.17.1`
 - required upstream dependencies are checkouts of `voltaire` and `guillotine-mini` in the ZEVM-owned, untracked `.deps/` directory (`.deps/voltaire`, `.deps/guillotine-mini`), which `build.zig.zon` resolves by path; `native-dependencies.json` pins each to a full git commit ID, and `tools/checkout-native.sh` clones both at those commits
 - every repository operation in the source-build tooling uses `jj`; the tooling never invokes `git` directly, and nested dependencies recorded as git submodules are separate owned `jj` clones at the commit id the parent tree records
 - the source build never reads a checkout outside the ZEVM repository unless the operator opts in: `bash tools/checkout-native.sh --link <name>=<path>` links a maintainer checkout into `.deps/`, and `-Dguillotine-mini-path=<dir>` overrides Guillotine Mini for one build

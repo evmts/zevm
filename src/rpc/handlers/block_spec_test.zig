@@ -123,20 +123,20 @@ test "resolveBlockSpec: EIP-1898 blockHash object returns block_hash variant" {
     var rt = try makeRuntime();
     defer rt.deinit();
 
-    var obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer obj.deinit();
-    try obj.put("blockHash", .{ .string = "0x1111111111111111111111111111111111111111111111111111111111111111" });
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "blockHash", .{ .string = "0x1111111111111111111111111111111111111111111111111111111111111111" });
 
     const resolved = try block_spec.resolveBlockSpec(&rt, makeObjectSpec(obj));
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x11} ** 32), &resolved.block_hash.hash);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0x11))), &resolved.block_hash.hash);
     try std.testing.expect(!resolved.block_hash.require_canonical);
 
-    try obj.put("requireCanonical", .{ .bool = true });
+    try obj.put(std.testing.allocator, "requireCanonical", .{ .bool = true });
     const resolved_canonical = try block_spec.resolveBlockSpec(&rt, makeObjectSpec(obj));
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x11} ** 32), &resolved_canonical.block_hash.hash);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0x11))), &resolved_canonical.block_hash.hash);
     try std.testing.expect(resolved_canonical.block_hash.require_canonical);
 
-    try obj.put("requireCanonical", .{ .string = "true" });
+    try obj.put(std.testing.allocator, "requireCanonical", .{ .string = "true" });
     try std.testing.expectError(error.InvalidBlockSpec, block_spec.resolveBlockSpec(&rt, makeObjectSpec(obj)));
 }
 
@@ -149,15 +149,15 @@ test "resolveBlockNumber: EIP-1898 blockHash object resolves canonical blocks an
     const genesis_hex = try std.fmt.allocPrint(std.testing.allocator, "0x{s}", .{&genesis_hex_body});
     defer std.testing.allocator.free(genesis_hex);
 
-    var canonical_obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer canonical_obj.deinit();
-    try canonical_obj.put("blockHash", .{ .string = genesis_hex });
-    try canonical_obj.put("requireCanonical", .{ .bool = true });
+    var canonical_obj: std.json.ObjectMap = .empty;
+    defer canonical_obj.deinit(std.testing.allocator);
+    try canonical_obj.put(std.testing.allocator, "blockHash", .{ .string = genesis_hex });
+    try canonical_obj.put(std.testing.allocator, "requireCanonical", .{ .bool = true });
     try std.testing.expectEqual(@as(u64, 0), try block_spec.resolveBlockNumber(&rt, makeObjectSpec(canonical_obj)));
 
-    var unknown_obj = std.json.ObjectMap.init(std.testing.allocator);
-    defer unknown_obj.deinit();
-    try unknown_obj.put("blockHash", .{ .string = "0x1111111111111111111111111111111111111111111111111111111111111111" });
+    var unknown_obj: std.json.ObjectMap = .empty;
+    defer unknown_obj.deinit(std.testing.allocator);
+    try unknown_obj.put(std.testing.allocator, "blockHash", .{ .string = "0x1111111111111111111111111111111111111111111111111111111111111111" });
     try std.testing.expectError(
         error.BlockUnavailable,
         block_spec.resolveBlockNumber(&rt, makeObjectSpec(unknown_obj)),

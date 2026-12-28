@@ -128,7 +128,7 @@ const SLOAD_SSTORE_64_CODE = [_]u8{
 };
 
 fn decodeHexFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const raw = try std.fs.cwd().readFileAlloc(allocator, path, 4 * 1024 * 1024);
+    const raw = try std.Io.Dir.cwd().readFileAlloc(harness.io(), path, allocator, .limited(4 * 1024 * 1024));
     defer allocator.free(raw);
     var hex = std.mem.trim(u8, raw, " \t\r\n");
     if (std.mem.startsWith(u8, hex, "0x") or std.mem.startsWith(u8, hex, "0X")) {
@@ -268,12 +268,12 @@ fn runWorkloadComparison(
     }.f, .{ .gas_per_op = gas_used, .warmup_iters = warmup });
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init.Minimal) !void {
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
-    const cfg = try harness.parseArgs(allocator, "evm-exec");
+    const cfg = try harness.parseArgs(allocator, init.args, "evm-exec");
     var name_arena = std.heap.ArenaAllocator.init(allocator);
     defer name_arena.deinit();
     const name_allocator = name_arena.allocator();

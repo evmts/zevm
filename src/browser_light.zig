@@ -104,7 +104,7 @@ export fn zevm_light_begin(
     input_len: usize,
 ) c_int {
     const self = client orelse return invalid;
-    const kind = std.meta.intToEnum(Action, action) catch return invalid;
+    const kind = std.enums.fromInt(Action, action) orelse return invalid;
     const raw = readSlice(input, input_len) orelse return invalid;
     self.reset();
     const bytes = allocator.dupe(u8, raw) catch return failed;
@@ -249,15 +249,15 @@ fn parseCheckpoint(hex: []const u8) ?[32]u8 {
 }
 
 test "browser light checkpoint validation" {
-    try std.testing.expectEqual([_]u8{0x5a} ** 32, parseCheckpoint("0x" ++ "5a" ** 32).?);
-    try std.testing.expect(parseCheckpoint("0x" ++ "z0" ** 32) == null);
+    try std.testing.expectEqual(@as([32]u8, @splat(0x5a)), parseCheckpoint("0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("5a".*))))).?);
+    try std.testing.expect(parseCheckpoint("0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("z0".*))))) == null);
 }
 
 test "browser light accepts a single URL and up to eight fallback endpoints" {
     try std.testing.expect(validEndpointList("https://beacon.example/prefix"));
     try std.testing.expect(validEndpointList("https://beacon.example/prefix, http://localhost:5052"));
-    try std.testing.expect(validEndpointList("https://beacon.example" ++ ",https://other.example" ** 7));
-    try std.testing.expect(!validEndpointList("https://beacon.example" ++ ",https://other.example" ** 8));
+    try std.testing.expect(validEndpointList("https://beacon.example" ++ (std.mem.asBytes(&@as([7][22]u8, @splat(",https://other.example".*))))));
+    try std.testing.expect(!validEndpointList("https://beacon.example" ++ (std.mem.asBytes(&@as([8][22]u8, @splat(",https://other.example".*))))));
 }
 
 test "browser light rejects credentials and non-HTTP URLs anywhere in an endpoint list" {
@@ -269,7 +269,7 @@ test "browser light rejects credentials and non-HTTP URLs anywhere in an endpoin
 
 test "browser light status JSON dispatches through the client's own handlers" {
     const config = "{\"consensus_rpc_url\":\"https://beacon.example/\",\"execution_rpc_url\":\"https://rpc.example/\"," ++
-        "\"checkpoint\":\"0x" ++ "5a" ** 32 ++ "\"}";
+        "\"checkpoint\":\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("5a".*)))) ++ "\"}";
     const client = zevm_light_create(config) orelse return error.TestUnexpectedResult;
     defer zevm_light_destroy(client);
 
@@ -278,7 +278,7 @@ test "browser light status JSON dispatches through the client's own handlers" {
     try std.testing.expectEqual(@as(c_int, ok), zevm_light_status_json(client, &output, &length));
     const bytes = (output orelse return error.TestUnexpectedResult)[0..length];
     defer allocator.free(bytes);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"status\":\"syncing\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"lastCheckpoint\":\"0x" ++ "5a" ** 32 ++ "\"") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"status\":\"syncing\"") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"lastCheckpoint\":\"0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("5a".*)))) ++ "\"") != null);
     try std.testing.expectEqual(@as(c_int, invalid), zevm_light_status_json(client, null, &length));
 }

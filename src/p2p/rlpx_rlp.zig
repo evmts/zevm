@@ -147,7 +147,7 @@ test "p2p rlp uint and bytes roundtrip" {
     try appendUint(&list, allocator, 0x7f);
     try appendUint(&list, allocator, 0x80);
     try appendUint(&list, allocator, 1136239445);
-    try appendBytes(&list, allocator, &([_]u8{0xaa} ** 60));
+    try appendBytes(&list, allocator, &(@as([60]u8, @splat(0xaa))));
     const expected = [_]u8{ 0x80, 0x7f, 0x81, 0x80, 0x84, 0x43, 0xb9, 0xa3, 0x55, 0xb8, 60 };
     try std.testing.expectEqualSlices(u8, &expected, list.items[0..11]);
     var iterator: Iterator = .{ .rest = list.items };

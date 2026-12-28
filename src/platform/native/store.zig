@@ -1,5 +1,6 @@
 //! Native filesystem persistence adapters for checkpoints and startup artifacts.
 const std = @import("std");
+const native_io = @import("io.zig");
 const checkpoint = @import("../../checkpoint.zig");
 const platform_store = @import("../store.zig");
 
@@ -34,7 +35,7 @@ pub const FsCheckpointStore = struct {
     }
 };
 
-/// Native filesystem artifact loader backed by `std.fs.cwd().readFileAlloc`.
+/// Native filesystem artifact loader with an inclusive byte limit.
 pub const FsArtifactStore = struct {
     var instance: u8 = 0;
 
@@ -50,6 +51,25 @@ pub const FsArtifactStore = struct {
     }
 
     fn readBytes(_: *anyopaque, allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) anyerror![]u8 {
-        return std.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+        return std.Io.Dir.cwd().readFileAlloc(native_io.handle(), path, allocator, .limited(max_bytes +| 1)) catch |err| switch (err) {
+            error.StreamTooLong => error.FileTooBig,
+            else => err,
+        };
     }
 };
+
+test "filesystem artifact store admits files at the inclusive byte limit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "artifact", .data = "payload" });
+
+    const path = try tmp.dir.realPathFileAlloc(io, "artifact", allocator);
+    defer allocator.free(path);
+    const store = FsArtifactStore.store();
+    const exact = try store.readBytes(allocator, path, "payload".len);
+    defer allocator.free(exact);
+    try std.testing.expectEqualStrings("payload", exact);
+    try std.testing.expectError(error.FileTooBig, store.readBytes(allocator, path, "payload".len - 1));
+}

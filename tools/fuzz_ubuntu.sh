@@ -4,7 +4,7 @@ set -euo pipefail
 # Bare-metal Ubuntu coverage-guided Zig fuzzing runner for zevm.
 #
 # Runs all `test "fuzz: ..."` targets across src/fuzz/*.zig and
-# tools/c_abi_fuzz_test.zig using Zig 0.15.2's native coverage-guided fuzzer
+# tools/c_abi_fuzz_test.zig using Zig 0.17.1's native coverage-guided fuzzer
 # (`zig build fuzz --fuzz`), either locally on Linux or remotely on an Ubuntu
 # host explicitly selected with FUZZ_REMOTE_HOST.
 
@@ -122,7 +122,7 @@ run_local_linux() {
         if command -v zig >/dev/null 2>&1; then
             zig_bin="$(command -v zig)"
         else
-            echo "ERROR: zig 0.15.2 not found on Linux host" >&2
+            echo "ERROR: zig 0.17.1 not found on Linux host" >&2
             exit 1
         fi
     fi
@@ -216,8 +216,8 @@ run_local_linux() {
 
             # Check for any real crash, panic, memory leak, or assertion failure.
             if grep -qE '(^|\s)(failure|panic:|Segmentation fault|failed with |leaked:|error: the following command|error: while executing test)' "$log" 2>/dev/null; then
-                # Upstream Zig 0.15.2 lib/fuzzer.zig:607 crashes when `.remove_byte`
-                # shrinks a corpus entry to 0 bytes and mutates it again. Only ignore
+                # Upstream Zig 0.15.2 lib/fuzzer.zig:607 crashed when `.remove_byte`
+                # shrank a corpus entry to 0 bytes and mutated it again. Only ignore
                 # that exact compiler-runtime crash (never any failure inside zevm),
                 # clear the poisoned corpus dir, and keep fuzzing until the deadline.
                 if grep -A1 'Segmentation fault at address 0x0' "$log" 2>/dev/null | grep -q 'lib/fuzzer\.zig:607' && \

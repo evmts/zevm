@@ -1,4 +1,5 @@
 const std = @import("std");
+const byte_input = @import("byte_input.zig");
 const primitives = @import("primitives");
 const pool_mod = @import("../txpool.zig");
 const encoding = @import("../transaction_encoding.zig");
@@ -7,7 +8,7 @@ const logs = @import("../log_index.zig");
 const processor = @import("../tx_processor.zig");
 
 fn hash(id: usize) [32]u8 {
-    var result = [_]u8{0} ** 32;
+    var result = @as([32]u8, @splat(0));
     std.mem.writeInt(u64, result[0..8], id, .little);
     return result;
 }
@@ -377,10 +378,10 @@ test "property: block log queries agree with an ordered full scan" {
 
 test "fuzz: transaction pool opcode stream" {
     try poolStream({}, "");
-    try std.testing.fuzz({}, poolStream, .{ .corpus = &.{ "\x20\x00\x0c", "\x02\x0b\x0a\x0d", "\x03\x06\x07\x1f", "\x00\x04\x05\x01", "\x42\x4e\x4c", "\x13\x03\x33\x23" } });
+    try byte_input.fuzz({}, poolStream, .{ .corpus = &.{ "\x20\x00\x0c", "\x02\x0b\x0a\x0d", "\x03\x06\x07\x1f", "\x00\x04\x05\x01", "\x42\x4e\x4c", "\x13\x03\x33\x23" } });
 }
 
 test "fuzz: log insertion and eth_getLogs filter stream" {
     try logStream({}, "");
-    try std.testing.fuzz({}, logStream, .{ .corpus = &.{ "\x00\x00\x00\x00", "\x04\x01\x02\x03\x03\x00\x00\x00", "\x08\x01\x00\x00\x13\x01\x00\xff", "\x0c\x07\x04\x07\x46\x01\x07\x02", "\x08\x00\x04\x01\x25\x00\x01\x02" } });
+    try byte_input.fuzz({}, logStream, .{ .corpus = &.{ "\x00\x00\x00\x00", "\x04\x01\x02\x03\x03\x00\x00\x00", "\x08\x01\x00\x00\x13\x01\x00\xff", "\x0c\x07\x04\x07\x46\x01\x07\x02", "\x08\x00\x04\x01\x25\x00\x01\x02" } });
 }

@@ -53,7 +53,7 @@ pub const ChildRef = union(enum) {
 pub const Node = union(enum) {
     leaf: struct { suffix: path_key.Nibbles, value: []u8 },
     extension: struct { prefix: path_key.Nibbles, child: ChildRef },
-    branch: struct { children: [16]ChildRef = [_]ChildRef{.empty} ** 16 },
+    branch: struct { children: [16]ChildRef = @as([16]ChildRef, @splat(.empty)) },
 
     pub fn deinit(self: *Node, allocator: std.mem.Allocator) void {
         switch (self.*) {
@@ -554,14 +554,14 @@ test "node codec roundtrips leaf, extension, and branch with inline children" {
 
     var branch = Node{ .branch = .{} };
     branch.branch.children[0] = ChildRef.fromNodeRlp(leaf_rlp);
-    branch.branch.children[15] = .{ .hash = [_]u8{0xab} ** 32 };
+    branch.branch.children[15] = .{ .hash = @as([32]u8, @splat(0xab)) };
     const branch_rlp = try encodeNode(allocator, &branch);
     defer allocator.free(branch_rlp);
 
     var dec = try decodeNode(allocator, branch_rlp);
     defer dec.deinit(allocator);
     try std.testing.expectEqualSlices(u8, leaf_rlp, dec.branch.children[0].inlineSlice());
-    try std.testing.expectEqualSlices(u8, &([_]u8{0xab} ** 32), &dec.branch.children[15].hash);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0xab))), &dec.branch.children[15].hash);
     try std.testing.expect(dec.branch.children[7].isEmpty());
 }
 
@@ -583,30 +583,30 @@ test "single-pass encodeNode handles long RLP boundaries and nextChildOnPath wal
     const high_leaf = Node{ .leaf = .{ .suffix = path_key.Nibbles.fromSlice(&.{1}), .value = &high_byte } };
     const high_enc = try encodeNode(allocator, &high_leaf);
     defer allocator.free(high_enc);
-    var nibs = [_]u8{0} ** 64;
+    var nibs = @as([64]u8, @splat(0));
     nibs[0] = 0xf;
     nibs[1] = 0x2;
     try std.testing.expectEqual(PathStep.done, try nextChildOnPath(high_enc, &nibs, 0));
 
-    const ext = Node{ .extension = .{ .prefix = path_key.Nibbles.fromSlice(&.{ 0xf, 0x2 }), .child = .{ .hash = [_]u8{0xcd} ** 32 } } };
+    const ext = Node{ .extension = .{ .prefix = path_key.Nibbles.fromSlice(&.{ 0xf, 0x2 }), .child = .{ .hash = @as([32]u8, @splat(0xcd)) } } };
     const ext_rlp = try encodeNode(allocator, &ext);
     defer allocator.free(ext_rlp);
     try std.testing.expectEqual(PathStep{ .descend = 2 }, try nextChildOnPath(ext_rlp, &nibs, 0));
 
     var branch = Node{ .branch = .{} };
     branch.branch.children[0] = ChildRef.fromNodeRlp(high_enc);
-    branch.branch.children[15] = .{ .hash = [_]u8{0xab} ** 32 };
+    branch.branch.children[15] = .{ .hash = @as([32]u8, @splat(0xab)) };
     const branch_rlp = try encodeNode(allocator, &branch);
     defer allocator.free(branch_rlp);
     try std.testing.expectEqual(PathStep{ .descend = 1 }, try nextChildOnPath(branch_rlp, &nibs, 0));
-    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(branch_rlp, &([_]u8{0} ** 64), 0));
+    try std.testing.expectEqual(PathStep.done, try nextChildOnPath(branch_rlp, &(@as([64]u8, @splat(0))), 0));
 }
 
 test "path planning and decoding reject invalid compact paths and oversized lengths" {
-    const path = [_]u8{0} ** 64;
+    const path = @as([64]u8, @splat(0));
     const bad_padding = [_]u8{ 0xc2, 0x21, 0x01 };
-    const too_long = [_]u8{ 0xe3, 0xa1, 0x30 } ++ ([_]u8{0} ** 32) ++ [_]u8{0x01};
-    const oversized = [_]u8{0xff} ++ ([_]u8{0xff} ** 8);
+    const too_long = [_]u8{ 0xe3, 0xa1, 0x30 } ++ (@as([32]u8, @splat(0))) ++ [_]u8{0x01};
+    const oversized = [_]u8{0xff} ++ (@as([8]u8, @splat(0xff)));
     for ([_][]const u8{ &bad_padding, &too_long, &oversized }) |bytes| {
         try std.testing.expectError(error.Corrupt, peekNode(bytes));
         try std.testing.expectError(error.Corrupt, nextChildOnPath(bytes, &path, 0));
@@ -614,7 +614,7 @@ test "path planning and decoding reject invalid compact paths and oversized leng
 }
 
 test "single-slot replacement requires canonical sibling encodings" {
-    const body = [_]u8{ 0xb8, 32 } ++ ([_]u8{1} ** 32) ++ ([_]u8{0x80} ** 16);
+    const body = [_]u8{ 0xb8, 32 } ++ (@as([32]u8, @splat(1))) ++ (@as([16]u8, @splat(0x80)));
     try std.testing.expect(!(try inspectBranchSlotBody(&body, 1, 1)).canonical);
     try std.testing.expect(!(try inspectBranchSlotBody(&body, 1, 0)).canonical);
 }

@@ -4420,12 +4420,14 @@ theorem(Theorem(
 
 theorem(Theorem(
     name="replay_history_undo_capacity",
-    claim="""A successful reservation before a journaled removal covers its single undo append.
+    claim="""The reservation inside the pinned cache's delete covers its single undo append.
   For an empty map recreation the three reserved records cover new account, slot put and
   slot removal. No intermediate journal length wraps a 64-bit counter.""",
     notes="""Assumes the pinned cache append counts, no concurrent writers, a well-formed
-  journal and ensureUnusedCapacity's successful return contract. The fallible allocation
-  path and mandatory reservation call sites are checked by injected failures in Zig.""",
+  journal and ensureUnusedCapacity's successful return contract. Voltaire's delete and
+  deleteAccount reserve one record before they change the cache, and ZEVM reserves the
+  three records of an empty map recreation. Injected allocation failures in Zig check
+  the fallible paths.""",
     logic="QF_BV",
     decls="""(declare-const len (_ BitVec 64)) (declare-const cap (_ BitVec 64))
 (declare-const empty_map Bool) (declare-const journaling Bool)
@@ -4438,7 +4440,7 @@ theorem(Theorem(
           ("successful reserve", "(bvuge (bvsub cap len) reserved)")],
     goal="""(and (bvule len first) (bvule first second) (bvule second third)
      (bvule third cap) (= third (bvadd len reserved)))""",
-    sources=src(STATE_DIFF, "reserveDelete", "apply", "syncStorageMapPresence"),
+    sources=src(STATE_DIFF, "apply", "syncStorageMapPresence"),
 ))
 
 

@@ -3,10 +3,10 @@ const primitives = @import("primitives");
 const helpers = @import("trace_call_test.zig");
 
 const sender = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
-const counter = "0x" ++ "00" ** 19 ++ "13";
-const slot0 = "0x" ++ "00" ** 32;
-const word1 = "0x" ++ "00" ** 31 ++ "01";
-const word2 = "0x" ++ "00" ** 31 ++ "02";
+const counter = "0x" ++ (std.mem.asBytes(&@as([19][2]u8, @splat("00".*)))) ++ "13";
+const slot0 = "0x" ++ (std.mem.asBytes(&@as([32][2]u8, @splat("00".*))));
+const word1 = "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "01";
+const word2 = "0x" ++ (std.mem.asBytes(&@as([31][2]u8, @splat("00".*)))) ++ "02";
 /// slot0 += 1
 const counter_code = [_]u8{ 0x5f, 0x54, 0x60, 0x01, 0x01, 0x5f, 0x55, 0x00 };
 

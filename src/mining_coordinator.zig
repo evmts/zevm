@@ -234,7 +234,7 @@ pub const MiningCoordinator = struct {
 
     pub fn init() MiningCoordinator {
         return .{
-            .pending_txs = .{},
+            .pending_txs = .empty,
             .mode = .auto,
             .interval_seconds = 0,
             .current_block_number = 1,
@@ -242,13 +242,13 @@ pub const MiningCoordinator = struct {
             .block_gas_limit = 30_000_000,
             .chain_id = 1,
             .chain_config = hardfork_schedule.MAINNET_CHAIN_CONFIG,
-            .coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ [_]u8{0} ** 19 },
+            .coinbase = primitives.Address{ .bytes = [_]u8{0xCB} ++ @as([19]u8, @splat(0)) },
             .current_base_fee_per_gas = null,
             .current_excess_blob_gas = 0,
             .parent_blob_fees = null,
             .current_blob_gas_used = 0,
             .next_prevrandao = 0,
-            .mined_blocks = .{},
+            .mined_blocks = .empty,
         };
     }
 
@@ -607,8 +607,8 @@ fn makeLegacyTx(params: struct {
         .value = params.value,
         .data = params.data,
         .v = 0,
-        .r = [_]u8{0} ** 32,
-        .s = [_]u8{0} ** 32,
+        .r = @as([32]u8, @splat(0)),
+        .s = @as([32]u8, @splat(0)),
     };
 }
 
@@ -661,8 +661,8 @@ test "MiningCoordinator submitTx queues in manual mode" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -680,8 +680,8 @@ test "MiningCoordinator submitTx mines immediately in auto mode" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -704,8 +704,8 @@ test "MiningCoordinator mineBlock drains pending pool" {
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -740,8 +740,8 @@ test "MiningCoordinator mineBlock returned result is independently owned (no dou
     var adapter = host_adapter.HostAdapter{ .state = &sm };
     const host = adapter.hostInterface();
 
-    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ [_]u8{0} ** 19 };
-    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ [_]u8{0} ** 19 };
+    const sender = primitives.Address{ .bytes = [_]u8{0x01} ++ @as([19]u8, @splat(0)) };
+    const recipient = primitives.Address{ .bytes = [_]u8{0x02} ++ @as([19]u8, @splat(0)) };
 
     try sm.setBalance(sender, 1_000_000);
     try sm.setNonce(sender, 0);
@@ -894,11 +894,11 @@ test "cloneBlockResult deep-copies execution requests and the computed requests 
         .receipts_root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT,
         .withdrawals_root = null,
         .state_root = primitives.State.EMPTY_TRIE_ROOT,
-        .logs_bloom = [_]u8{0} ** 256,
+        .logs_bloom = @as([256]u8, @splat(0)),
         .blob_gas_used = 0,
-        .requests_hash = [_]u8{0x5a} ** 32,
+        .requests_hash = @as([32]u8, @splat(0x5a)),
         .execution_requests = requests,
-        .computed_requests_hash = [_]u8{0x5a} ** 32,
+        .computed_requests_hash = @as([32]u8, @splat(0x5a)),
     };
     defer source.deinit(allocator);
 

@@ -6,7 +6,7 @@ test "manifest roundtrips the tables of a store and rejects damage" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
     var store: native_flat_kv.NativeFlatKv = undefined;
     try store.init(allocator, path, .{ .full_sync = false });
@@ -29,8 +29,8 @@ test "manifest roundtrips the tables of a store and rejects damage" {
     }, loaded.rows);
     try std.testing.expect(loaded.lists(2, 1) and !loaded.lists(2, 2));
 
-    const file = try store.dir.openFile(manifest.file_name, .{ .mode = .read_write });
-    defer file.close();
-    try file.pwriteAll("\xff", 12);
+    const file = try store.dir.openFile(std.testing.io, manifest.file_name, .{ .mode = .read_write });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, "\xff", 12);
     try std.testing.expectError(error.Corrupt, manifest.read(allocator, store.dir));
 }

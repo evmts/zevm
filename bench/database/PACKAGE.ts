@@ -28,6 +28,8 @@ const suite = benchSuite({
     "src/database/root.zig",
     "src/database/state_store.zig",
     "src/database/wal.zig",
+    "src/platform/native/io.zig",
+    "src/platform/native/stack_fallback.zig",
   ],
 })
 

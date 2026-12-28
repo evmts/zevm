@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/dispatch_wiring.zig:5059 (writeHexLower)
+;; --- src/rpc/dispatch_wiring.zig:5061 (writeHexLower)
 ;;   | fn writeHexLower(out: []u8, src: []const u8) void {
 ;;   |     const charset = "0123456789abcdef";
 ;;   |     for (src, 0..) |b, i| {

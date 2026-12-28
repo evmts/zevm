@@ -14,16 +14,16 @@ fn hashFromU64(seed: u64) [32]u8 {
 }
 
 fn makeBenchDir(allocator: std.mem.Allocator, tag: []const u8) ![]u8 {
-    const base = std.posix.getenv("TMPDIR") orelse "/tmp";
-    const ts: u64 = @intCast(@max(0, std.time.nanoTimestamp()));
+    const base = if (std.c.getenv("TMPDIR")) |value| std.mem.span(value) else "/tmp";
+    const ts: u64 = @intCast(@max(0, std.Io.Clock.real.now(harness.io()).nanoseconds));
     const dir = try std.fmt.allocPrint(allocator, "{s}/zevm-bench-{s}-{x}", .{ base, tag, ts });
-    try std.fs.cwd().makePath(dir);
+    try std.Io.Dir.cwd().createDirPath(harness.io(), dir);
     return dir;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init.Minimal) !void {
     const allocator = std.heap.smp_allocator;
-    const cfg = try harness.parseArgs(allocator, "lsm");
+    const cfg = try harness.parseArgs(allocator, init.args, "lsm");
     var runner = harness.Runner.init(allocator, cfg);
     defer runner.deinit();
 
@@ -80,7 +80,7 @@ pub fn main() !void {
     {
         const dir = try makeBenchDir(allocator, "lsm");
         defer {
-            std.fs.cwd().deleteTree(dir) catch {};
+            std.Io.Dir.cwd().deleteTree(harness.io(), dir) catch {};
             allocator.free(dir);
         }
 
@@ -95,7 +95,7 @@ pub fn main() !void {
 
         // Write 64-op batch (WAL + memtable)
         var batch_keys: [64][32]u8 = undefined;
-        var batch_val: [48]u8 = [_]u8{0x5a} ** 48;
+        var batch_val: [48]u8 = @as([48]u8, @splat(0x5a));
         var batch_ops: [64]kv_mod.Op = undefined;
         for (0..64) |i| {
             batch_keys[i] = hashFromU64(100_000 + i);
@@ -119,7 +119,7 @@ pub fn main() !void {
         // Force flush into SSTables (write enough unique keys to trigger L0/L1 SSTables)
         var sst_keys: [2048][32]u8 = undefined;
         var sst_ops: [64]kv_mod.Op = undefined;
-        var sst_val: [64]u8 = [_]u8{0x3c} ** 64;
+        var sst_val: [64]u8 = @as([64]u8, @splat(0x3c));
         var base_idx: usize = 0;
         while (base_idx < sst_keys.len) : (base_idx += 64) {
             for (0..64) |j| {
@@ -134,7 +134,7 @@ pub fn main() !void {
             allocator: std.mem.Allocator,
             backend: kv_mod.KvBackend,
             keys: *const [2048][32]u8,
-            scratch: std.ArrayList(u8) = .{},
+            scratch: std.ArrayList(u8) = .empty,
             idx: usize = 0,
             acc: usize = 0,
         };
@@ -154,7 +154,7 @@ pub fn main() !void {
         const MissCtx = struct {
             allocator: std.mem.Allocator,
             backend: kv_mod.KvBackend,
-            scratch: std.ArrayList(u8) = .{},
+            scratch: std.ArrayList(u8) = .empty,
             seed: u64 = 9_000_000,
             acc: usize = 0,
         };
@@ -175,9 +175,9 @@ pub fn main() !void {
             backend: kv_mod.KvBackend,
             slot_keys: [128][64]u8 = undefined,
             ops: [128]kv_mod.Op = undefined,
-            val: [32]u8 = [_]u8{0x77} ** 32,
-            start_key: [64]u8 = [_]u8{0} ** 64,
-            end_key: [64]u8 = [_]u8{0} ** 64,
+            val: [32]u8 = @as([32]u8, @splat(0x77)),
+            start_key: [64]u8 = @as([64]u8, @splat(0)),
+            end_key: [64]u8 = @as([64]u8, @splat(0)),
             round: u64 = 1,
         };
         var dctx = DelCtx{ .backend = backend };
@@ -215,7 +215,7 @@ pub fn main() !void {
 fn benchMultiColumnWrite(allocator: std.mem.Allocator, runner: *harness.Runner) !void {
     const dir = try makeBenchDir(allocator, "lsm-columns");
     defer allocator.free(dir);
-    defer std.fs.cwd().deleteTree(dir) catch |err| {
+    defer std.Io.Dir.cwd().deleteTree(harness.io(), dir) catch |err| {
         std.log.warn("failed to remove LSM benchmark directory: {s}", .{@errorName(err)});
     };
     var store: lsm.NativeFlatKv = undefined;
@@ -227,7 +227,7 @@ fn benchMultiColumnWrite(allocator: std.mem.Allocator, runner: *harness.Runner) 
     defer allocator.free(keys);
     const ops = try allocator.alloc(kv_mod.Op, keys.len * columns.len);
     defer allocator.free(ops);
-    var value = [_]u8{0x37} ** 48;
+    var value = @as([48]u8, @splat(0x37));
     for (keys, 0..) |*key, i| {
         key.* = hashFromU64(8_000_000 + i);
         for (columns, 0..) |column, j| {
