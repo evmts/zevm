@@ -34,8 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "$GITHUB_REF_TYPE" = tag || test "$GITHUB_REF" = refs/heads/main
-          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
-          test "$main_sha" = "$GITHUB_SHA"
+          bash tools/require_commit_on_main.sh
           node npm/zevm/scripts/verify-release.cjs
       - id: pins
         run: |
@@ -279,7 +278,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          bash tools/require_commit_on_main.sh
           run=$(gh run list --workflow ci.yml --branch main --event push --commit "$GITHUB_SHA" --limit 1 --json databaseId --jq '.[0].databaseId')
           test -n "$run"
           gh run watch "$run" --exit-status --interval 30

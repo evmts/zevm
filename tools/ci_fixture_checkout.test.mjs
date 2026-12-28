@@ -164,14 +164,3 @@ test("Z3 verifies fixture readiness at the first consumer across all six-step tr
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(result.stdout.trim().split(/\s+/), ["sat", "unsat"]);
 });
-
-// release.yml publishes only a main commit whose push run of ci.yml succeeded.
-test("a push to main never cancels the CI run that a release needs", () => {
-  const value = workflow.match(/^ {2}cancel-in-progress: (.+)$/m)[1];
-  const cancels = (event_name) =>
-    value.startsWith("${{") ? new Function("github", `return ${value.slice(3, -2)}`)({ event_name }) : value === "true";
-  assert.equal(cancels("push"), false, "each push would cancel the run before it");
-  assert.equal(cancels("schedule"), false);
-  assert.equal(cancels("workflow_dispatch"), false);
-  assert.equal(cancels("pull_request"), true, "a new pull request commit replaces the older run");
-});

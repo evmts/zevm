@@ -19,7 +19,8 @@ permissions:
 
 concurrency:
   # Manual qualification must not cancel the push check required for publishing.
-  # Neither may the next push to main: publishing needs a run that finished there.
+  # Nor may the next push: release.yml publishes any main commit whose run passed.
+  # GitHub keeps one waiting run per group, so main gets a finished run in turn.
   group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -231,7 +232,7 @@ jobs:
           node tools/wiki_sync.mjs --check
           node .smithers/playground/csp.mjs --check
           node npm/zevm/scripts/verify-release.cjs
-          node --test tools/audit_report.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs tools/ci_fixture_checkout.test.mjs
+          node --test tools/audit_report.test.mjs tools/wiki_sync.test.mjs tools/sandbox_auth.test.mjs tools/generate_llms_txt.test.mjs tools/ci_fixture_checkout.test.mjs tools/release_gate.test.mjs
 
       - name: Qualification map structural check
         working-directory: zevm
