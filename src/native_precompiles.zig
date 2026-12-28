@@ -18,6 +18,8 @@ const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
 const voltaire_precompiles = @import("voltaire_precompiles");
+const kzg_verification = @import("kzg_verification");
+const options = @import("precompile_options");
 
 pub const secp256k1_c = @import("secp256k1_c.zig");
 pub const modexp256 = @import("modexp256.zig");
@@ -105,7 +107,7 @@ pub fn execute(
         0x07 => executeBn254Mul(allocator, input, gas_limit, hardfork),
         0x08 => executeBn254Pairing(allocator, input, gas_limit, hardfork),
         0x09 => blake2f.execute(allocator, input, gas_limit),
-        0x0A => point_evaluation.execute(allocator, input, gas_limit),
+        0x0A => executePointEvaluation(allocator, input, gas_limit),
         0x0B => bls12_g1_add.execute(allocator, input, gas_limit),
         0x0C => bls12_g1_msm.execute(allocator, input, gas_limit),
         0x0D => bls12_g2_add.execute(allocator, input, gas_limit),
@@ -116,6 +118,23 @@ pub fn execute(
         0x0100 => p256verify.execute(allocator, input, gas_limit),
         else => voltaire_precompiles.PrecompileError.NotImplemented,
     };
+}
+
+/// POINT_EVALUATION (0x0A). Native EVMs load the KZG setup before they get here.
+/// The browser reactor has no such step, so load its verify-only setup on the
+/// first call. `build.zig` makes Voltaire's precompile read the same setup.
+fn executePointEvaluation(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    gas_limit: u64,
+) voltaire_precompiles.PrecompileError!voltaire_precompiles.PrecompileResult {
+    if (comptime options.load_point_evaluation_setup) {
+        kzg_verification.initPointEval() catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidTrustedSetup => error.TrustedSetupNotLoaded,
+        };
+    }
+    return point_evaluation.execute(allocator, input, gas_limit);
 }
 
 /// ECRECOVER (0x01) with Voltaire's exact semantics:

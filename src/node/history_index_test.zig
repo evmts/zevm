@@ -332,7 +332,7 @@ const reopen_queries = [_][]const u8{
 
 /// Runs the latest-state queries and traces every transaction in the chain.
 fn captureReopen(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime) ![]u8 {
-    var out = std.ArrayList(u8){};
+    var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     for (reopen_queries) |body| {
         const response = try rpc(allocator, rt, body);

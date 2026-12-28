@@ -8,6 +8,7 @@ const block_builder = @import("../../block_builder.zig");
 const host_adapter = @import("../../host_adapter.zig");
 const tx_encoding = @import("../../transaction_encoding.zig");
 const tx_processor = @import("../../tx_processor.zig");
+const transaction_gas = @import("../../transaction_gas.zig");
 const precompile_compat = @import("../../precompile_compat.zig");
 const light_exec = @import("../../light_exec.zig");
 const light_proof = @import("../../light_proof.zig");
@@ -526,7 +527,7 @@ pub fn executeTracedCall(
     const ctx = try blockContext(rt, selected, &hashes);
     const gas_limit = gasLimit(tx, ctx);
     const hardfork = rt.hardforkForBlockContext(ctx);
-    const gas_floor = try tx_processor.transactionGasFloorForFork(tx.data, hardfork);
+    const gas_floor = (try transactionCharges(tx, hardfork)).floor;
     const result = try executeOnceWithOptions(allocator, rt, tx, ctx, gas_limit, .{
         .inspector = options.inspector,
         .allow_failure = true,
@@ -816,7 +817,7 @@ fn createAccessList(
 ) !std.json.Value {
     var current_entries = try seedAccessList(allocator, tx);
     defer guillotine_mini.tracers.freeAccessListEntries(allocator, current_entries);
-    var gas_used: u64 = intrinsicGas(rt, tx, block_ctx);
+    var gas_used: u64 = (try transactionCharges(tx, rt.hardforkForBlockContext(block_ctx))).intrinsic;
     var execution_error = false;
 
     // Iteratively execute with an AccessListInspector, collecting accessed
@@ -893,13 +894,13 @@ fn accessListResult(
     // Recompute intrinsic gas with the final access list so the returned
     // `gasUsed` reflects the exact cost of including this access list.
     const fork = rt.hardforkForBlockContext(block_ctx);
-    var final_intrinsic = tx_processor.intrinsicGasForFork(tx.data, tx.to == null, fork);
+    var shape = transactionShape(tx, fork);
     if (fork.isAtLeast(.BERLIN)) {
-        for (current_entries) |entry| {
-            final_intrinsic +|= 2400;
-            final_intrinsic +|= @as(u64, @intCast(entry.storage_keys.len)) *| 1900;
-        }
+        shape.access_list_addresses = current_entries.len;
+        shape.access_list_keys = 0;
+        for (current_entries) |entry| shape.access_list_keys += entry.storage_keys.len;
     }
+    const final_intrinsic = (try transaction_gas.Charges.init(fork, shape)).intrinsic;
     if (gas_used < final_intrinsic) gas_used = final_intrinsic;
 
     var obj: std.json.ObjectMap = .empty;
@@ -2369,14 +2370,15 @@ fn estimateGasWithOptions(
     const fork = rt.hardforkForBlockContext(block_ctx);
     // EIP-7623: a transaction must declare at least the calldata floor, so an
     // estimate below it names a gas limit that admission rejects.
-    const calldata_floor = tx_processor.transactionGasFloorForFork(tx.data, fork) catch return error.ExecutionFailed;
-    const intrinsic = @max(intrinsicGas(rt, tx, block_ctx), calldata_floor);
+    const charges = transactionCharges(tx, fork) catch return error.ExecutionFailed;
+    const intrinsic = charges.minimum();
     var high = gasLimit(tx, block_ctx);
     if (high < intrinsic or high > block_ctx.block_gas_limit) return error.ExecutionFailed;
     // EIP-7825: an estimate above the Osaka transaction cap names a gas limit
     // no transaction may declare, so the search never looks past the cap. A
-    // call that needs more fails here instead of at submission.
-    if (fork.isAtLeast(.OSAKA)) {
+    // call that needs more fails here instead of at submission. From Amsterdam
+    // gas above the cap is valid and pays for new state (EIP-8037).
+    if (fork.isAtLeast(.OSAKA) and fork.isBefore(.AMSTERDAM)) {
         high = @min(high, tx_processor.MAX_TRANSACTION_GAS_LIMIT);
         if (high < intrinsic) return error.ExecutionFailed;
     }
@@ -2448,12 +2450,17 @@ fn executeOnceWithOptions(
 ) !ExecutionResult {
     clearLastExecutionErrorData();
     clearLastSimulationRpcError();
-    const intrinsic = intrinsicGas(rt, tx, block_ctx);
-    if (intrinsic > gas_limit or gas_limit > block_ctx.block_gas_limit) return error.ExecutionFailed;
-    const execution_gas = gas_limit - intrinsic;
+    if (gas_limit > block_ctx.block_gas_limit) return error.ExecutionFailed;
+    const charges = transactionCharges(tx, rt.hardforkForBlockContext(block_ctx)) catch return error.ExecutionFailed;
+    // Only the intrinsic charge can stop a call. Admission applies the floor.
+    const gas = MessageGas{
+        .intrinsic = charges.intrinsic,
+        .budget = (transaction_gas.Charges{ .intrinsic = charges.intrinsic, .floor = 0 })
+            .budget(rt.hardforkForBlockContext(block_ctx), gas_limit) catch return error.ExecutionFailed,
+    };
 
     if (@TypeOf(rt) == *light_exec.Session) {
-        return executeLightOnce(allocator, rt, tx, block_ctx, execution_gas, intrinsic, options);
+        return executeLightOnce(allocator, rt, tx, block_ctx, gas, options);
     }
 
     try rt.state.checkpoint();
@@ -2508,8 +2515,7 @@ fn executeOnceWithOptions(
         fork,
         execution_block_ctx,
         tx,
-        execution_gas,
-        intrinsic,
+        gas,
         message_options,
         effective_overrides,
     ) catch |err| {
@@ -2535,8 +2541,7 @@ fn executeLightOnce(
     session: *light_exec.Session,
     tx: TransactionRequest,
     ctx: guillotine_mini.BlockContext,
-    execution_gas: u64,
-    intrinsic: u64,
+    gas: MessageGas,
     options: ExecuteOptions,
 ) !ExecutionResult {
     try session.check();
@@ -2564,8 +2569,7 @@ fn executeLightOnce(
         session.fork,
         ctx,
         tx,
-        execution_gas,
-        intrinsic,
+        gas,
         observed,
         options.extra_precompile_overrides,
     ) catch |err| {
@@ -2629,8 +2633,7 @@ fn executeMessage(
     fork: guillotine_mini.Hardfork,
     execution_block_ctx: guillotine_mini.BlockContext,
     tx: TransactionRequest,
-    execution_gas: u64,
-    intrinsic: u64,
+    gas: MessageGas,
     options: ExecuteOptions,
     effective_overrides: []const guillotine_mini.PrecompileOverride,
 ) !ExecutionResult {
@@ -2667,10 +2670,16 @@ fn executeMessage(
     // EIP-4844: BLOBHASH reads the request's versioned hashes.
     if (tx.blob_versioned_hashes.len != 0) evm.setBlobVersionedHashes(tx.blob_versioned_hashes);
 
-    return if (tx.to) |to|
-        executeCall(allocator, &evm, caller, to, tx, execution_gas, intrinsic, options.allow_failure)
-    else
-        executeCreate(allocator, &evm, host, tx, execution_gas, intrinsic, options.allow_failure);
+    const to = tx.to orelse return executeCreate(allocator, &evm, host, tx, gas, options.allow_failure);
+    var dispatch = gas.budget;
+    if (!transaction_gas.chargeDelegateAccess(fork, host.getCode(to), caller, to, execution_block_ctx.block_coinbase, tx.processor_access_list, &.{}, &dispatch)) {
+        if (!options.allow_failure) {
+            setSimulationRpcErrorStatic(-32000, "out of gas");
+            return error.ExecutionFailed;
+        }
+        return .{ .success = false, .output = &.{}, .gas_used = gas.intrinsic + gas.budget.regular, .refund_counter = 0 };
+    }
+    return executeCall(allocator, &evm, caller, to, tx, gas, dispatch, options.allow_failure);
 }
 
 /// Price GASPRICE reports. EIP-1559: `min(maxFeePerGas, baseFee + tip)`,
@@ -2692,8 +2701,8 @@ fn executeCall(
     caller: primitives.Address,
     to: primitives.Address,
     tx: TransactionRequest,
-    execution_gas: u64,
-    intrinsic: u64,
+    gas: MessageGas,
+    dispatch: transaction_gas.Budget,
     allow_failure: bool,
 ) !ExecutionResult {
     const EvmPtr = @TypeOf(evm);
@@ -2703,9 +2712,10 @@ fn executeCall(
         .to = to,
         .value = tx.value,
         .input = tx.data,
-        .gas = execution_gas,
+        .gas = dispatch.regular,
     } };
 
+    evm.setStateGasReservoir(dispatch.state);
     var owned = evm.call(call_params).toOwnedResult(allocator) catch return error.OutOfMemory;
     defer owned.deinit(allocator);
 
@@ -2720,11 +2730,10 @@ fn executeCall(
         return error.ExecutionFailed;
     }
 
-    const gas_consumed = if (owned.gas_left > execution_gas) 0 else execution_gas - owned.gas_left;
     return .{
         .success = owned.success,
         .output = try allocator.dupe(u8, owned.output),
-        .gas_used = intrinsic + gas_consumed,
+        .gas_used = gas.intrinsic + gas.budget.spent(owned.gas_left, evm.getStateGasReservoir()),
         .refund_counter = if (owned.success) owned.refund_counter else 0,
     };
 }
@@ -2734,11 +2743,11 @@ fn executeCreate(
     evm: anytype,
     host: guillotine_mini.HostInterface,
     tx: TransactionRequest,
-    execution_gas: u64,
-    intrinsic: u64,
+    gas: MessageGas,
     allow_failure: bool,
 ) !ExecutionResult {
     try evm.initTransactionState(if (tx.blob_versioned_hashes.len == 0) null else tx.blob_versioned_hashes);
+    evm.state_gas_reservoir = gas.budget.state;
     // `inner_create` skips the transaction prologue that `call` runs, so the
     // EIP-2929 warm set (origin, coinbase, precompiles) and the EIP-2930
     // access list are installed here. The zero target warms no extra address;
@@ -2748,20 +2757,19 @@ fn executeCreate(
         evm.access_list_manager.pre_warm_from_access_list(tx.processor_access_list) catch |err| return warmingError(err);
     }
 
-    const result = evm.inner_create(tx.value, tx.data, execution_gas, null) catch |err| return warmingError(err);
+    const result = evm.inner_create(tx.value, tx.data, gas.budget.regular, null) catch |err| return warmingError(err);
     if (result.err) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     if (!result.success and !allow_failure) {
         recordExecutionErrorData(result.output);
         return error.ExecutionFailed;
     }
 
-    const gas_consumed = if (result.gas_left > execution_gas) 0 else execution_gas - result.gas_left;
     return .{
         .success = result.success,
         // CREATE opcode return data is empty on success. eth_call creation
         // must return the constructor output, which is the installed code.
         .output = try allocator.dupe(u8, if (result.success) host.getCode(result.address) else result.output),
-        .gas_used = intrinsic + gas_consumed,
+        .gas_used = gas.intrinsic + gas.budget.spent(result.gas_left, evm.state_gas_reservoir),
         .refund_counter = if (result.success) evm.get_effective_refund() else 0,
     };
 }
@@ -2782,13 +2790,27 @@ fn gasLimit(tx: TransactionRequest, block_ctx: guillotine_mini.BlockContext) u64
     return tx.gas orelse block_ctx.block_gas_limit;
 }
 
-fn intrinsicGas(rt: anytype, tx: TransactionRequest, block_ctx: guillotine_mini.BlockContext) u64 {
-    var gas = tx_processor.intrinsicGasForFork(tx.data, tx.to == null, rt.hardforkForBlockContext(block_ctx));
-    if (rt.hardforkForBlockContext(block_ctx).isAtLeast(.BERLIN)) {
-        gas +|= tx.access_list_addresses *| @as(u64, 2400);
-        gas +|= tx.access_list_storage_keys *| @as(u64, 1900);
-    }
-    return gas;
+/// Gas of one simulated message: what it paid up front and what it may spend.
+const MessageGas = struct {
+    intrinsic: u64,
+    budget: transaction_gas.Budget,
+};
+
+/// Before Berlin there are no access lists, so a declared one is free.
+fn transactionShape(tx: TransactionRequest, fork: guillotine_mini.Hardfork) transaction_gas.Shape {
+    const lists = fork.isAtLeast(.BERLIN);
+    return .{
+        .sender = tx.from orelse primitives.Address.ZERO_ADDRESS,
+        .to = tx.to,
+        .value = tx.value,
+        .data = tx.data,
+        .access_list_addresses = if (lists) tx.access_list_addresses else 0,
+        .access_list_keys = if (lists) tx.access_list_storage_keys else 0,
+    };
+}
+
+fn transactionCharges(tx: TransactionRequest, fork: guillotine_mini.Hardfork) transaction_gas.Error!transaction_gas.Charges {
+    return transaction_gas.Charges.init(fork, transactionShape(tx, fork));
 }
 
 fn blockContext(

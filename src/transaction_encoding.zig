@@ -1016,10 +1016,9 @@ fn rlpAuthorizationTuplePayloadLen(auth: primitives.Authorization.Authorization)
         rlpBytesLen(trimLeadingZeros(&auth.s));
 }
 
-fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Authorization) !usize {
+fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Authorization) usize {
     var payload_len: usize = 0;
     for (auth_list) |auth| {
-        if (auth.v > 1) return error.InvalidSignature;
         const tuple_payload_len = rlpAuthorizationTuplePayloadLen(auth);
         payload_len += rlpHeaderLen(tuple_payload_len) + tuple_payload_len;
     }
@@ -1252,7 +1251,7 @@ fn typedSigningHash(
             }
         },
         0x04 => {
-            const auth_payload_len = try rlpAuthorizationListPayloadLen(tx.authorization_list);
+            const auth_payload_len = rlpAuthorizationListPayloadLen(tx.authorization_list);
             const auth_len = rlpHeaderLen(auth_payload_len) + auth_payload_len;
             const payload_len =
                 rlpUintLen(u64, tx.chain_id) +
@@ -2059,6 +2058,30 @@ test "eip7702 authorization chain ids decode across the full u256 range" {
         [_]u8{ 0x80, 0x80, 0xc0 } ++ oversized_list ++ [_]u8{ 0x80, 0x01, 0x01 };
     const oversized_raw = [_]u8{ 0x04, 0xf8, oversized_tx_payload.len } ++ oversized_tx_payload;
     try std.testing.expectError(error.InvalidLength, decodeEnvelope(allocator, &oversized_raw));
+}
+
+test "an authorization with an unusable signature does not invalidate its transaction" {
+    const allocator = std.testing.allocator;
+    const address_item = [_]u8{0x94} ++ @as([20]u8, @splat(0xaa));
+    // EIP-7702 only bounds y_parity by 2^8. A tuple that does not recover is
+    // skipped during execution. chain_id = 1, nonce = 0, r = 1, s = 1.
+    inline for (.{ [_]u8{0x02}, [_]u8{0x1b}, [_]u8{ 0x81, 0xff } }) |y_parity| {
+        const tuple = [_]u8{0x01} ++ address_item ++ [_]u8{0x80} ++ y_parity ++ [_]u8{ 0x01, 0x01 };
+        const list = [_]u8{ 0xc0 + tuple.len + 1, 0xc0 + tuple.len } ++ tuple;
+        // chain_id = 1, nonce = 0, tip = 1, fee cap = 2, gas = 21000, to, value,
+        // data, access list, authorizations.
+        const fields = [_]u8{ 0x01, 0x80, 0x01, 0x02, 0x82, 0x52, 0x08 } ++ address_item ++ [_]u8{ 0x80, 0x80, 0xc0 } ++ list;
+        const signature = [_]u8{ 0x80, 0x01, 0x01 };
+        const raw = [_]u8{ 0x04, 0xf8, fields.len + signature.len } ++ fields ++ signature;
+        const decoded = try decodeEnvelope(allocator, &raw);
+        defer decoded.deinit(allocator);
+
+        const preimage = [_]u8{ 0x04, 0xf8, fields.len } ++ fields;
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&preimage, &expected, .{});
+        try std.testing.expectEqual(expected, try typedSigningHash(allocator, 0x04, decoded.eip7702));
+        try std.testing.expect(std.meta.isError(envelopeAuthorizationList(decoded)[0].authority()));
+    }
 }
 
 test "requireCanonicalEnvelope rejects only network wrappers and streaming signing hashes allocate nothing" {

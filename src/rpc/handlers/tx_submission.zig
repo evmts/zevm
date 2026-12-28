@@ -6,6 +6,7 @@ const runtime = @import("../../node/runtime.zig");
 const blob_fee = @import("../../blob_fee.zig");
 const tx_encoding = @import("../../transaction_encoding.zig");
 const tx_processor = @import("../../tx_processor.zig");
+const transaction_gas = @import("../../transaction_gas.zig");
 const mining = @import("../../mining.zig");
 const txpool = @import("../../txpool.zig");
 const log = @import("../../log.zig");
@@ -62,10 +63,12 @@ fn senderCodeAllowsTransactions(code: []const u8, hardfork: guillotine_mini.Hard
         std.mem.startsWith(u8, code, &DELEGATION_DESIGNATOR_PREFIX);
 }
 
-/// EIP-7623: from Prague, the declared gas limit must cover the calldata floor.
-fn validateCalldataFloor(data: []const u8, gas_limit: u64, hardfork: guillotine_mini.Hardfork) TxSubmissionError!void {
-    const floor = tx_processor.transactionGasFloorForFork(data, hardfork) catch return TxSubmissionError.IntrinsicGasExceedsLimit;
-    if (gas_limit < floor) return TxSubmissionError.IntrinsicGasExceedsLimit;
+/// The declared gas limit must be one the fork allows and must cover the
+/// intrinsic gas and, from Prague, the calldata floor (EIP-7623).
+fn validateLegacyGas(sender: primitives.Address, tx: primitives.Transaction.LegacyTransaction, hardfork: guillotine_mini.Hardfork) TxSubmissionError!void {
+    try tx_processor.validateTransactionGasLimit(tx.gas_limit, hardfork);
+    const charges = try transaction_gas.Charges.init(hardfork, .{ .sender = sender, .to = tx.to, .value = tx.value, .data = tx.data });
+    _ = try charges.budget(hardfork, tx.gas_limit);
 }
 
 fn poolInsertError(err: txpool.AddError) TxSubmissionError {
@@ -146,6 +149,9 @@ pub fn handleSendRawTransaction(
 
     // Signature recovery enforces low-s from Homestead onward.
     const sender = tx_encoding.recoverEnvelopeSenderForFork(arena_alloc, decoded, hardfork) catch return TxSubmissionError.SenderRecoveryFailed;
+    // `validateEnvelope` could not tell a transfer to oneself apart (EIP-2780).
+    const charges = try tx_processor.envelopeCharges(decoded, sender, hardfork);
+    _ = try charges.budget(hardfork, tx.gas_limit);
 
     // EIP-3607: reject a sender with deployed code before it reaches the pool.
     const sender_code = rt.getCode(sender) catch return TxSubmissionError.StateError;
@@ -311,14 +317,11 @@ pub fn handleSendTransaction(
     };
 
     const hardfork = rt.pendingHardfork();
-    if (hardfork.isAtLeast(.SHANGHAI) and tx.to == null and tx.data.len > tx_processor.MAX_INITCODE_SIZE) {
+    if (tx.to == null and tx.data.len > tx_processor.maxInitcodeSize(hardfork)) {
         return TxSubmissionError.InitcodeTooLarge;
     }
-    const intrinsic = computeLegacyIntrinsicGas(tx.to == null, tx.data, hardfork);
     tx.gas_limit = request.gas orelse try estimateRequestGas(allocator, rt, params.transaction.value);
-    try tx_processor.validateTransactionGasLimit(tx.gas_limit, hardfork);
-    if (intrinsic > tx.gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
-    try validateCalldataFloor(tx.data, tx.gas_limit, hardfork);
+    try validateLegacyGas(request.from, tx, hardfork);
     if (tx.gas_limit > rt.dev_runtime.config.block_gas_limit) return TxSubmissionError.BlockGasLimitExceeded;
 
     const max_gas_cost = std.math.mul(u256, gas_price, @as(u256, tx.gas_limit)) catch return TxSubmissionError.InsufficientBalance;
@@ -401,13 +404,11 @@ pub fn handleSignTransaction(
     };
 
     const hardfork = rt.pendingHardfork();
-    if (hardfork.isAtLeast(.SHANGHAI) and tx.to == null and tx.data.len > tx_processor.MAX_INITCODE_SIZE) {
+    if (tx.to == null and tx.data.len > tx_processor.maxInitcodeSize(hardfork)) {
         return TxSubmissionError.InitcodeTooLarge;
     }
-    const intrinsic = computeLegacyIntrinsicGas(tx.to == null, tx.data, hardfork);
     tx.gas_limit = request.gas orelse try estimateRequestGas(allocator, rt, params.transaction.value);
-    try tx_processor.validateTransactionGasLimit(tx.gas_limit, hardfork);
-    if (intrinsic > tx.gas_limit) return TxSubmissionError.IntrinsicGasExceedsLimit;
+    try validateLegacyGas(request.from, tx, hardfork);
 
     const signed = tx_encoding.signLegacyTransactionForFork(
         allocator,
@@ -523,12 +524,6 @@ fn parseQuantityU256Value(value: std.json.Value) SendTransactionParseError!u256 
 
 fn parseHexDataValue(allocator: std.mem.Allocator, value: std.json.Value) SendTransactionParseError![]const u8 {
     return rpc_parse.parseHexDataBytes(allocator, value) catch error.InvalidTransactionRequest;
-}
-
-// --- Intrinsic gas (legacy only) ----------------------------------------
-
-fn computeLegacyIntrinsicGas(is_create: bool, data: []const u8, hardfork: guillotine_mini.Hardfork) u64 {
-    return tx_processor.intrinsicGasForFork(data, is_create, hardfork);
 }
 
 /// EIP-7594 pool gating for a type-3 submission. A bare canonical envelope
