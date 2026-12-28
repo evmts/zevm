@@ -2133,6 +2133,7 @@ theorem(Theorem(
     claim="""Every list payload from zero through 2^24 - 1 bytes round-trips through
   the RLP list size and inverse. No payload has a whole size of 57, 258 or 65539.""",
     logic="QF_LIA",
+    solver="z3",
     decls=BLOCK_LENGTH_DEFS,
     hyps=[("up to three length bytes", "(<= 0 payload 16777215)")],
     goal="""(and (= (recover (encoded payload)) payload)
@@ -2147,6 +2148,7 @@ theorem(Theorem(
   expansions. This step preserves an exact running encoded length.""",
     notes="The prefix sum for earlier transactions and fixed header, ommers and withdrawals is given.",
     logic="QF_LIA",
+    solver="z3",
     decls=BLOCK_LENGTH_DEFS + """
 (declare-const fixed Int) (declare-const raw Int) (declare-const first Int)
 (define-fun embedded () Bool (and (> raw 0) (>= first 192)))
@@ -2176,6 +2178,7 @@ theorem(Theorem(
   when the final payload plus the four-byte prefix at the ceiling fits in 8 MiB.""",
     notes="The header size difference is an input of 33 bytes. Zig tests check it against serialized blocks.",
     logic="QF_LIA",
+    solver="z3",
     decls=BLOCK_LENGTH_DEFS + """
 (declare-const prague Bool) (declare-const osaka Bool)
 (declare-const separate Bool) (declare-const embedded Bool)
@@ -4322,6 +4325,7 @@ theorem(Theorem(
 
 theorem(Theorem(
     name="gpu_final_gas_settlement",
+    solver="z3",
     claim="""If final Metal gas covers both intrinsic gas and the calldata floor and fits
   the limit, the message has a valid gas balance. Reapplying the floor with no
   further refund charges exactly that final gas, including at both endpoints.""",

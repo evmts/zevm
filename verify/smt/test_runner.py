@@ -36,6 +36,13 @@ class GateHistory(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
 
+    def test_integer_queries_use_z3_even_when_bitwuzla_is_installed(self):
+        integer_theorems = [t for t in suite.THEOREMS if t.logic == "QF_LIA"]
+        self.assertTrue(integer_theorems)
+        for label, _, _, _, solver in suite.build_jobs(integer_theorems, self.tmp, 30):
+            with self.subTest(query=label):
+                self.assertEqual(solver, "z3")
+
     def test_z3_error_after_expected_result_is_not_a_proof(self):
         path = self.tmp / "query.smt2"
         for answer, assertion in [("unsat", "(assert false)"), ("sat", "(assert true)")]:
