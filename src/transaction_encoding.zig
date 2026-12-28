@@ -2079,7 +2079,7 @@ test "an authorization with an unusable signature does not invalidate its transa
         const preimage = [_]u8{ 0x04, 0xf8, fields.len } ++ fields;
         var expected: [32]u8 = undefined;
         std.crypto.hash.sha3.Keccak256.hash(&preimage, &expected, .{});
-        try std.testing.expectEqual(expected, try typedSigningHash(allocator, 0x04, decoded.eip7702));
+        try std.testing.expectEqual(expected, try typedSigningHash(0x04, decoded.eip7702));
         try std.testing.expect(std.meta.isError(envelopeAuthorizationList(decoded)[0].authority()));
     }
 }
