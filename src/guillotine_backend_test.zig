@@ -88,7 +88,7 @@ test "ReusableEvm keeps one call-arena buffer within max_capacity across transac
     const evm = try osakaInstance(&reusable);
     const limit = evm.call_arena.max_capacity;
     try std.testing.expect(evm.call_arena.arena.queryCapacity() <= limit);
-    const first_buffer = evm.call_arena.arena.state.buffer_list.first;
+    const first_buffer = evm.call_arena.arena.state.used_list;
     try std.testing.expect(first_buffer != null);
 
     // Pinned Guillotine's own reset unmapped and remapped the whole arena on
@@ -96,7 +96,7 @@ test "ReusableEvm keeps one call-arena buffer within max_capacity across transac
     for (0..3) |_| {
         try std.testing.expectEqual(@as(u256, 0x2a), try outputWord(&reusable, request));
         try std.testing.expect(evm.call_arena.arena.queryCapacity() <= limit);
-        try std.testing.expectEqual(first_buffer, evm.call_arena.arena.state.buffer_list.first);
+        try std.testing.expectEqual(first_buffer, evm.call_arena.arena.state.used_list);
     }
 }
 
@@ -637,10 +637,10 @@ test "HostDatabase fast-path hooks maintain epochs, dirty tracking, reverts, and
     try std.testing.expectEqual(@as(u256, 42), e0.value);
     try std.testing.expect(e0.writable and e0.slot_ptr != null);
     // Zero<->non-zero transition returns false so caller updates nonzero counts.
-    try std.testing.expect(!db.try_update_slot_fast(target.bytes, 5, e0.slot_ptr.?, 42, 0));
+    try std.testing.expect(!db.try_update_slot_fast(target.bytes, 5, 0, e0.slot_ptr.?, 42, 0));
 
     const s1 = try db.create_snapshot();
-    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, e0.slot_ptr.?, 42, 99));
+    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, 0, e0.slot_ptr.?, 42, 99));
     try std.testing.expectEqual(@as(u256, 99), db.read_storage_hashed(target.bytes, 5, 0));
     // Re-hashing via many inserts must bump `storage_epoch` to invalidate old pointers.
     const epoch_before = db.storage_epoch;
@@ -652,7 +652,7 @@ test "HostDatabase fast-path hooks maintain epochs, dirty tracking, reverts, and
 
     // Direct fast update without open snapshot flushes net change to host.
     const e1 = db.read_storage_entry_hashed(target.bytes, 5, 0);
-    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, e1.slot_ptr.?, 42, 77));
+    try std.testing.expect(db.try_update_slot_fast(target.bytes, 5, 0, e1.slot_ptr.?, 42, 77));
     db.flushToHost();
     try std.testing.expectEqual(@as(u256, 77), try sm.getStorage(target, 5));
 }
@@ -819,7 +819,7 @@ test "HostDatabase keeps colliding slot hashes distinct through growth, undo and
     const x = (@as(u256, 4031) << 191) | 4031;
     const y = (@as(u256, 31956) << 191) | 31956;
     if (@import("builtin").target.cpu.arch.endian() == .little) {
-        const ctx = std.array_hash_map.AutoContext(u256).empty;
+        const ctx: std.array_hash_map.AutoContext(u256) = .{};
         try std.testing.expectEqual(ctx.hash(x), ctx.hash(y));
     }
     db.resetForTx(adapter.hostInterface(), .PRAGUE, target, &.{});

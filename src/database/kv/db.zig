@@ -414,7 +414,7 @@ pub const Db = struct {
             index -= 1;
             var it = try self.tables.items[index].seek(self.allocator, &self.cache, key);
             defer it.deinit();
-            const entry = (try it.next(native_io.handle())) orelse continue;
+            const entry = (try it.next()) orelse continue;
             if (!std.mem.eql(u8, entry.key, key)) continue;
             const value = entry.value orelse return false;
             try out.appendSlice(self.allocator, value);

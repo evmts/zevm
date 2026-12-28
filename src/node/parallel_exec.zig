@@ -73,7 +73,7 @@ pub const WorkerPool = struct {
         for (0..capped) |i| {
             evms[i] = guillotine_backend.ReusableEvm.init(alloc);
             arenas[i] = std.heap.ArenaAllocator.init(alloc);
-            scratches[i] = .{};
+            scratches[i] = .empty;
         }
         self.evms = evms;
         self.arenas = arenas;

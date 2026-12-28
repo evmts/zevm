@@ -989,7 +989,7 @@ test "grouped storage staging preserves final writes and tombstones and skips em
     try cache.put(a, 7, 0);
     try cache.put(b, 7, 12);
     try cache.put(c, 1, 14);
-    try std.testing.expect(cache.delete(c, 1));
+    try std.testing.expect(try cache.delete(c, 1));
     try std.testing.expectEqual(0, cache.cache.getPtr(c).?.count());
     try cache.put(d, 9, 0);
 
@@ -1128,7 +1128,7 @@ test "serial split merge matches staged roots and every node for mixed contracts
     for (0..129) |i| try sparse.append(a, .{ .slot_hash = flat_keys.slotHash(i), .value = if (i == 12) 99 else 0 });
     try groups.put(a, second, sparse);
     // This small batch cannot split and must stay isolated until the join.
-    try groups.put(a, third, .{ .items = writes.items[0..6], .capacity = 6 });
+    try groups.put(a, third, std.ArrayList(SlotWrite).fromOwnedSlice(writes.items[0..6]));
     var direct = flat_layer.BlockLayer.init(a, 1, ah, parent, parent);
     defer direct.deinit();
     var staged = flat_layer.BlockLayer.init(a, 1, ah, parent, parent);

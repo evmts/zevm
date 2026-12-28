@@ -352,7 +352,7 @@ fn hydrate(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
 fn hydrateState(rt: *runtime_mod.NodeRuntime, store: *database.DiskStore) !void {
     const js = &rt.state.journaled_state;
     const tracker = &store.tracker;
-    js.clearCaches();
+    try js.clearCaches();
     rt.storage_trie_cache.invalidateAll();
     {
         var it = try store.db.iterator(&[_]u8{database.keys.account_prefix});

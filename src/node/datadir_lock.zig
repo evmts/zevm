@@ -58,7 +58,7 @@ fn onUnavailable(err: std.Io.File.OpenError, path: []const u8) !DatadirLock {
             });
             return error.DataDirLocked;
         },
-        error.FileLocksNotSupported => {
+        error.FileLocksUnsupported => {
             log.warn(.startup, "datadir_lock_unsupported path={s} hint=use_a_filesystem_with_file_locks", .{path});
             return error.FileLocksNotSupported;
         },
@@ -119,5 +119,5 @@ test "datadir lock keeps other open errors and refuses missing lock support" {
     try std.testing.expectError(error.IsDir, DatadirLock.acquire(path));
     try std.testing.expectError(error.AccessDenied, onUnavailable(error.AccessDenied, path));
 
-    try std.testing.expectError(error.FileLocksNotSupported, onUnavailable(error.FileLocksNotSupported, path));
+    try std.testing.expectError(error.FileLocksNotSupported, onUnavailable(error.FileLocksUnsupported, path));
 }

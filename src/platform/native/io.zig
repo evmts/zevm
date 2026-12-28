@@ -245,46 +245,4 @@ pub const RwLock = struct {
     }
 };
 
-/// Runs a function at most once. Later callers wait for the first to finish.
-pub fn once(comptime f: fn () void) Once(f) {
-    return .{};
-}
-
-pub fn Once(comptime f: fn () void) type {
-    return struct {
-        done: std.atomic.Value(bool) = .init(false),
-        mutex: Mutex = .{},
-
-        pub fn call(self: *@This()) void {
-            if (self.done.load(.acquire)) return;
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            if (self.done.load(.monotonic)) return;
-            f();
-            self.done.store(true, .release);
-        }
-    };
-}
-
-test "once runs its function a single time across threads" {
-    const Probe = struct {
-        var calls: std.atomic.Value(usize) = .init(0);
-        var gate = once(increment);
-
-        fn increment() void {
-            sleep(std.time.ns_per_ms);
-            _ = calls.fetchAdd(1, .monotonic);
-        }
-
-        fn run() void {
-            gate.call();
-            std.debug.assert(calls.load(.monotonic) == 1);
-        }
-    };
-    var threads: [4]std.Thread = undefined;
-    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Probe.run, .{});
-    for (threads) |thread| thread.join();
-    try std.testing.expectEqual(@as(usize, 1), Probe.calls.load(.monotonic));
-}
-
 pub const stackFallback = @import("stack_fallback.zig").stackFallback;

@@ -188,7 +188,7 @@ fn shrink(steps: *[24]Step, background: bool) []Step {
     return steps[0..len];
 }
 
-fn envInt(name: []const u8, default: u64) !u64 {
+fn envInt(comptime name: [:0]const u8, default: u64) !u64 {
     return std.fmt.parseInt(u64, native_io.getenv(name) orelse return default, 10);
 }
 

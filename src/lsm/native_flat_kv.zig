@@ -258,7 +258,7 @@ pub const NativeFlatKv = struct {
     fn open(self: *Self, allocator: std.mem.Allocator, datadir: []const u8, options: compaction.Options) !void {
         var root = try std.Io.Dir.cwd().createDirPathOpen(native_io.handle(), datadir, .{});
         defer root.close(native_io.handle());
-        var dir = try root.createDirPathOpen(native_io.handle(), "kv", .{ .iterate = true });
+        var dir = try root.createDirPathOpen(native_io.handle(), "kv", .{ .open_options = .{ .iterate = true } });
         errdefer dir.close(native_io.handle());
         // Opening the log locks the store, so it comes first.
         var log_file = try wal.Wal.open(dir, options.full_sync);
@@ -337,6 +337,15 @@ pub const NativeFlatKv = struct {
         return .{ .dir = dir, .version = version, .memory = try .create(self.allocator) };
     }
 
+    /// Reads `file` from its first byte. The position of the file cursor does not matter.
+    fn readWholeFile(allocator: std.mem.Allocator, file: std.Io.File) ![]u8 {
+        const io = native_io.handle();
+        const bytes = try allocator.alloc(u8, std.math.cast(usize, try file.length(io)) orelse return error.FileTooBig);
+        errdefer allocator.free(bytes);
+        if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.Corrupt;
+        return bytes;
+    }
+
     fn replayLog(self: *Self, flushed_seq: u64) !void {
         var seg_ids = std.ArrayList(u64).empty;
         defer seg_ids.deinit(self.allocator);
@@ -349,9 +358,7 @@ pub const NativeFlatKv = struct {
         var applied = flushed_seq;
         var total_torn: u64 = 0;
         {
-            // Windows positional header I/O advances the cursor. Reader expects the entire WAL.
-            try self.log_file.file.seekTo(0);
-            const bytes = try self.log_file.file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
+            const bytes = try readWholeFile(self.allocator, self.log_file.file);
             defer self.allocator.free(bytes);
             if (bytes.len < @sizeOf(wal.FileHeader)) return error.Corrupt;
             var reader = wal.Reader{ .bytes = bytes, .salt = self.log_file.salt, .applied = applied };
@@ -381,7 +388,7 @@ pub const NativeFlatKv = struct {
             var name_buf: wal.SegmentNameBuffer = undefined;
             const file = try self.dir.openFile(native_io.handle(), wal.segmentFileName(&name_buf, id), .{});
             defer file.close(native_io.handle());
-            const bytes = try file.readToEndAlloc(self.allocator, std.math.maxInt(usize));
+            const bytes = try readWholeFile(self.allocator, file);
             defer self.allocator.free(bytes);
             const header = wal.parseFileHeader(bytes) catch |err| {
                 if (err == error.ShortHeader and is_last) {
@@ -1452,16 +1459,17 @@ test "NativeFlatKv replays the complete WAL when header I/O moves the file curso
     try store.init(allocator, path, .{ .full_sync = false });
     defer store.deinit();
 
-    // Model Windows pwrite of a new header, then pread of an existing header.
+    // Replay must not depend on the cursor: Windows positional I/O moves it.
     const file = store.log_file.file;
-    try file.seekTo(@sizeOf(wal.FileHeader));
+    var header: [@sizeOf(wal.FileHeader)]u8 = undefined;
+    try std.testing.expectEqual(header.len, try file.readStreaming(std.testing.io, &.{&header}));
     try store.replayLog(0);
     try std.testing.expectEqual(@as(u64, @sizeOf(wal.FileHeader)), try file.length(native_io.handle()));
 
     try store.log_file.append(allocator, &.{.{ .column = .accounts, .key = "a", .value = "b" }}, 1);
     try store.log_file.sync(1);
     const len = try file.length(native_io.handle());
-    try file.seekTo(@sizeOf(wal.FileHeader));
+    try std.testing.expect(try file.readStreaming(std.testing.io, &.{&header}) > 0);
     try store.replayLog(0);
 
     try std.testing.expectEqual(len, try file.length(native_io.handle()));

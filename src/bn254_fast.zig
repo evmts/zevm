@@ -9,7 +9,6 @@
 //! Voltaire's GLV wNAF path after fast affine on-curve validation.
 
 const std = @import("std");
-const native_io = @import("platform/native/io.zig");
 const crypto = @import("crypto");
 
 const FP_MOD: u256 = crypto.bn254.FP_MOD;
@@ -39,8 +38,27 @@ const CombTables = struct {
     q1: [256]AffinePoint,
 };
 
-var comb_once = native_io.once(initCombTables);
+/// Lets threads block on a lock. This file belongs to its own module, so it
+/// cannot import ZEVM's `platform/native/io.zig`. WebAssembly runs one thread and
+/// never waits, so it gets no operating system imports.
+fn lockIo() std.Io {
+    if (comptime @import("builtin").target.cpu.arch.isWasm()) return .failing;
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+var comb_ready: std.atomic.Value(bool) = .init(false);
+var comb_lock: std.Io.Mutex = .init;
 var comb_tables: CombTables = undefined;
+
+/// Fills the tables on first use. Later callers wait for the first to finish.
+fn ensureCombTables() void {
+    if (comb_ready.load(.acquire)) return;
+    comb_lock.lockUncancelable(lockIo());
+    defer comb_lock.unlock(lockIo());
+    if (comb_ready.load(.monotonic)) return;
+    initCombTables();
+    comb_ready.store(true, .release);
+}
 
 fn initCombTables() void {
     var b0: [8]crypto.bn254.G1 = undefined;
@@ -113,8 +131,7 @@ fn initCombTables() void {
 ///
 /// Rounding both quotients down keeps `k1` nonnegative, but `k2` can be as low
 /// as `1 - V2_Y`. Adding the lattice vector `(V1_X, V1_Y)` then gives an equivalent
-/// pair that is nonnegative and still below `2^128`. `shifted` reports that case,
-/// which the pinned `crypto.bn254.G1.decomposeScalar` cannot represent.
+/// pair that is nonnegative and still below `2^128`. `shifted` reports that case.
 pub inline fn decomposeScalarFast(s: u256) struct { k1: u128, k2: u128, shifted: bool } {
     std.debug.assert(s < FR_MOD);
     const k: u512 = s;
@@ -149,7 +166,7 @@ inline fn combMask(k: u128, bit: u7) u8 {
 /// Computes `s * G1` for canonical generator `G1 = (1, 2)` and `0 < s < FR_MOD`
 /// using the 64 KiB 2-table 8-bit GLV comb (7 doublings + <= 32 mixed adds).
 pub fn mulGenerator(s: u256) crypto.bn254.G1 {
-    comb_once.call();
+    ensureCombTables();
     const d = decomposeScalarFast(s);
     var acc = crypto.bn254.G1.INFINITY;
     var step: u7 = 8;
@@ -218,11 +235,7 @@ pub fn ecMulInto(input: []const u8, out: *[64]u8) error{InvalidPoint}!void {
         return;
     }
     const pt = crypto.bn254.G1.initUnchecked(&xm, &ym, &crypto.bn254.FpMont.ONE);
-    // The pinned Voltaire split cannot represent a negative second half, so
-    // multiply by the negated scalar instead. Its second half is positive because
-    // k2(FR_MOD - s) = V1_Y - V2_Y - k2(s). Voltaire revisions from e6a88be7
-    // return signed halves and do not need this.
-    const res = if (decomposeScalarFast(s).shifted) pt.mulByInt(FR_MOD - s, 4).neg() else pt.mulByInt(s, 4);
+    const res = pt.mulByInt(s, 4);
     writeAffineResult(&res, out);
 }
 
@@ -366,4 +379,22 @@ test "bn254_fast multiplies by scalars whose second GLV half is negative" {
     }
     // Each of the 96 scalars and its unreduced form must take the new branch.
     try std.testing.expect(shifted >= 2 * 96);
+}
+
+test "bn254_fast fills the comb tables once when threads race" {
+    comb_ready.store(false, .monotonic);
+    var expected: [64]u8 = undefined;
+    const reference = referenceMul(crypto.bn254.G1.GENERATOR, 12_345);
+    writeAffineResult(&reference, &expected);
+    const Racer = struct {
+        fn run(out: *[64]u8) void {
+            const point = mulGenerator(12_345);
+            writeAffineResult(&point, out);
+        }
+    };
+    var results: [4][64]u8 = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (&threads, &results) |*thread, *out| thread.* = try std.Thread.spawn(.{}, Racer.run, .{out});
+    for (threads) |thread| thread.join();
+    for (&results) |*result| try std.testing.expectEqualSlices(u8, &expected, result);
 }

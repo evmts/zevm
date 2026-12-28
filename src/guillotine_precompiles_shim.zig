@@ -104,6 +104,9 @@ pub const p256verify = struct {
 pub const bn254_add = struct {
     pub const GAS = real_precompiles.bn254_add.GAS;
     pub const BYZANTIUM_GAS = real_precompiles.bn254_add.BYZANTIUM_GAS;
+    pub fn gasCost(hardfork: primitives.Hardfork) u64 {
+        return if (hardfork.isAtLeast(.ISTANBUL)) GAS else BYZANTIUM_GAS;
+    }
     pub const execute = real_precompiles.bn254_add.execute;
     pub fn executeAtFork(
         allocator: std.mem.Allocator,
@@ -117,6 +120,9 @@ pub const bn254_add = struct {
 pub const bn254_mul = struct {
     pub const GAS = real_precompiles.bn254_mul.GAS;
     pub const BYZANTIUM_GAS = real_precompiles.bn254_mul.BYZANTIUM_GAS;
+    pub fn gasCost(hardfork: primitives.Hardfork) u64 {
+        return if (hardfork.isAtLeast(.ISTANBUL)) GAS else BYZANTIUM_GAS;
+    }
     pub const execute = real_precompiles.executeBn254MulIstanbul;
     pub fn executeAtFork(
         allocator: std.mem.Allocator,
@@ -130,8 +136,8 @@ pub const bn254_mul = struct {
 pub const bn254_pairing = struct {
     pub const BASE_GAS = real_precompiles.bn254_pairing.BASE_GAS;
     pub const PER_POINT_GAS = real_precompiles.bn254_pairing.PER_POINT_GAS;
-    pub const BYZANTIUM_BASE_GAS = real_precompiles.bn254_pairing.BYZANTIUM_BASE_GAS;
-    pub const BYZANTIUM_PER_POINT_GAS = real_precompiles.bn254_pairing.BYZANTIUM_PER_POINT_GAS;
+    pub const BASE_GAS_BYZANTIUM = real_precompiles.bn254_pairing.BYZANTIUM_BASE_GAS;
+    pub const PER_POINT_GAS_BYZANTIUM = real_precompiles.bn254_pairing.BYZANTIUM_PER_POINT_GAS;
     pub fn execute(
         allocator: std.mem.Allocator,
         input: []const u8,

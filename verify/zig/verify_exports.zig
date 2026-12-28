@@ -160,11 +160,13 @@ export fn flat_persisted_marker_num_fast(block_num: u64, hash_lo: u64, root_lo: 
     return dec.number;
 }
 
-export fn flat_account_is_empty_ref(nonce: u64, balance: U256Abi, is_empty_code: bool) bool {
+export fn flat_account_is_empty_ref(nonce: u64, balance: U256Abi, is_empty_code_raw: u8) bool {
+    const is_empty_code = is_empty_code_raw & 1 == 1;
     return nonce == 0 and fromAbi(balance) == 0 and is_empty_code;
 }
 
-export fn flat_account_is_empty_fast(nonce: u64, balance: U256Abi, is_empty_code: bool) bool {
+export fn flat_account_is_empty_fast(nonce: u64, balance: U256Abi, is_empty_code_raw: u8) bool {
+    const is_empty_code = is_empty_code_raw & 1 == 1;
     var code_hash = zevm.flat.codec.empty_code_hash;
     if (!is_empty_code) code_hash[0] ^= 0xff;
     const rec = zevm.flat.codec.AccountRecord{
@@ -212,7 +214,8 @@ export fn pathtrie_encode_path_even4_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, n3
     return @as(u32, pk.buf[0]) | (@as(u32, pk.buf[1]) << 8) | (@as(u32, pk.buf[2]) << 16) | (@as(u32, pk.len) << 24);
 }
 
-export fn pathtrie_hp_roundtrip_odd3_ref(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_odd3_ref(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const n0: u32 = n0_raw & 0x0f;
     const n1: u32 = n1_raw & 0x0f;
     const n2: u32 = n2_raw & 0x0f;
@@ -220,7 +223,8 @@ export fn pathtrie_hp_roundtrip_odd3_ref(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_
     return n0 | (n1 << 4) | (n2 << 8) | (lf << 12) | (@as(u32, 3) << 16);
 }
 
-export fn pathtrie_hp_roundtrip_odd3_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_odd3_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const nibs = [_]u8{ n0_raw & 0x0f, n1_raw & 0x0f, n2_raw & 0x0f };
     var buf: [33]u8 = undefined;
     const enc = zevm.pathtrie.path_key.hpEncode(&buf, &nibs, is_leaf);
@@ -232,14 +236,16 @@ export fn pathtrie_hp_roundtrip_odd3_fast(n0_raw: u8, n1_raw: u8, n2_raw: u8, is
         (@as(u32, dec.nibbles.len) << 16);
 }
 
-export fn pathtrie_hp_roundtrip_even2_ref(n0_raw: u8, n1_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_even2_ref(n0_raw: u8, n1_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const n0: u32 = n0_raw & 0x0f;
     const n1: u32 = n1_raw & 0x0f;
     const lf: u32 = @intFromBool(is_leaf);
     return n0 | (n1 << 4) | (lf << 12) | (@as(u32, 2) << 16);
 }
 
-export fn pathtrie_hp_roundtrip_even2_fast(n0_raw: u8, n1_raw: u8, is_leaf: bool) u32 {
+export fn pathtrie_hp_roundtrip_even2_fast(n0_raw: u8, n1_raw: u8, is_leaf_raw: u8) u32 {
+    const is_leaf = is_leaf_raw & 1 == 1;
     const nibs = [_]u8{ n0_raw & 0x0f, n1_raw & 0x0f };
     var buf: [33]u8 = undefined;
     const enc = zevm.pathtrie.path_key.hpEncode(&buf, &nibs, is_leaf);
@@ -315,7 +321,8 @@ export fn flat_storage_key_parts_fast(ah_lo: u64, sh_lo: u64) u128 {
 // 8. Pre-Merge PoW Difficulty & Mainnet Fork Schedule (src/difficulty.zig, premerge.zig)
 // ============================================================================
 
-export fn difficulty_merge_zero_lo_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_lo_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     _ = pts;
     _ = cts;
     _ = pd;
@@ -324,11 +331,13 @@ export fn difficulty_merge_zero_lo_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64,
     return 0;
 }
 
-export fn difficulty_merge_zero_lo_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_lo_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     return @truncate(zevm.difficulty.calcDifficulty(.merge, pts, cts, fromAbi(pd), bn, uncles));
 }
 
-export fn difficulty_merge_zero_hi_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_hi_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     _ = pts;
     _ = cts;
     _ = pd;
@@ -337,7 +346,8 @@ export fn difficulty_merge_zero_hi_ref(pts: u64, cts: u64, pd: U256Abi, bn: u64,
     return 0;
 }
 
-export fn difficulty_merge_zero_hi_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles: bool) u128 {
+export fn difficulty_merge_zero_hi_fast(pts: u64, cts: u64, pd: U256Abi, bn: u64, uncles_raw: u8) u128 {
+    const uncles = uncles_raw & 1 == 1;
     return @truncate(zevm.difficulty.calcDifficulty(.merge, pts, cts, fromAbi(pd), bn, uncles) >> 128);
 }
 

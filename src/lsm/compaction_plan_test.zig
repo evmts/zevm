@@ -31,7 +31,7 @@ const Fixture = struct {
         defer file.close(std.testing.io);
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
-        var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(&.{}), .block_bytes = 64 };
+        var writer = sstable.TableWriter{ .allocator = arena.allocator(), .out = file.writer(std.testing.io, &.{}), .block_bytes = 64 };
         for (items) |item| try writer.add(item.key, item.value);
         try writer.finish();
         return sstable.Table.open(std.testing.allocator, self.tmp.dir, 0, id);

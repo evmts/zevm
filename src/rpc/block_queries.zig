@@ -341,7 +341,7 @@ fn findTransactionByHashInBlocks(
     // canonical map so holes never trigger RPC reads or a scan from genesis.
     // Preserve ascending-height precedence for repeated imported transactions.
     var found: ?struct { block: primitives.Block.Block, index: u32 } = null;
-    var it = bc.block_store.canonical_chain.iterator();
+    var it = bc.block_store.canonical_chain.entries.iterator();
     while (it.next()) |entry| {
         const number = entry.key_ptr.*;
         if (number < local_root) continue;

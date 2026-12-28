@@ -364,8 +364,12 @@ pub fn pruneRamBlocks(rt: *runtime_mod.NodeRuntime, host: *runtime_full.FullNode
         _ = rt.blockchain.block_store.orphans.remove(blk.hash);
         if (rt.blockchain.block_store.canonical_chain.get(blk.header.number)) |ch| {
             if (std.mem.eql(u8, &ch, &blk.hash)) {
-                _ = rt.blockchain.block_store.canonical_chain.remove(blk.header.number);
-                rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+                // Dropping an entry below the head does not move the head, so
+                // keep the cached height instead of forcing a scan.
+                const chain = &rt.blockchain.block_store.canonical_chain;
+                const head_known = !chain.head_dirty and rt.blockchain.block_store.head_number != blk.header.number;
+                _ = chain.remove(blk.header.number);
+                if (head_known) chain.head_dirty = false;
             }
         }
         var removed = rt.owned_block_bodies.swapRemove(i);

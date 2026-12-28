@@ -6415,7 +6415,7 @@ fn cloneBlockStore(
         try target.blocks.put(entry.key_ptr.*, block);
     }
 
-    var canonical_it = source.canonical_chain.iterator();
+    var canonical_it = source.canonical_chain.entries.iterator();
     while (canonical_it.next()) |entry| {
         try target.canonical_chain.put(entry.key_ptr.*, entry.value_ptr.*);
     }

@@ -149,7 +149,7 @@ test "past-block reads replay an impersonated transaction with its recorded send
     for (chains) |bodies| {
         var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
         defer rt.deinit();
-        var seen = Observations{};
+        var seen: Observations = .empty;
         defer seen.deinit(std.testing.allocator);
         try run(&rt, &seen, bodies);
         const caller = std.mem.readInt(u160, &addressOf(keyless).bytes, .big);
@@ -184,7 +184,7 @@ test "past-block reads resume from the state saved when a dev override preceded 
     for (chains) |bodies| {
         var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
         defer rt.deinit();
-        var seen = Observations{};
+        var seen: Observations = .empty;
         defer seen.deinit(std.testing.allocator);
         try run(&rt, &seen, bodies);
         try run(&rt, &seen, &.{ mine, transfer(coinbase, payee, "\"0x2\""), mine });
@@ -195,7 +195,7 @@ test "past-block reads resume from the state saved when a dev override preceded 
 test "past-block reads follow the restored chain after a snapshot revert" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(std.testing.allocator);
     try run(&rt, &seen, &impersonated_chain);
     const kept = seen.items.len;
@@ -215,7 +215,7 @@ test "past-block reads follow the restored chain after a snapshot revert" {
 test "a replay fails instead of guessing the sender when its receipt is gone" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(std.testing.allocator);
     try run(&rt, &seen, &impersonated_chain);
     // Block 3 holds the first impersonated transaction.
@@ -236,7 +236,7 @@ test "a reopened datadir replays impersonated transactions with their stored sen
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
     defer allocator.free(path);
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(allocator);
     {
         var rt = try runtime.NodeRuntime.init(allocator, .{ .datadir = path, .history_retention = null });
@@ -346,7 +346,7 @@ test "loopback JSON-RPC answers for a past block equal the answers it gave as th
 test "warm replay skips missing receipts before the nearest override checkpoint" {
     var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
     defer rt.deinit();
-    var seen = Observations{};
+    var seen: Observations = .empty;
     defer seen.deinit(std.testing.allocator);
     try run(&rt, &seen, &impersonated_chain);
     const fund = request("anvil_setBalance", "\"" ++ payee ++ "\"," ++ large_balance);

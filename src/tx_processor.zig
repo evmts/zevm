@@ -1066,9 +1066,9 @@ fn deleteTouchedEmptyAccount(
     // Without a fork backend the caches are the state. With one, only the
     // host adapter knows how to tombstone a remote account.
     if (journal.fork_backend != null) return;
-    _ = journal.account_cache.delete(address);
-    _ = journal.contract_cache.delete(address);
-    journal.storage_cache.deleteAccount(address);
+    _ = journal.account_cache.delete(address) catch |err| return stateError(err);
+    _ = journal.contract_cache.delete(address) catch |err| return stateError(err);
+    journal.storage_cache.deleteAccount(address) catch |err| return stateError(err);
 }
 
 fn isValidDelegationCode(code: []const u8) bool {

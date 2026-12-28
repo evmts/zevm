@@ -233,6 +233,8 @@ class SMTBuilder:
         #   ('alloca', (slot_name, byte_offset), None, 'false')
         #   ('struct2', (w0, e0, p0, w1, e1, p1), None, 'false')
         env: Dict[str, Tuple] = {}
+        # Poison condition of each lane, lane 0 first, for vector-typed SSA values.
+        lane_poison: Dict[str, List[str]] = {}
         alloca_mem: Dict[Tuple[str, int], Tuple[int, str, str]] = (
             dict(inherited_alloca_mem) if inherited_alloca_mem is not None else {}
         )
@@ -508,7 +510,8 @@ class SMTBuilder:
                     ins_bv, ins_p = eval_val(iem.group(3), 1)
                     ins_idx = int(iem.group(4))
                     bits_msb_to_lsb: List[str] = []
-                    vec_ps: List[str] = [ins_p]
+                    vec_ps: List[str] = ["false"] * vn
+                    vec_ps[ins_idx] = ins_p
                     for lane in range(vn - 1, -1, -1):
                         if lane == ins_idx:
                             bits_msb_to_lsb.append(ins_bv)
@@ -520,12 +523,13 @@ class SMTBuilder:
                                 bits_msb_to_lsb.append("(_ bv0 1)")
                             elif tok == "poison":
                                 bits_msb_to_lsb.append("(_ bv0 1)")
-                                vec_ps.append("true")
+                                vec_ps[lane] = "true"
                             else:
                                 raise ValueError(f"Unsupported vector init lane {elems[lane]} in @{fn.name}")
                     ex = bits_msb_to_lsb[0] if vn == 1 else f"(concat {' '.join(bits_msb_to_lsb)})"
                     sym = self.define(self.fresh("insv"), f"(_ BitVec {vn})", ex)
                     env[dst] = ("bv", vn, sym, self.def_bool("insvp", smt_or(*vec_ps)))
+                    lane_poison[dst] = vec_ps
                     continue
 
                 bcm = re.match(r"^bitcast\s+<(\d+)\s+x\s+i1>\s+(%[^\s]+)\s+to\s+(i\d+)$", rhs)
@@ -536,6 +540,33 @@ class SMTBuilder:
                         raise ValueError(f"Bitcast width mismatch {vn} vs {dw} in @{fn.name}")
                     _, _, sv, sp = env[bcm.group(2)]
                     env[dst] = ("bv", dw, sv, sp)
+                    continue
+
+                # 11c. <N x i1> bitcast to <M x iW>, then one lane read. Poison stays
+                # per lane: an extract of a defined lane is defined even when another
+                # lane of the vector is poison. Lane 0 holds the low bits, which is
+                # only true on little-endian targets (checked in main).
+                vbm = re.match(r"^bitcast\s+<(\d+)\s+x\s+i1>\s+(%[^\s]+)\s+to\s+<(\d+)\s+x\s+i(\d+)>$", rhs)
+                if vbm:
+                    vn, lanes, lw = int(vbm.group(1)), int(vbm.group(3)), int(vbm.group(4))
+                    src_poison = lane_poison.get(vbm.group(2))
+                    if vn != lanes * lw or src_poison is None:
+                        raise ValueError(f"Unsupported vector bitcast in @{fn.name}: {inst}")
+                    _, _, sv, sp = env[vbm.group(2)]
+                    env[dst] = ("bv", vn, sv, sp)
+                    lane_poison[dst] = [smt_or(*src_poison[i * lw:(i + 1) * lw]) for i in range(lanes)]
+                    continue
+
+                eem = re.match(r"^extractelement\s+<(\d+)\s+x\s+i(\d+)>\s+(%[^,\s]+),\s*i\d+\s+(\d+)$", rhs)
+                if eem:
+                    lanes, lw, idx = int(eem.group(1)), int(eem.group(2)), int(eem.group(4))
+                    src_poison = lane_poison.get(eem.group(3))
+                    if src_poison is None or len(src_poison) != lanes or idx >= lanes:
+                        raise ValueError(f"Unsupported extractelement in @{fn.name}: {inst}")
+                    _, _, sv, _ = env[eem.group(3)]
+                    ex = f"((_ extract {(idx + 1) * lw - 1} {idx * lw}) {sv})"
+                    sym = self.define(self.fresh("lane"), f"(_ BitVec {lw})", ex)
+                    env[dst] = ("bv", lw, sym, self.def_bool("lanep", src_poison[idx]))
                     continue
 
                 # 12. select (Alive2 exact poison masking!)
@@ -1006,6 +1037,9 @@ def main() -> int:
         solver_name = "z3"
 
     ll_text = args.ll_file.read_text()
+    if not re.search(r'^target datalayout = "e-', ll_text, re.M):
+        print(f"ERROR: {args.ll_file} is not little-endian LLVM IR; the lane order model needs it", file=sys.stderr)
+        return 2
     funcs = parse_llvm_ir(ll_text)
     pairs = sorted(
         name[:-4]

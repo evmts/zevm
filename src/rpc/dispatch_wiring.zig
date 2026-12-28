@@ -5203,8 +5203,8 @@ fn validateAccountStateObject(account_obj: std.json.ObjectMap) !void {
     if (!has_balance or !has_nonce or !has_code or !has_storage) return error.InvalidParams;
 }
 
-fn clearAccountStorage(rt: *runtime_mod.NodeRuntime, address: primitives.Address) void {
-    rt.state.journaled_state.storage_cache.deleteAccount(address);
+fn clearAccountStorage(rt: *runtime_mod.NodeRuntime, address: primitives.Address) !void {
+    try rt.state.journaled_state.storage_cache.deleteAccount(address);
 }
 
 fn parseBytes32StringAsU256(text: []const u8) !u256 {
@@ -5367,7 +5367,7 @@ fn loadStateFromValue(
     var committed = false;
     defer if (!committed) rt.state.revert();
 
-    clearLocalState(rt);
+    try clearLocalState(rt);
 
     for (prepared[0..prepared_len]) |*account| {
         try applyPreparedAccountState(rt, account);
@@ -5468,7 +5468,7 @@ fn applyPreparedAccountState(rt: *runtime_mod.NodeRuntime, account: *const Prepa
     try rt.setBalance(account.address, account.balance);
     try rt.setNonce(account.address, account.nonce);
     try rt.setCode(account.address, account.code);
-    clearAccountStorage(rt, account.address);
+    try clearAccountStorage(rt, account.address);
     for (account.storage_slots, account.storage_values) |slot, value| {
         try rt.setStorage(account.address, slot, value);
     }
@@ -5483,11 +5483,15 @@ fn parseSingleHexDataBytesArg(allocator: std.mem.Allocator, params: ?std.json.Va
     };
 }
 
-fn clearLocalState(rt: *runtime_mod.NodeRuntime) void {
+fn clearLocalState(rt: *runtime_mod.NodeRuntime) !void {
     rt.noteDevStateOverride();
-    rt.state.journaled_state.account_cache.clear();
-    rt.state.journaled_state.storage_cache.clear();
-    rt.state.journaled_state.contract_cache.clear();
+    const journal = &rt.state.journaled_state;
+    try journal.account_cache.ensureClearCapacity();
+    try journal.storage_cache.ensureClearCapacity();
+    try journal.contract_cache.ensureClearCapacity();
+    journal.account_cache.clearAssumeCapacity();
+    journal.storage_cache.clearAssumeCapacity();
+    journal.contract_cache.clearAssumeCapacity();
 }
 
 fn mineDetailedValue(allocator: std.mem.Allocator, rt: *runtime_mod.NodeRuntime, params: ?std.json.Value) !std.json.Value {

@@ -765,8 +765,8 @@ const Reader = struct {
         const it = try self.store.iterate(alloc, .meta, "");
         defer it.deinit();
         var first: [8]u8 = undefined;
-        @memcpy(&first, (try it.next(std.testing.io) orelse return error.KeyLost).value);
-        const second = try it.next(std.testing.io) orelse return error.KeyLost;
+        @memcpy(&first, (try it.next() orelse return error.KeyLost).value);
+        const second = try it.next() orelse return error.KeyLost;
         if (!std.mem.eql(u8, &first, second.value)) return error.TornBatch;
 
         // A new read may observe a later commit. It cannot see an older
@@ -1277,11 +1277,11 @@ fn checkSortedColumns(backend: kv.KvBackend, columns: []const kv.Column, keys: [
         defer it.deinit();
         for (keys, 0..) |*key, k| {
             if (k % 3 == 0) continue;
-            const item = (try it.next(std.testing.io)).?;
+            const item = (try it.next()).?;
             try testing.expectEqualSlices(u8, key, item.key);
             try testing.expectEqualStrings(column.name(), item.value);
         }
-        try testing.expect(try it.next(std.testing.io) == null);
+        try testing.expect(try it.next() == null);
     }
 }
 

@@ -225,9 +225,9 @@ pub const VoltaireStateStore = struct {
         }
         const journal = &self.state.journaled_state;
         if (journal.fork_backend == null) {
-            _ = journal.account_cache.delete(address);
-            _ = journal.contract_cache.delete(address);
-            journal.storage_cache.deleteAccount(address);
+            _ = try journal.account_cache.delete(address);
+            _ = try journal.contract_cache.delete(address);
+            try journal.storage_cache.deleteAccount(address);
         } else {
             try journal.putAccount(address, .{
                 .nonce = 0,

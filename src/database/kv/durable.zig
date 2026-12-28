@@ -140,15 +140,15 @@ test "sync survives repeated renames through lookup-only directory handles" {
         prng.random().bytes(&payload);
         var lookup = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = false });
         defer lookup.close(native_io.handle());
-        const writer = try lookup.createFile("next", .{});
+        const writer = try lookup.createFile(std.testing.io, "next", .{});
         const stale = writer.handle;
         {
-            defer writer.close();
-            try writer.writeAll(&payload);
+            defer writer.close(std.testing.io);
+            try writer.writeStreamingAll(std.testing.io, &payload);
             try syncFile(writer, iteration % 2 == 0);
         }
         try std.testing.expectError(error.BadSyncHandle, fsyncDescriptor(stale));
-        try lookup.rename("next", "current");
+        try lookup.rename("next", lookup, "current", std.testing.io);
         try syncDir(lookup);
         var stored: [payload.len]u8 = undefined;
         try std.testing.expectEqualSlices(u8, &payload, try tmp.dir.readFile(std.testing.io, "current", &stored));

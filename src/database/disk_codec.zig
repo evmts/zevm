@@ -406,7 +406,7 @@ fn decodeReceiptV2(
             null,
         .root = root,
         .effective_gas_price = effective_gas_price,
-        .type = @fromBackingInt(type_byte),
+        .type = @fromBackingInt(@intCast(type_byte)),
         .blob_gas_used = blob_gas_used,
         .blob_gas_price = blob_gas_price,
     };

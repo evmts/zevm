@@ -398,7 +398,7 @@ test "history: snap replies refresh stale roots before penalties and batch verif
     const State = enum { current, stale, missing, unchanged, still_invalid };
     var prng = std.Random.DefaultPrng.init(0xa5bf1a4);
     for (0..160) |i| {
-        const state: State = @fromBackingInt(i % 5);
+        const state: State = @fromBackingInt(@intCast(i % 5));
         var mem = kv_mod.MemKv.init(t.allocator);
         defer mem.deinit();
         const kv = mem.backend();

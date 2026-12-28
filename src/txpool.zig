@@ -821,6 +821,7 @@ fn sameAddress(a: primitives.Address, b: primitives.Address) bool {
 }
 
 const testing = std.testing;
+const byte_input = @import("fuzz/byte_input.zig");
 
 fn testTx(sender: primitives.Address, nonce: u64, hash_byte: u8, max_fee: u256, max_priority: u256) PooledTransaction {
     return .{
@@ -1434,7 +1435,7 @@ fn checkChildTip(_: void, input: []const u8) !void {
 }
 
 test "child fee history: fuzz effective tip against widened execution price" {
-    try testing.fuzz({}, checkChildTip, .{ .corpus = &.{
+    try byte_input.fuzz({}, checkChildTip, .{ .corpus = &.{
         "\x64\x65\x64",
         "\x64\x78\x0a",
         "\x65\x64\x01",

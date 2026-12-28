@@ -174,7 +174,7 @@ test "dirty tracker records slot writes, forwards them and detects replacement" 
     try cache.put(alice, 3, 30);
     try cache.put(alice, 3, 30);
     try cache.put(alice, 4, 40);
-    cache.deleteAccount(alice);
+    try cache.deleteAccount(alice);
     try std.testing.expectEqual(@as(u32, 2), tracker.slots.count());
     try std.testing.expect(tracker.addresses.contains(alice));
     try std.testing.expectEqual(@as(u32, 2), inner.slots);

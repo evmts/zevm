@@ -2085,8 +2085,8 @@ pub fn pruneEmptyAccounts(
         return;
     }
 
-    for (stack_buf[0..stack_len]) |address| removeCachedAccount(sm, address);
-    for (heap_list.items) |address| removeCachedAccount(sm, address);
+    for (stack_buf[0..stack_len]) |address| try removeCachedAccount(sm, address);
+    for (heap_list.items) |address| try removeCachedAccount(sm, address);
 }
 
 fn applyMainnetDaoTransition(sm: *state_manager.StateManager) !void {
@@ -2848,7 +2848,7 @@ fn runSystemContractCallWithMode(
     // this an importer that snapshots empty accounts after the call would
     // keep it in the state trie.
     if (!system_account_existed and cachedAccountIsEmpty(sm, SYSTEM_ADDRESS)) {
-        removeCachedAccount(sm, SYSTEM_ADDRESS);
+        try removeCachedAccount(sm, SYSTEM_ADDRESS);
     }
     return output;
 }
@@ -2859,10 +2859,10 @@ fn accountIsCached(sm: *state_manager.StateManager, address: primitives.Address)
         sm.journaled_state.storage_cache.cache.contains(address);
 }
 
-fn removeCachedAccount(sm: *state_manager.StateManager, address: primitives.Address) void {
-    _ = sm.journaled_state.account_cache.delete(address);
-    _ = sm.journaled_state.contract_cache.delete(address);
-    sm.journaled_state.storage_cache.deleteAccount(address);
+fn removeCachedAccount(sm: *state_manager.StateManager, address: primitives.Address) !void {
+    _ = try sm.journaled_state.account_cache.delete(address);
+    _ = try sm.journaled_state.contract_cache.delete(address);
+    try sm.journaled_state.storage_cache.deleteAccount(address);
 }
 
 pub fn computeRequestsHash(requests: RequestsByType) [32]u8 {
@@ -4150,7 +4150,7 @@ test "journaled root encodes only changed addresses and rebuilds after rollback"
     try sm.setCode(c, &.{ 0x60, 1 });
     try sm.setStorage(d, 1, 123);
     sm.commit();
-    removeCachedAccount(&sm, b);
+    try removeCachedAccount(&sm, b);
     try std.testing.expectEqual(
         try computeStateRoot(allocator, &sm),
         try computeJournaledStateRoot(allocator, &sm, caches, marks),
@@ -4159,9 +4159,9 @@ test "journaled root encodes only changed addresses and rebuilds after rollback"
     try std.testing.expectEqual(@as(usize, 1), cache.last_round_removals);
 
     // Replace an entire map and drop a code-only leaf.
-    sm.journaled_state.storage_cache.deleteAccount(d);
+    try sm.journaled_state.storage_cache.deleteAccount(d);
     try sm.setStorage(d, 2, 456);
-    removeCachedAccount(&sm, c);
+    try removeCachedAccount(&sm, c);
     try std.testing.expectEqual(
         try computeStateRoot(allocator, &sm),
         try computeJournaledStateRoot(allocator, &sm, caches, marks),

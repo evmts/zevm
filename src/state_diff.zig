@@ -255,12 +255,6 @@ fn captureCleared(
     }
 }
 
-// Voltaire's delete methods cannot return allocation errors. In particular,
-// deleting code removes the owned entry before appending its undo record.
-fn reserveDelete(cache: anytype) !void {
-    if (cache.checkpoints.items.len > 0) try cache.undo_log.ensureUnusedCapacity(cache.allocator, 1);
-}
-
 /// Replay `diff` onto `target` through the journaled cache APIs, so storage
 /// observers, cached roots, and code hashes stay coherent. Checkpoint `target`
 /// first to make a failure revertible.
@@ -270,8 +264,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
 
     for (diff.storage_maps.items) |write| {
         if (!write.reset) continue;
-        try reserveDelete(storage);
-        storage.deleteAccount(write.address);
+        try storage.deleteAccount(write.address);
     }
     for (diff.reset_slots.items) |write| {
         try storage.put(write.address, write.slot, write.post orelse 0);
@@ -280,8 +273,7 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
         if (write.post) |value| {
             try storage.put(write.address, write.slot, value);
         } else {
-            try reserveDelete(storage);
-            _ = storage.delete(write.address, write.slot);
+            _ = try storage.delete(write.address, write.slot);
         }
     }
     for (diff.storage_maps.items) |write| {
@@ -292,16 +284,14 @@ pub fn apply(diff: *const BlockStateDiff, target: *state_manager.StateManager) !
         if (write.post) |account| {
             try journal.account_cache.put(write.address, account);
         } else {
-            try reserveDelete(&journal.account_cache);
-            _ = journal.account_cache.delete(write.address);
+            _ = try journal.account_cache.delete(write.address);
         }
     }
     for (diff.code.items) |write| {
         if (write.post) |code| {
             try journal.contract_cache.put(write.address, code);
         } else {
-            try reserveDelete(&journal.contract_cache);
-            _ = journal.contract_cache.delete(write.address);
+            _ = try journal.contract_cache.delete(write.address);
         }
     }
     for (diff.cleared.items) |address| {
@@ -313,19 +303,18 @@ fn syncStorageMapPresence(storage: *state_manager.StorageCache, write: StorageMa
     const has_map = storage.cache.contains(write.address);
     if (!write.present) {
         if (has_map) {
-            try reserveDelete(storage);
-            storage.deleteAccount(write.address);
+            try storage.deleteAccount(write.address);
         }
         return;
     }
     if (has_map) return;
     // The block left an empty storage map behind. Create one through the
     // journaled API: write a slot, then remove it.
-    // Reserve the new map, put and delete together. The final delete cannot
-    // report allocation failure, and put only reserves the first two entries.
+    // Reserve the undo records for the new map, put and delete together, so a
+    // failed delete cannot leave the slot behind.
     if (storage.checkpoints.items.len > 0) try storage.undo_log.ensureUnusedCapacity(storage.allocator, 3);
     try storage.put(write.address, 0, 0);
-    _ = storage.delete(write.address, 0);
+    _ = try storage.delete(write.address, 0);
 }
 
 test "capture and apply replay accounts, slots, code, and storage resets" {
@@ -355,13 +344,13 @@ test "capture and apply replay accounts, slots, code, and storage resets" {
     updated.balance = 9;
     updated.nonce = 1;
     try source.journaled_state.account_cache.put(a, updated);
-    _ = source.journaled_state.account_cache.delete(c);
+    _ = try source.journaled_state.account_cache.delete(c);
     try source.journaled_state.storage_cache.put(b, 1, 12);
-    _ = source.journaled_state.storage_cache.delete(b, 2);
+    _ = try source.journaled_state.storage_cache.delete(b, 2);
     try source.journaled_state.storage_cache.put(b, 3, 33);
-    source.journaled_state.storage_cache.deleteAccount(c);
+    try source.journaled_state.storage_cache.deleteAccount(c);
     try source.journaled_state.storage_cache.put(c, 6, 66);
-    _ = source.journaled_state.contract_cache.delete(c);
+    _ = try source.journaled_state.contract_cache.delete(c);
     try source.journaled_state.contract_cache.put(a, &.{0x00});
     // A nested reverted write must not appear in the diff.
     try source.checkpoint();
@@ -391,7 +380,7 @@ test "capture and apply keep an empty storage map the block created" {
     try source.checkpoint();
     const marks = JournalMarks.current(&source);
     try source.journaled_state.storage_cache.put(a, 4, 0);
-    _ = source.journaled_state.storage_cache.delete(a, 4);
+    _ = try source.journaled_state.storage_cache.delete(a, 4);
     try source.journaled_state.cleared_storage_accounts.mark(a);
 
     var diff = try capture(allocator, &source, marks);
@@ -454,10 +443,10 @@ test "apply preserves an empty recreated map and reverts to the original slots" 
     try source.checkpoint();
     const marks = JournalMarks.current(&source);
     const storage = &source.journaled_state.storage_cache;
-    storage.deleteAccount(address);
-    storage.deleteAccount(removed);
+    try storage.deleteAccount(address);
+    try storage.deleteAccount(removed);
     try storage.put(address, 4, 11);
-    try std.testing.expect(storage.delete(address, 4));
+    try std.testing.expect(try storage.delete(address, 4));
     var diff = try capture(a, &source, marks);
     defer diff.deinit(a);
     try std.testing.expectEqual(0, diff.reset_slots.items.len);
@@ -516,7 +505,7 @@ test "capture preserves insert order across accounts and isolates resets" {
         try storage.put(a, i, i);
         try storage.put(b, i, i + 1);
     }
-    storage.deleteAccount(c);
+    try storage.deleteAccount(c);
     try storage.put(c, 7, 31);
     var diff = try capture(allocator, &source, marks);
     defer diff.deinit(allocator);
@@ -542,7 +531,7 @@ test "capture deduplicates insert delete reinsert and overwrite after a mark" {
     try storage.put(a, 1, 5);
     const marks = JournalMarks.current(&source);
     try storage.put(a, 2, 0);
-    try std.testing.expect(storage.delete(a, 2));
+    try std.testing.expect(try storage.delete(a, 2));
     try storage.put(a, 2, 6);
     try storage.put(a, 1, 7);
     try storage.put(a, 1, 8);
@@ -594,9 +583,9 @@ test "replay history: every journaled delete is reversible on allocation failure
             try sm.checkpoint();
         }
         const marks = JournalMarks.current(&source);
-        try std.testing.expect(source.journaled_state.storage_cache.delete(address, 1));
-        try std.testing.expect(source.journaled_state.account_cache.delete(address));
-        try std.testing.expect(source.journaled_state.contract_cache.delete(address));
+        try std.testing.expect(try source.journaled_state.storage_cache.delete(address, 1));
+        try std.testing.expect(try source.journaled_state.account_cache.delete(address));
+        try std.testing.expect(try source.journaled_state.contract_cache.delete(address));
         var diff = try capture(allocator, &source, marks);
         defer diff.deinit(allocator);
 
@@ -630,10 +619,10 @@ test "replay history: reset presence is independent of surviving slot count" {
         try source.checkpoint();
         const marks = JournalMarks.current(&source);
         const storage = &source.journaled_state.storage_cache;
-        storage.deleteAccount(address);
+        try storage.deleteAccount(address);
         if (mask != 0) {
             try storage.put(address, 7, 0);
-            if (mask == 1) try std.testing.expect(storage.delete(address, 7));
+            if (mask == 1) try std.testing.expect(try storage.delete(address, 7));
             if (mask == 3) try storage.put(address, 7, 123);
         }
         var diff = try capture(allocator, &source, marks);
@@ -674,11 +663,11 @@ test "replay history: nested rollback and resets bound diff size by live keys" {
             const address = addresses[rand.int(u1)];
             const slot = rand.int(u2);
             switch (rand.int(u3)) {
-                0 => storage.deleteAccount(address),
-                1 => _ = storage.delete(address, slot),
+                0 => try storage.deleteAccount(address),
+                1 => _ = try storage.delete(address, slot),
                 2 => {
                     try source.checkpoint();
-                    storage.deleteAccount(address);
+                    try storage.deleteAccount(address);
                     try storage.put(address, 8, 42);
                     source.revert();
                 },

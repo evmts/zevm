@@ -1639,7 +1639,6 @@ fn parseSingleOrBatchLeaky(
                         .params = null,
                         .invalid = true,
                     },
-                    else => return err,
                 };
             }
             break :blk .{ .batch = requests };

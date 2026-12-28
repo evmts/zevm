@@ -72,6 +72,8 @@ else
         worldchain_sepolia,
         xlayer,
         xlayer_testnet,
+        robinhood,
+        robinhood_testnet,
 
         pub const ALL = [_]@This(){
             .ethereum,
@@ -112,7 +114,24 @@ else
         };
     };
 
-pub const ALL: []const ChainId = &ChainId.ALL;
+/// Guillotine networks that no execution class below models. Robinhood Chain
+/// accepts 96 KiB of code, so running it with Ethereum's 24 KiB limit would
+/// return wrong results without an error.
+fn isSupported(chain: ChainId) bool {
+    return switch (chain) {
+        .robinhood, .robinhood_testnet => false,
+        else => true,
+    };
+}
+
+/// Every network ZEVM runs.
+pub const ALL: []const ChainId = blk: {
+    var supported: []const ChainId = &.{};
+    for (ChainId.ALL) |chain| {
+        if (isSupported(chain)) supported = supported ++ .{chain};
+    }
+    break :blk supported;
+};
 
 /// Runtime-inspectable chain parameters derived at comptime from Guillotine's `ChainSpec`.
 pub const ChainMetadata = struct {
@@ -155,6 +174,7 @@ pub fn executionClassFor(chain: ChainId) ExecutionClass {
         .hyperevm, .hyperevm_testnet => .hyperevm,
         .tempo, .tempo_moderato => .tempo,
         .avalanche, .avalanche_fuji, .flare => .avalanche,
+        .robinhood, .robinhood_testnet => unreachable, // Not in `ALL`; every lookup rejects it.
         else => .ethereum,
     };
 }
@@ -178,7 +198,8 @@ pub fn numericId(chain: ChainId) u64 {
 /// Look up a `ChainId` by its EIP-155 numeric chain ID.
 pub fn fromNumericId(id: u64) ?ChainId {
     if (comptime evm_backend.guillotine_supported) {
-        return ChainId.fromNumericId(id);
+        const chain = ChainId.fromNumericId(id) orelse return null;
+        return if (isSupported(chain)) chain else null;
     }
     for (ALL) |cid| {
         if (metadata(cid).chain_id == id) return cid;
@@ -197,7 +218,7 @@ pub fn fromString(raw: []const u8) ?ChainId {
     }
     const s = norm_buf[0..raw.len];
 
-    inline for (ChainId.ALL) |cid| {
+    inline for (ALL) |cid| {
         if (std.mem.eql(u8, s, comptime canonicalName(cid))) return cid;
     }
 
@@ -309,6 +330,7 @@ fn wasmFallbackMetadata(chain: ChainId) ChainMetadata {
         .worldchain_sepolia => .{ .id = .worldchain_sepolia, .name = "worldchain-sepolia", .chain_id = 4_801, .native_symbol = "ETH", .family = .op_stack, .hardfork = .PRAGUE, .max_bytecode_size = default_code, .max_initcode_size = default_init, .block_gas_limit = 100_000_000, .block_time_ms = 2_000, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 5, .disabled_precompile_count = 0 },
         .xlayer => .{ .id = .xlayer, .name = "xlayer", .chain_id = 196, .native_symbol = "OKB", .family = .op_stack, .hardfork = .PRAGUE, .max_bytecode_size = default_code, .max_initcode_size = default_init, .block_gas_limit = 210_000_000, .block_time_ms = 1_000, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 5, .disabled_precompile_count = 0 },
         .xlayer_testnet => .{ .id = .xlayer_testnet, .name = "xlayer-testnet", .chain_id = 1_952, .native_symbol = "OKB", .family = .op_stack, .hardfork = .PRAGUE, .max_bytecode_size = default_code, .max_initcode_size = default_init, .block_gas_limit = 210_000_000, .block_time_ms = 1_000, .cold_account_access_cost = 2_600, .cold_sload_cost = 2_100, .forbid_create_in_delegated = false, .precompile_override_count = 5, .disabled_precompile_count = 0 },
+        .robinhood, .robinhood_testnet => unreachable, // Not in `ALL`; every lookup rejects it.
     };
 }
 
@@ -575,7 +597,7 @@ pub const MultiChainReusableEvm = struct {
 
 test "chains registry roundtrips all 35 networks and common aliases" {
     try std.testing.expectEqual(@as(usize, 35), ALL.len);
-    inline for (ChainId.ALL) |cid| {
+    inline for (ALL) |cid| {
         const meta = metadata(cid);
         try std.testing.expectEqual(cid, meta.id);
         try std.testing.expectEqual(numericId(cid), meta.chain_id);
@@ -596,6 +618,11 @@ test "chains registry roundtrips all 35 networks and common aliases" {
     try std.testing.expectEqual(ChainId.worldchain, fromString("world_chain").?);
     try std.testing.expect(fromString("nonexistent-chain") == null);
     try std.testing.expect(fromNumericId(0) == null);
+    // Guillotine lists Robinhood Chain. ZEVM has no execution class for it.
+    try std.testing.expect(fromString("robinhood") == null);
+    try std.testing.expect(fromString("robinhood-testnet") == null);
+    try std.testing.expect(fromNumericId(4_663) == null);
+    try std.testing.expect(fromNumericId(46_630) == null);
 }
 
 test "comptime evmConfigFor encodes exact chain-specific limits, gas costs, and precompiles" {
@@ -826,7 +853,7 @@ test "ChainReusableEvm(.polygon) allows 30KiB contract deployment and disables K
 
 test "wasmFallbackMetadata matches effective comptime ChainSpec for all 35 networks" {
     if (comptime !evm_backend.guillotine_supported) return;
-    inline for (ChainId.ALL) |cid| {
+    inline for (ALL) |cid| {
         const expected = metadata(cid);
         const fallback = wasmFallbackMetadata(cid);
         try std.testing.expectEqual(expected.id, fallback.id);

@@ -787,8 +787,9 @@ pub fn finishRecoveredBatch(rt: *runtime_mod.NodeRuntime) !void {
     node.attachStateManager(&rt.state, fin.hash);
     rt.head_block_number = fin.number;
     restoreHeader(rt, &block.header);
-    rt.blockchain.block_store.cached_head = fin.number;
-    rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
+    // The index can still hold heights above the finalized block.
+    rt.blockchain.block_store.head_number = fin.number;
+    rt.blockchain.block_store.canonical_chain.head_dirty = false;
 }
 
 fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void {
@@ -824,8 +825,6 @@ fn restoreHeadOnReopen(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost) !void 
         try rt.blockchain.block_store.blocks.put(d.block.hash, d.block);
         _ = rt.blockchain.block_store.orphans.remove(d.block.hash);
         try rt.blockchain.block_store.canonical_chain.put(d.block.header.number, d.block.hash);
-        rt.blockchain.block_store.cached_head = d.block.header.number;
-        rt.blockchain.block_store.cached_head_count = rt.blockchain.block_store.canonical_chain.count();
         rt.owned_block_bodies.appendAssumeCapacity(d.owned_body);
         owned_transferred = true;
     }
