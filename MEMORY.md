@@ -10,15 +10,15 @@ memory operation is added, removed, or changed without updating its row here.
 <!-- MEMORY_AUDIT_SUMMARY_START -->
 | Metric | Count |
 | --- | ---: |
-| Production Zig files with memory operations | 218 |
-| Audited `(file, scope)` entries | 1742 |
+| Production Zig files with memory operations | 219 |
+| Audited `(file, scope)` entries | 1743 |
 | Tracked allocation, growth, mapping, spawn, and free operations | 4791 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 72 / 1742 (4%) |
-| Scopes with `[FUZZ]` evidence | 1074 / 1742 (61%) |
-| Scopes with `[TEST]` evidence | 1742 / 1742 (100%) |
-| Scopes with an `[ARG]` safety argument | 1742 / 1742 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 237 |
+| Scopes with `[FV]` evidence | 72 / 1743 (4%) |
+| Scopes with `[FUZZ]` evidence | 1074 / 1743 (61%) |
+| Scopes with `[TEST]` evidence | 1743 / 1743 (100%) |
+| Scopes with an `[ARG]` safety argument | 1743 / 1743 (100%) |
+| Scopes whose argument a reviewer wrote by hand | 239 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -1626,6 +1626,7 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/rpc/handlers/txpool.zig` | `putOwnedJson` | `dupe:1, free:1, put:1` | [TEST] `src/rpc/handlers/txpool_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. |
 | `src/rpc/handlers/txpool.zig` | `quantityHex` | `allocPrint:1` | [TEST] `src/rpc/handlers/txpool_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`![]u8`) is returned to the caller, which owns and frees it. |
 | `src/rpc/handlers/txpool.zig` | `transactionObject` | `deinit:1` | [TEST] `src/rpc/handlers/txpool_test.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
+| `src/rpc/json_source.zig` | `parseBorrowed` | `deinit:1` | [TEST] `src/rpc/json_source.zig`; [ARG] | The scanner's nesting stack and every escaped string live in the caller's request arena; `defer source.scanner.deinit()` returns the stack to it. Unescaped strings and numbers borrow from `body`. `handlePostWithPolicyAllocators` holds the body until the response is written, and parsed requests never outlive that call. |
 | `src/rpc/parse.zig` | `parseHexDataBytes` | `alloc:1, free:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`, `src/fuzz/rpc_parse_transport_fuzz_test.zig`; [TEST] `src/rpc/parse.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. |
 | `src/rpc/pipeline.zig` | `handleJsonRpcBytes` | `ArenaAllocator:1, append:1, deinit:1, parseFromSliceLeaky:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`; [TEST] `src/rpc/pipeline.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/rpc/pipeline.zig` | `stringifyBatch` | `Allocating:1, deinit:1, toOwnedSlice:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`; [TEST] `src/rpc/pipeline.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. |
@@ -1650,7 +1651,7 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/rpc/server.zig` | `jwtPayloadIatNoAlloc` | `FixedBufferAllocator:1, deinit:1, parseFromSlice:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | A `FixedBufferAllocator` over a stack or caller buffer bounds every allocation; nothing reaches the heap. 1 `defer` statement releases scope-local resources on every exit path. |
 | `src/rpc/server.zig` | `jwtSignatureValidNoAlloc` | `create:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
 | `src/rpc/server.zig` | `logRequestTelemetry` | `free:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
-| `src/rpc/server.zig` | `parseSingleOrBatchLeaky` | `alloc:1, parseFromSliceLeaky:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |
+| `src/rpc/server.zig` | `parseSingleOrBatchLeaky` | `alloc:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | The request array comes from the request arena, which the connection thread resets after the response. Each envelope borrows its strings from that arena or from the request body, and neither is released before dispatch returns. |
 | `src/rpc/server.zig` | `readRequestBody` | `alloc:1, deinit:1, free:1, toOwnedSlice:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 2 `errdefer` statements undo partial work when a later step fails. |
 | `src/rpc/server.zig` | `run` | `deinit:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |
 | `src/rpc/server.zig` | `serveWebSocket` | `deinit:1, free:1` | [FUZZ] `src/fuzz/memory_oom_audit_fuzz_test.zig`, `src/fuzz/engine_api_fuzz_test.zig`, `src/fuzz/node_runtime_rpc_stateful_fuzz_test.zig`; [TEST] `src/rpc/server_test.zig`, `src/rpc/server.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The scope obtains an owned value from a callee and releases it with `defer`, so every exit path, including each error return, frees it exactly once. |

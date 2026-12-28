@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const jsonrpc = @import("jsonrpc");
 const app_config = @import("../config.zig");
 const dispatcher = @import("dispatcher.zig");
+const json_source = @import("json_source.zig");
 const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
 const websocket = @import("websocket.zig");
@@ -1542,10 +1543,11 @@ fn scanJsonShapeWithLimit(body: []const u8, depth_limit: usize, value_limit: usi
             // Fast scan past long hex strings (e.g., 1,000 raw transactions) without
             // checking every byte in a scalar branch chain.
             while (index < body.len) {
-                const special = std.mem.indexOfAnyPos(u8, body, index, "\"\\") orelse {
+                const special = json_source.indexOfDelimiter(body, index);
+                if (special == body.len) {
                     index = body.len;
                     break;
-                };
+                }
                 if (body[special] == '\\') {
                     index = @min(body.len, special + 2);
                     continue;
@@ -1619,9 +1621,7 @@ fn parseSingleOrBatchLeaky(
     allocator: std.mem.Allocator,
     body: []const u8,
 ) !jsonrpc.envelope.RequestBatch.Kind {
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{
-        .allocate = .alloc_if_needed,
-    });
+    const value = try json_source.parseBorrowed(allocator, body);
     return switch (value) {
         .object => .{ .single = try parseRequestBorrowed(value) },
         .array => |array| blk: {
