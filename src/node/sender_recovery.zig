@@ -13,6 +13,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
+const precompiles = @import("precompiles");
 const tx_encoding = @import("../transaction_encoding.zig");
 const executor_mod = @import("../platform/executor.zig");
 const kv_mod = @import("../platform/kv.zig");
@@ -41,23 +42,19 @@ pub const Failure = struct {
 
 /// Recover the sender of every `inputs[i]` with `recover == true` into
 /// `out[i]` under `fork` rules (see `tx_encoding.recoverEnvelopeSenderForFork`).
-/// Returns null on success, or the lowest-index failure. `allocator` is used
-/// only on the sequential path; parallel workers recover into private arenas
-/// on `std.heap.smp_allocator`, so `allocator` need not be thread-safe.
-/// `out.len` must equal `inputs.len`.
+/// Returns null on success, or the lowest-index failure. `out.len` must equal
+/// `inputs.len`.
 pub fn recoverSenders(
-    allocator: std.mem.Allocator,
     inputs: []const Input,
     fork: primitives.Hardfork,
     out: []primitives.Address,
 ) ?Failure {
-    return recoverSendersWithExecutor(allocator, inputs, fork, out, null);
+    return recoverSendersWithExecutor(inputs, fork, out, null);
 }
 
 /// Like `recoverSenders`, but dispatches chunks onto `exec` (a persistent
 /// worker pool) when provided, avoiding per-block thread spawn/join overhead.
 pub fn recoverSendersWithExecutor(
-    allocator: std.mem.Allocator,
     inputs: []const Input,
     fork: primitives.Hardfork,
     out: []primitives.Address,
@@ -65,9 +62,9 @@ pub fn recoverSendersWithExecutor(
 ) ?Failure {
     std.debug.assert(inputs.len == out.len);
     // Comptime gate: single-threaded and Wasm builds never analyze `std.Thread.spawn`.
-    if (comptime !threads_available) return recoverRange(allocator, inputs, fork, out, 0);
+    if (comptime !threads_available) return recoverRange(inputs, fork, out, 0);
     const workers = workerCount(inputs.len);
-    if (workers <= 1) return recoverRange(allocator, inputs, fork, out, 0);
+    if (workers <= 1) return recoverRange(inputs, fork, out, 0);
     if (exec) |pool| {
         if (pool.parallelism() > 1) return recoverOnExecutor(inputs, fork, out, workers, pool);
     }
@@ -82,18 +79,42 @@ pub fn workerCount(count: usize) usize {
     return @max(1, @min(@min(cpus, MAX_WORKERS), by_size));
 }
 
+/// Inputs that one call of the signature library handles at the best rate.
+fn groupSize() usize {
+    const secp256k1_c = precompiles.secp256k1_c;
+    return if (secp256k1_c.hasBatchRecovery()) secp256k1_c.batch_lanes else 4;
+}
+
 fn recoverRange(
-    allocator: std.mem.Allocator,
     inputs: []const Input,
     fork: primitives.Hardfork,
     out: []primitives.Address,
     base_index: usize,
 ) ?Failure {
-    for (inputs, out, 0..) |input, *sender, i| {
-        if (!input.recover) continue;
-        sender.* = tx_encoding.recoverEnvelopeSenderForFork(allocator, input.decoded, fork) catch |err| {
-            return .{ .index = base_index + i, .err = err };
-        };
+    const lanes = precompiles.secp256k1_c.batch_lanes;
+    var start: usize = 0;
+    while (start < inputs.len) : (start += lanes) {
+        const end = @min(inputs.len, start + lanes);
+        var signatures: [lanes]precompiles.secp256k1_c.Signature = undefined;
+        var indexes: [lanes]usize = undefined;
+        var count: usize = 0;
+        var malformed: ?Failure = null;
+        for (inputs[start..end], start..) |input, i| {
+            if (!input.recover) continue;
+            signatures[count] = tx_encoding.envelopeSignature(input.decoded, fork) catch |err| {
+                malformed = .{ .index = base_index + i, .err = err };
+                break;
+            };
+            indexes[count] = i;
+            count += 1;
+        }
+        var senders: [lanes]precompiles.secp256k1_c.RecoverError!primitives.Address = undefined;
+        precompiles.secp256k1_c.recoverAddresses(signatures[0..count], senders[0..count]);
+        // Indexes ascend, and all of them precede the malformed input.
+        for (indexes[0..count], senders[0..count]) |i, sender| {
+            out[i] = sender catch |err| return .{ .index = base_index + i, .err = err };
+        }
+        if (malformed) |failure| return failure;
     }
     return null;
 }
@@ -106,19 +127,7 @@ const Chunk = struct {
     failure: ?Failure = null,
 
     fn run(self: *Chunk) void {
-        var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-        defer fallback_arena.deinit();
-        var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
-        const scratch = sfa.get();
-        for (self.inputs, self.out, 0..) |input, *sender, i| {
-            if (!input.recover) continue;
-            sfa.fixed_buffer_allocator.reset();
-            defer _ = fallback_arena.reset(.retain_capacity);
-            sender.* = tx_encoding.recoverEnvelopeSenderForFork(scratch, input.decoded, self.fork) catch |err| {
-                self.failure = .{ .index = self.base_index + i, .err = err };
-                return;
-            };
-        }
+        self.failure = recoverRange(self.inputs, self.fork, self.out, self.base_index);
     }
 
     fn runTask(ctx: *anyopaque) void {
@@ -140,7 +149,6 @@ const RecoveryWorker = struct {
 
     // Shorter ranges keep medium blocks balanced on asymmetric processors.
     // Retain the original ticket size for high transaction counts.
-    const small_batch = 4;
     const large_batch = 16;
 
     fn run(ctx: *anyopaque) void {
@@ -177,11 +185,12 @@ fn recoverOnExecutor(
         single.run();
         return single.failure;
     }
-    if (inputs.len >= 4 * RecoveryWorker.small_batch * capped) {
+    const small_batch = groupSize();
+    if (inputs.len >= 4 * small_batch * capped) {
         const batch: usize = if (inputs.len >= 4 * RecoveryWorker.large_batch * capped)
             RecoveryWorker.large_batch
         else
-            RecoveryWorker.small_batch;
+            small_batch;
         var next = std.atomic.Value(usize).init(0);
         var crew: [MAX_WORKERS]RecoveryWorker = undefined;
         var tasks: [MAX_WORKERS]executor_mod.Task = undefined;
@@ -200,7 +209,8 @@ fn recoverOnExecutor(
     }
     var chunks: [MAX_WORKERS]Chunk = undefined;
     var tasks: [MAX_WORKERS]executor_mod.Task = undefined;
-    const chunk_len = std.math.divCeil(usize, inputs.len, capped) catch inputs.len;
+    const even_share = std.math.divCeil(usize, inputs.len, capped) catch inputs.len;
+    const chunk_len = std.mem.alignForward(usize, even_share, groupSize());
     var start: usize = 0;
     var used: usize = 0;
     while (start < inputs.len) : (used += 1) {
@@ -272,7 +282,6 @@ fn recoverParallel(
 /// all cores stay saturated on recovery-bound blocks; workers only run
 /// deduplicated LSM account warming after all signature batches are claimed.
 pub const StreamingRecovery = struct {
-    pub const BATCH_SIZE: usize = 4;
     pub const MIN_TXS: usize = 32;
     const WARM_WORDS: usize = 64; // 4,096-bit lock-free deduplication filter.
 
@@ -292,6 +301,7 @@ pub const StreamingRecovery = struct {
     tx_hashes: [][32]u8,
     batch_ready: []std.atomic.Value(u8),
     batch_failure: []?Failure,
+    batch_size: usize,
     num_batches: usize,
     warm_kv: ?kv_mod.KvBackend,
     slots: [MAX_WORKERS]WorkerSlot = undefined,
@@ -313,7 +323,8 @@ pub const StreamingRecovery = struct {
     ) !StreamingRecovery {
         std.debug.assert(inputs.len == senders.len);
         std.debug.assert(inputs.len <= raw_txs.len);
-        const num_batches = std.math.divCeil(usize, inputs.len, BATCH_SIZE) catch 0;
+        const batch_size = groupSize();
+        const num_batches = std.math.divCeil(usize, inputs.len, batch_size) catch 0;
         const tx_hashes = try allocator.alloc([32]u8, inputs.len);
         errdefer allocator.free(tx_hashes);
         const batch_ready = try allocator.alloc(std.atomic.Value(u8), num_batches);
@@ -332,6 +343,7 @@ pub const StreamingRecovery = struct {
             .tx_hashes = tx_hashes,
             .batch_ready = batch_ready,
             .batch_failure = batch_failure,
+            .batch_size = batch_size,
             .num_batches = num_batches,
             .warm_kv = warm_kv,
             .next_batch = std.atomic.Value(usize).init(0),
@@ -380,22 +392,15 @@ pub const StreamingRecovery = struct {
     /// Returns any recovery error specifically at `tx_index`.
     pub fn waitForTx(self: *StreamingRecovery, tx_index: usize) !void {
         std.debug.assert(tx_index < self.inputs.len);
-        const batch_idx = tx_index / BATCH_SIZE;
-        if (tx_index % BATCH_SIZE == 0) {
+        const batch_idx = tx_index / self.batch_size;
+        if (tx_index % self.batch_size == 0) {
             self.consumer_batch.store(batch_idx, .release);
         }
         if (self.batch_ready[batch_idx].load(.acquire) == 0) {
-            // Solo callers can help without start(). Zig's page allocator uses
-            // WasmAllocator on WASM, where SmpAllocator cannot be instantiated.
-            const backing = if (comptime threads_available) std.heap.smp_allocator else std.heap.page_allocator;
-            var fallback_arena = std.heap.ArenaAllocator.init(backing);
-            defer fallback_arena.deinit();
-            var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
-            const scratch = sfa.get();
             while (self.batch_ready[batch_idx].load(.acquire) == 0) {
                 const claimed = self.next_batch.fetchAdd(1, .monotonic);
                 if (claimed < self.num_batches) {
-                    self.recoverBatch(claimed, scratch, &sfa.fixed_buffer_allocator, &fallback_arena);
+                    self.recoverBatch(claimed);
                 } else {
                     std.atomic.spinLoopHint();
                 }
@@ -422,33 +427,19 @@ pub const StreamingRecovery = struct {
         self.active = false;
     }
 
-    fn recoverBatch(
-        self: *StreamingRecovery,
-        batch_idx: usize,
-        scratch: std.mem.Allocator,
-        fba: *std.heap.FixedBufferAllocator,
-        fallback_arena: *std.heap.ArenaAllocator,
-    ) void {
+    fn recoverBatch(self: *StreamingRecovery, batch_idx: usize) void {
         std.debug.assert(batch_idx < self.num_batches);
-        const start_idx = batch_idx * BATCH_SIZE;
-        const end_idx = @min(self.inputs.len, start_idx + BATCH_SIZE);
-        var failed = false;
-        var i = start_idx;
-        while (i < end_idx) : (i += 1) {
-            self.tx_hashes[i] = tx_encoding.transactionHash(self.raw_txs[i].raw);
-            if (failed or !self.inputs[i].recover) continue;
-            fba.reset();
-            defer _ = fallback_arena.reset(.retain_capacity);
-            self.senders[i] = tx_encoding.recoverEnvelopeSenderForFork(
-                scratch,
-                self.inputs[i].decoded,
-                self.fork,
-            ) catch |err| {
-                self.batch_failure[batch_idx] = .{ .index = i, .err = err };
-                failed = true;
-                continue;
-            };
+        const start_idx = batch_idx * self.batch_size;
+        const end_idx = @min(self.inputs.len, start_idx + self.batch_size);
+        for (self.tx_hashes[start_idx..end_idx], self.raw_txs[start_idx..end_idx]) |*tx_hash, tx| {
+            tx_hash.* = tx_encoding.transactionHash(tx.raw);
         }
+        self.batch_failure[batch_idx] = recoverRange(
+            self.inputs[start_idx..end_idx],
+            self.fork,
+            self.senders[start_idx..end_idx],
+            start_idx,
+        );
         self.batch_ready[batch_idx].store(1, .release);
     }
 
@@ -470,8 +461,8 @@ pub const StreamingRecovery = struct {
         batch_idx: usize,
         warm_scratch: *std.ArrayList(u8),
     ) void {
-        const start_idx = batch_idx * BATCH_SIZE;
-        const end_idx = @min(self.inputs.len, start_idx + BATCH_SIZE);
+        const start_idx = batch_idx * self.batch_size;
+        const end_idx = @min(self.inputs.len, start_idx + self.batch_size);
         var wi = start_idx;
         while (wi < end_idx) : (wi += 1) {
             if (self.cancel.load(.acquire)) return;
@@ -508,16 +499,11 @@ pub const StreamingRecovery = struct {
     }
 
     fn workerLoop(self: *StreamingRecovery) void {
-        var fallback_arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-        defer fallback_arena.deinit();
-        var sfa = std.heap.stackFallback(4096, fallback_arena.allocator());
-        const scratch = sfa.get();
-
         // Phase 1: prioritize signature recovery across all threads.
         while (!self.cancel.load(.acquire)) {
             const batch_idx = self.next_batch.fetchAdd(1, .monotonic);
             if (batch_idx >= self.num_batches) break;
-            self.recoverBatch(batch_idx, scratch, &sfa.fixed_buffer_allocator, &fallback_arena);
+            self.recoverBatch(batch_idx);
         }
         // Phase 2: once all signature batches are claimed, warm unique upcoming
         // accounts in LSM while the main thread finishes serial EVM execution.
@@ -579,8 +565,8 @@ test "recoverSenders parallel result equals sequential recovery" {
     const sequential = try allocator.alloc(primitives.Address, block.inputs.len);
     defer allocator.free(sequential);
 
-    try std.testing.expect(recoverSenders(allocator, block.inputs, .CANCUN, parallel) == null);
-    try std.testing.expect(recoverRange(allocator, block.inputs, .CANCUN, sequential, 0) == null);
+    try std.testing.expect(recoverSenders(block.inputs, .CANCUN, parallel) == null);
+    try std.testing.expect(recoverRange(block.inputs, .CANCUN, sequential, 0) == null);
     for (block.expected, parallel, sequential) |want, got_parallel, got_sequential| {
         try std.testing.expectEqualSlices(u8, &want.bytes, &got_parallel.bytes);
         try std.testing.expectEqualSlices(u8, &want.bytes, &got_sequential.bytes);
@@ -598,7 +584,7 @@ test "recoverSenders reports the lowest failing index" {
     const out = try allocator.alloc(primitives.Address, block.inputs.len);
     defer allocator.free(out);
 
-    const failure = recoverSenders(allocator, block.inputs, .CANCUN, out) orelse return error.TestExpectedFailure;
+    const failure = recoverSenders(block.inputs, .CANCUN, out) orelse return error.TestExpectedFailure;
     try std.testing.expectEqual(@as(usize, 37), failure.index);
     try std.testing.expectEqual(error.InvalidSignature, failure.err);
 }
@@ -613,7 +599,7 @@ test "recoverSenders skips inputs the caller resolves and handles small batches"
     var out = [_]primitives.Address{placeholder} ** 4;
 
     try std.testing.expectEqual(@as(usize, 1), workerCount(block.inputs.len));
-    try std.testing.expect(recoverSenders(allocator, block.inputs, .CANCUN, &out) == null);
+    try std.testing.expect(recoverSenders(block.inputs, .CANCUN, &out) == null);
     try std.testing.expectEqualSlices(u8, &placeholder.bytes, &out[2].bytes);
     try std.testing.expectEqualSlices(u8, &block.expected[3].bytes, &out[3].bytes);
 }

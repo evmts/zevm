@@ -1102,9 +1102,7 @@ pub fn recoverLegacySenderForFork(
     tx: primitives.Transaction.LegacyTransaction,
     fork: primitives.Hardfork,
 ) !primitives.Address {
-    if (!legacyVIsValidForFork(tx.v, fork)) return error.InvalidSignatureV;
-    const signing_hash = try legacySigningHash(allocator, tx);
-    return recoverSignerForFork(signing_hash, legacyRecoveryId(tx.v), tx.r, tx.s, fork);
+    return recoverEnvelopeSenderForFork(allocator, .{ .legacy = tx }, fork);
 }
 
 /// Recovers the sender under Spurious Dragon and later rules: EIP-2 low-s
@@ -1127,46 +1125,48 @@ pub fn recoverEnvelopeSenderForFork(
     decoded: DecodedEnvelope,
     fork: primitives.Hardfork,
 ) !primitives.Address {
-    return switch (decoded) {
-        .legacy => |tx| recoverLegacySenderForFork(allocator, tx, fork),
-        .eip2930 => |tx| recoverTypedSender(allocator, 0x01, tx.y_parity, tx.r, tx.s, tx, fork),
-        .eip1559 => |tx| recoverTypedSender(allocator, 0x02, tx.y_parity, tx.r, tx.s, tx, fork),
-        .eip4844 => |tx| recoverTypedSender(allocator, 0x03, tx.y_parity, tx.r, tx.s, tx, fork),
-        .eip7702 => |tx| recoverTypedSender(allocator, 0x04, tx.y_parity, tx.r, tx.s, tx, fork),
+    _ = allocator;
+    const signature = try envelopeSignature(decoded, fork);
+    return precompiles.secp256k1_c.recoverAddress(
+        &signature.hash,
+        &signature.r,
+        &signature.s,
+        signature.recovery_id,
+        signature.allow_high_s,
+    );
+}
+
+/// The signature that `recoverEnvelopeSenderForFork` recovers, for callers that
+/// recover several at once with `secp256k1_c.recoverAddresses`.
+pub fn envelopeSignature(
+    decoded: DecodedEnvelope,
+    fork: primitives.Hardfork,
+) !precompiles.secp256k1_c.Signature {
+    const hash, const recovery_id, const r, const s = switch (decoded) {
+        .legacy => |tx| blk: {
+            if (!legacyVIsValidForFork(tx.v, fork)) return error.InvalidSignatureV;
+            break :blk .{ legacySigningHashForChainId(tx, legacyChainId(tx)), legacyRecoveryId(tx.v), tx.r, tx.s };
+        },
+        .eip2930 => |tx| .{ try typedSigningHash(0x01, tx), tx.y_parity, tx.r, tx.s },
+        .eip1559 => |tx| .{ try typedSigningHash(0x02, tx), tx.y_parity, tx.r, tx.s },
+        .eip4844 => |tx| .{ try typedSigningHash(0x03, tx), tx.y_parity, tx.r, tx.s },
+        .eip7702 => |tx| .{ try typedSigningHash(0x04, tx), tx.y_parity, tx.r, tx.s },
+    };
+    if (recovery_id > 1) return error.InvalidRecoveryId;
+    // EIP-2 (Homestead): s <= n / 2. Frontier: any r and s in [1, n - 1].
+    return .{
+        .hash = hash,
+        .r = r,
+        .s = s,
+        .recovery_id = recovery_id,
+        .allow_high_s = !fork.isAtLeast(.HOMESTEAD),
     };
 }
 
-fn recoverTypedSender(
-    allocator: std.mem.Allocator,
-    comptime tx_type: u8,
-    y_parity: u8,
-    r: [32]u8,
-    s: [32]u8,
-    tx: anytype,
-    fork: primitives.Hardfork,
-) !primitives.Address {
-    const signing_hash = try typedSigningHash(allocator, tx_type, tx);
-    return recoverSignerForFork(signing_hash, y_parity, r, s, fork);
-}
-
-fn recoverSignerForFork(
-    signing_hash: [32]u8,
-    recovery_id: u8,
-    r: [32]u8,
-    s: [32]u8,
-    fork: primitives.Hardfork,
-) !primitives.Address {
-    if (recovery_id > 1) return error.InvalidRecoveryId;
-    // EIP-2 (Homestead): s <= n / 2. Frontier: any r and s in [1, n - 1].
-    return precompiles.secp256k1_c.recoverAddress(&signing_hash, &r, &s, recovery_id, !fork.isAtLeast(.HOMESTEAD));
-}
-
 fn typedSigningHash(
-    allocator: std.mem.Allocator,
     comptime tx_type: u8,
     tx: anytype,
 ) ![32]u8 {
-    _ = allocator;
     var hasher = FastKeccak{};
     const type_prefix = [_]u8{tx_type};
     hasher.update(&type_prefix);
@@ -2127,7 +2127,7 @@ test "requireCanonicalEnvelope rejects only network wrappers and streaming signi
     };
     const ref_1559 = try primitives.Transaction.encodeEip1559ForSigning(std.testing.allocator, eip1559_tx);
     defer std.testing.allocator.free(ref_1559);
-    const actual_1559_hash = try typedSigningHash(zero_alloc.allocator(), 0x02, eip1559_tx);
+    const actual_1559_hash = try typedSigningHash(0x02, eip1559_tx);
     try std.testing.expectEqualSlices(u8, &transactionHash(ref_1559), &actual_1559_hash);
 }
 
