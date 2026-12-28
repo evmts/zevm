@@ -252,10 +252,23 @@ export class NativeNode {
  * option in camelCase or snake_case.
  */
 export function createFullClient(options) {
-    if (options === null || typeof options !== "object" || typeof options.datadir !== "string" || options.datadir.length === 0) {
+    if (options === null || typeof options !== "object") {
         throw new TypeError("createFullClient requires a non-empty datadir path");
     }
+    // Spread preserves unknown own keys for native validation, but drops class
+    // getters. Snapshot only documented settings from the prototype, once.
     const config = { ...options };
+    for (const key of [
+        "datadir", "chainId", "hardfork", "postQuantum", "fork", "storageEngine", "cacheMb",
+        "historyRetention", "era1Dir", "genesisAllocPath", "allowEngineMethods",
+        "chain_id", "enable_eip8141", "enable_pq_precompiles", "fork_url", "fork_block_number",
+        "storage_engine", "cache_mb", "history_retention", "era1_dir", "genesis_alloc_path", "allow_engine_methods",
+    ]) {
+        if (!Object.hasOwn(config, key) && key in options) config[key] = options[key];
+    }
+    if (typeof config.datadir !== "string" || config.datadir.length === 0) {
+        throw new TypeError("createFullClient requires a non-empty datadir path");
+    }
     if (config.storageEngine === undefined && config.storage_engine === undefined) {
         config.storageEngine = "flat_lsm";
     }

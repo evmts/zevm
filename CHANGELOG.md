@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
 - Reject invalid numeric fork heights, cache sizes and history retention in the JavaScript bindings before JSON encoding can silently select native defaults.
 - Export development account storage in slot order for reproducible fixture bytes. Existing v1 files still verify against their original checksums.
 - Accept WebAssembly modules compiled in another window in both browser clients and `Uint8Array` checkpoints from another Node.js VM context in `LightClient`.

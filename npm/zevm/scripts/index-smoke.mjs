@@ -65,6 +65,28 @@ exports.nodeDestroy = () => {};
     assert.deepEqual(configs.pop(), { chain_id: 31337, datadir: "/tmp/zevm", ...expected }, name);
   }
 
+  // Class accessors and non-enumerable settings are valid FullClientOptions.
+  // The path that passes validation must be the path the addon actually sees.
+  class Settings {
+    get datadir() { return "/tmp/class"; }
+    get chainId() { return 42; }
+    get storageEngine() { return "legacy_disk"; }
+    get allowEngineMethods() { return false; }
+    get unrelated() { throw new Error("not a node option"); }
+  }
+  sdk.createFullClient(Object.freeze(new Settings())).close();
+  assert.deepEqual(configs.pop(), { chain_id: 42, datadir: "/tmp/class", ...overrides });
+  const settings = Object.create({ chain_id: 7, ...overrides });
+  let reads = 0;
+  Object.defineProperty(settings, "datadir", { get: () => ++reads === 1 ? "/tmp/hidden" : undefined });
+  sdk.createFullClient(settings).close();
+  assert.equal(reads, 1);
+  assert.deepEqual(configs.pop(), { chain_id: 7, datadir: "/tmp/hidden", ...overrides });
+  for (const invalid of [null, undefined, {}, { datadir: "" }, { datadir: 3 }]) {
+    assert.throws(() => sdk.createFullClient(invalid), /non-empty datadir/);
+  }
+  assert.equal(configs.length, 0);
+
   const node = new sdk.NativeNode();
   const request = '{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber"}';
   const first = node.rpcAsync(request);
