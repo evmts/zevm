@@ -7,7 +7,7 @@ async function run({ method, bytecode, calldata, gas }) {
     return reply.result
   }
   try {
-    if (method === "eth_chainId" || method === "eth_blockNumber") {
+    if (metadata.has(method)) {
       return { result: rpc(method) }
     }
     rpc("zevm_setCode", [address, bytecode])
@@ -22,7 +22,8 @@ async function run({ method, bytecode, calldata, gas }) {
 
 const maxGas = 250_000
 const address = "0x0000000000000000000000000000000000000123"
-const methods = new Set(["eth_chainId", "eth_blockNumber", "eth_call", "debug_traceCall"])
+const metadata = new Set(["eth_chainId", "eth_blockNumber"])
+const methods = new Set([...metadata, "eth_call", "debug_traceCall"])
 const hex = /^0x(?:[0-9a-f]{2})*$/i
 
 class PlaygroundError extends Error {}
@@ -31,6 +32,7 @@ function request(input) {
   if (input === null || typeof input !== "object" || !methods.has(input.method)) {
     throw new PlaygroundError("Choose a supported operation")
   }
+  if (metadata.has(input.method)) return { method: input.method }
   const { method, bytecode = "0x", calldata = "0x", gas = 100_000 } = input
   if (typeof bytecode !== "string" || bytecode.length > 4098 || !hex.test(bytecode)) {
     throw new PlaygroundError("Enter up to 2048 bytes of hex bytecode")
