@@ -621,3 +621,65 @@ test "metrics_render reports cumulative seconds exactly once for every block sta
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prom, line));
     }
 }
+
+test "metrics_render formats stage totals at second boundaries" {
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+
+    telemetry.recordBlock(.{
+        .header_check_ns = 0,
+        .state_replay_ns = std.time.ns_per_us,
+        .tx_decode_ns = std.time.ns_per_s - std.time.ns_per_us,
+        .sig_recovery_ns = std.time.ns_per_s - std.time.ns_per_us,
+        .system_calls_pre_ns = std.time.ns_per_s - std.time.ns_per_us,
+        .tx_validate_ns = 2 * std.time.ns_per_s + 340_000 * std.time.ns_per_us,
+    });
+    telemetry.recordBlock(.{
+        .sig_recovery_ns = std.time.ns_per_us,
+        .system_calls_pre_ns = 2 * std.time.ns_per_us,
+    });
+
+    const prom = try renderPrometheus(std.testing.allocator, .{});
+    defer std.testing.allocator.free(prom);
+
+    const expected = .{
+        .{ "header_check", "0.000000" },
+        .{ "state_replay", "0.000001" },
+        .{ "tx_decode", "0.999999" },
+        .{ "sig_recovery", "1.000000" },
+        .{ "system_calls_pre", "1.000001" },
+        .{ "tx_validate", "2.340000" },
+    };
+    inline for (expected) |sample| {
+        const line = "\nzevm_telemetry_stage_seconds_total{stage=\"" ++
+            sample[0] ++ "\"} " ++ sample[1] ++ "\n";
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prom, line));
+    }
+}
+
+test "metrics_render agrees with an integer microsecond clock across repeated carries" {
+    telemetry.reset();
+    telemetry.setEnabled(true);
+    defer {
+        telemetry.setEnabled(false);
+        telemetry.reset();
+    }
+    var rng = std.Random.DefaultPrng.init(0xe6fb1a8);
+    var total_us: u64 = 0;
+    for (0..64) |_| {
+        const elapsed = rng.random().uintLessThan(u64, 2_000_000);
+        total_us += elapsed;
+        telemetry.recordBlock(.{ .withdrawals_ns = elapsed * std.time.ns_per_us });
+        const prom = try renderPrometheus(std.testing.allocator, .{});
+        defer std.testing.allocator.free(prom);
+        var buffer: [128]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buffer, "\nzevm_telemetry_stage_seconds_total{{stage=\"withdrawals\"}} {d}.{d:0>6}\n", .{
+            total_us / 1_000_000, total_us % 1_000_000,
+        });
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prom, line));
+    }
+}

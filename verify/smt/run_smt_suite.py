@@ -3083,6 +3083,36 @@ def clz64_fun(name: str) -> str:
 
 
 theorem(Theorem(
+    name="telemetry_stage_microsecond_carry",
+    claim="""For two nonnegative microsecond-aligned stage durations whose
+sum fits in u64 nanoseconds, the cumulative split into seconds and six
+fractional digits equals the split obtained by carrying the two remainders.
+The split reconstructs the exact elapsed nanoseconds.""",
+    notes="""Models one addFrom field below saturation. Covers the integer
+oracle used by the metrics_render tests. The f64 conversion and decimal
+formatter are compared with the oracle in Zig, not modeled here.""",
+    logic="QF_LIA",
+    solver="z3",
+    decls="""(declare-const a Int)
+(declare-const b Int)
+(define-fun ns () Int (* 1000 (+ a b)))
+(define-fun cumulative () Int (ite (> ns 18446744073709551615) 18446744073709551615 ns))
+(define-fun seconds () Int (div cumulative 1000000000))
+(define-fun fraction () Int (div (mod cumulative 1000000000) 1000))
+(define-fun partial () Int (+ (mod a 1000000) (mod b 1000000)))
+(define-fun carry () Int (ite (>= partial 1000000) 1 0))""",
+    hyps=[("microseconds", "(and (>= a 0) (>= b 0))"),
+          ("fits", "(<= ns 18446744073709551615)")],
+    goal="""(and (= seconds (+ (div a 1000000) (div b 1000000) carry))
+      (= fraction (- partial (* 1000000 carry)))
+      (<= 0 fraction) (< fraction 1000000)
+      (= ns (+ (* 1000000000 seconds) (* 1000 fraction))))""",
+    sources=src("src/telemetry.zig", "addFrom", "recordBlock")
+            + src("src/metrics_render.zig", "writeTelemetryMetrics"),
+))
+
+
+theorem(Theorem(
     name="rpc_display_u256_quantity_and_storage_width",
     claim="""For any u256 quantity, rounding the significant bits to whole nibbles gives
   the minimal width including a single zero digit for zero. Storage occupies 64 digits.
