@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep locally mined blocks after a crash with the `flat_lsm` engine. A killed node previously reopened at the last flushed block, up to 128 blocks behind and usually at genesis, without the later blocks, receipts or state.
+- Keep dev state overrides such as `anvil_setBalance` when a `flat_lsm` data directory is reopened.
+- Trace blocks that ran on dev state overrides correctly. `flat_lsm` returned `NonceMismatch`. `legacy_disk` lost the overrides after a restart.
 - Return the correct point from BN254 multiplication (`0x07`) for scalars whose second GLV half is negative.
 - Run eligible local contract batches on Apple GPUs with [experimental Metal execution](./tools/metal/README.md). The block builder uses device gas, status, logs and storage changes, and retries unsupported batches on CPU.
 - Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
@@ -12,7 +15,6 @@
 - Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
 - Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.
 - Speed up JSON-RPC on in-memory development nodes. `eth_call` and `eth_estimateGas` no longer fill about 1,000 unused call frames on each execution, `eth_sendRawTransaction` decodes its payload with the vectorized hex parser, and the first mined block reuses the account trie built at genesis. Responses, state roots and block hashes are unchanged.
-- Keep locally mined blocks across a crash on `flat_lsm`. Previously, up to 128 blocks that the node had acknowledged, with their transactions, were gone after an unclean stop. Blocks from a consensus client are unchanged.
 - Refuse to open a `flat_lsm` store that lost its `MANIFEST` and leave its tables in place. Previously, the node opened an empty store and deleted every table. A new empty file, `kv/PUBLISHED`, records that the store has a `MANIFEST`. If an earlier version was interrupted during its first bulk import, delete the datadir's `kv` directory and import again.
 - Recover a `flat_lsm` store after a power loss leaves a new log segment with its length but not its header. Previously, the store refused to open.
 

@@ -242,7 +242,7 @@ test "finality gap: a full disk during forkchoice is retryable and leaves a data
     try std.testing.expect(fail_from > 2);
 }
 
-test "finality gap: a full disk while mining is retryable and later mined blocks survive a crash" {
+test "finality gap: a full disk while saving mined blocks is retryable and loses none in a later crash" {
     if (comptime !runtime_full.enabled) return;
     const allocator = std.testing.allocator;
     const alice = primitives.Address{ .bytes = [_]u8{0x31} ** 20 };
@@ -255,22 +255,21 @@ test "finality gap: a full disk while mining is retryable and later mined blocks
         try rt.mineBlocks(1, 12);
         BatchTap.install(&rt);
         defer BatchTap.remove();
-        // The block fits, its state does not.
-        BatchTap.fail_from = 1;
-        try rt.setBalance(alice, 2);
-        try std.testing.expect(std.meta.isError(rt.mineBlocks(1, 12)));
-        try std.testing.expectEqual(@as(u64, 1), rt.head_block_number);
-        try std.testing.expectEqual(@as(u256, 1), try rt.state.getBalance(alice));
+        BatchTap.fail_from = 0;
+        try std.testing.expect(std.meta.isError(rt.persistToDisk()));
+        try std.testing.expectEqual(@as(u64, 0), rt.full.?.node.flat.persistedMarker().number);
 
+        // The next request that changes state saves the earlier block too.
         BatchTap.fail_from = std.math.maxInt(usize);
-        try rt.setBalance(alice, 3);
+        try rt.setBalance(alice, 2);
         try rt.mineBlocks(1, 12);
+        try rt.persistToDisk();
         rt.full.?.flush_on_close = false;
     }
     var rt = try fixtures.openFull(allocator, datadir.path);
     defer rt.deinit();
     try std.testing.expectEqual(@as(u64, 2), rt.head_block_number);
-    try std.testing.expectEqual(@as(u256, 3), try rt.state.getBalance(alice));
+    try std.testing.expectEqual(@as(u256, 2), try rt.state.getBalance(alice));
 }
 
 test "finality gap: finality off the head's branch is refused before anything is written" {

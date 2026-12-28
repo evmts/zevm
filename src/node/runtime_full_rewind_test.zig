@@ -63,12 +63,14 @@ test "crash recovery: a mined block and its state survive an unclean shutdown" {
         try std.testing.expectEqual(@as(u256, number - 1), try rt.state.getBalance(alice));
         try rt.setBalance(alice, number);
         try rt.mineBlocks(1, 12);
-        // Simulate kill -9 right after the block is acknowledged.
+        // Dispatch and interval ticks save before they acknowledge the block.
+        try rt.persistToDisk();
+        // Simulate kill -9 right after the acknowledgement.
         rt.full.?.flush_on_close = false;
     }
 }
 
-test "crash recovery: mining beside a staged consensus block evicts no layer" {
+test "crash recovery: a staged consensus block can be promoted after a rival mined block is saved" {
     if (comptime !runtime_full.enabled) return;
     const allocator = std.testing.allocator;
     var chain = try fixtures.produceChain(allocator, 1, 1, fixtures.base_coinbase);
@@ -81,7 +83,8 @@ test "crash recovery: mining beside a staged consensus block evicts no layer" {
     const staged = try rt.importEnginePayloadBlock(chain.at(1), null);
     try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, staged.status);
     try rt.mineBlocks(1, 12);
-    try std.testing.expectEqual(@as(u64, 0), rt.full.?.node.flat.persistedMarker().number);
+    try rt.persistToDisk();
+    try std.testing.expectEqual(@as(u64, 1), rt.full.?.node.flat.persistedMarker().number);
     const promoted = try rt.setEngineCanonicalHead(chain.at(1).hash);
     try std.testing.expectEqual(runtime_mod.EnginePayloadImportStatus.valid, promoted.status);
     try fixtures.expectCanonical(&rt, chain.at(1));

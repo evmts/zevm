@@ -154,7 +154,7 @@
   "src/rpc/block_queries.zig::receiptToResponse": "6fb90dc39aca3a6d",
   "src/rpc/dispatch_wiring.zig::childTestingBlockGasLimit": "12e3f9a964967cff",
   "src/rpc/dispatch_wiring.zig::dataHexU256": "40b759a5ea6732eb",
-  "src/rpc/dispatch_wiring.zig::dispatchMethod": "ed941d0b0f706d85",
+  "src/rpc/dispatch_wiring.zig::dispatchMethod": "d3bf80df2aab4c14",
   "src/rpc/dispatch_wiring.zig::engineBlockRlpSize": "84d7bcd552fc8b6f",
   "src/rpc/dispatch_wiring.zig::enginePayloadBodiesByRangeValue": "a32441dffe4b556e",
   "src/rpc/dispatch_wiring.zig::enginePayloadIdValue": "c966b90b2da4d8f7",

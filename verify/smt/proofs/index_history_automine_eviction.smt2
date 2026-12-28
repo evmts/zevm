@@ -12,7 +12,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/tx_submission.zig:610 (automine)
+;; --- src/rpc/handlers/tx_submission.zig:605 (automine)
 ;;   | fn automine(rt: *runtime.NodeRuntime, tx_hash: [32]u8) TxSubmissionError!void {
 ;;   |     rt.mineBlocks(1, 0) catch |err| {
 ;;   |         log.warn(.mining, "automine_failed error={s}", .{@errorName(err)});
@@ -20,7 +20,7 @@
 ;;   |         return TxSubmissionError.MiningFailed;
 ;;   |     };
 ;;   | }
-;; --- src/node/runtime.zig:2409 (nextBlockTimestamp)
+;; --- src/node/runtime.zig:2428 (nextBlockTimestamp)
 ;;   |     pub fn nextBlockTimestamp(self: *NodeRuntime, parent_timestamp: u64) !u64 {
 ;;   |         const minimum = std.math.add(u64, parent_timestamp, 1) catch return error.InvalidParams;
 ;;   |         if (self.next_block_timestamp) |timestamp| {
