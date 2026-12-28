@@ -104,6 +104,8 @@ const ExecutionResult = struct {
 const ExecuteOptions = struct {
     tracer: ?*guillotine_mini.trace.Tracer = null,
     inspector: ?guillotine_mini.Inspector = null,
+    /// Only the upper-bound estimation run borrows this output.
+    estimate_path: ?*bool = null,
     allow_failure: bool = false,
     persist_state: bool = false,
     increment_nonce: bool = false,
@@ -2329,7 +2331,8 @@ fn estimateGas(
 /// execution earlier. No opcode can use it to choose a cheaper path. Look
 /// at executed opcodes only: initcode often contains arbitrary runtime code.
 const EstimatePath = struct {
-    fixed_cost: bool = false,
+    evm: *guillotine_mini.Evm(.{}),
+    fixed_cost: *bool,
 
     fn inspector(self: *EstimatePath) guillotine_mini.Inspector {
         return .{
@@ -2342,12 +2345,15 @@ const EstimatePath = struct {
 
     fn enter(ptr: *anyopaque, event: guillotine_mini.inspector.FrameEnterEvent) void {
         const self: *EstimatePath = @ptrCast(@alignCast(ptr));
-        self.fixed_cost = event.depth == 1 and !event.is_precompile;
+        self.fixed_cost.* = event.depth == 1 and !event.is_precompile;
     }
 
     fn gasDependent(ptr: *anyopaque, _: guillotine_mini.inspector.OpcodeEvent) void {
         const self: *EstimatePath = @ptrCast(@alignCast(ptr));
-        self.fixed_cost = false;
+        self.fixed_cost.* = false;
+        // The decision is final. Stop observing subsequent opcodes and
+        // child frames, even for loops that execute GAS on every iteration.
+        self.evm.clearInspector();
     }
 };
 
@@ -2376,33 +2382,40 @@ fn estimateGasWithOptions(
     // Only the full-gas run may record console logs; the search probes never do.
     // Frontier allows an underfunded code deposit. Amsterdam introduces a
     // separate state gas reservoir. Keep the original search for both.
-    var path = EstimatePath{};
+    var fixed_cost = false;
     var full_options = options;
-    if (@TypeOf(rt) != *light_exec.Session and options.inspector == null and options.tracer == null and
-        fork.isAtLeast(.HOMESTEAD) and fork.isBefore(.AMSTERDAM))
-    {
-        full_options.inspector = path.inspector();
+    const unobserved = @TypeOf(rt) != *light_exec.Session and options.inspector == null and options.tracer == null;
+    if (unobserved and fork.isAtLeast(.HOMESTEAD) and fork.isBefore(.AMSTERDAM)) {
+        full_options.estimate_path = &fixed_cost;
     }
     var high_result = try executeOnceWithOptions(allocator, rt, tx, block_ctx, high, full_options);
     // Gas spent before refunds is a lower bound on a fixed path. Probe that
     // bound first: an SSTORE can still need the EIP-2200 stipend to proceed.
-    var low = if (path.fixed_cost) @max(intrinsic, high_result.gas_used) else intrinsic;
+    var low = if (fixed_cost) @max(intrinsic, high_result.gas_used) else intrinsic;
     high_result.deinit(allocator);
 
     var probe_options = options;
     probe_options.capture_console_logs = false;
-    var try_bound = path.fixed_cost;
+    // The RPC arena can retain a full frame stack per probe. Recycle scratch
+    // space only within this search, after each EVM and its output are gone.
+    // A failed reset just leaves less capacity for the next allocation.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var try_bound = fixed_cost;
     while (low < high) {
         const mid = if (try_bound) low else low + (high - low) / 2;
+        const recycle = unobserved and !try_bound;
+        if (recycle) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const probe = if (recycle) scratch.allocator() else allocator;
         try_bound = false;
-        var attempt = executeOnceWithOptions(allocator, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
+        var attempt = executeOnceWithOptions(probe, rt, tx, block_ctx, mid, probe_options) catch |err| switch (err) {
             error.ExecutionFailed => {
                 low = mid + 1;
                 continue;
             },
             else => return err,
         };
-        attempt.deinit(allocator);
+        attempt.deinit(probe);
         high = mid;
     }
 
@@ -2613,6 +2626,13 @@ fn executeMessage(
     defer evm.deinit();
     if (options.tracer) |tracer| evm.setTracer(tracer);
     if (options.inspector) |insp| evm.setInspector(insp);
+    var path: EstimatePath = undefined;
+    if (options.estimate_path) |fixed_cost| {
+        std.debug.assert(options.inspector == null and options.tracer == null);
+        path = .{ .evm = &evm, .fixed_cost = fixed_cost };
+        evm.setInspector(path.inspector());
+    }
+    defer if (options.estimate_path != null) evm.clearInspector();
     evm.precompile_overrides = effective_overrides;
     // EIP-2930: the declared access list is charged in `intrinsicGas`, so its
     // entries must be warm during execution.
