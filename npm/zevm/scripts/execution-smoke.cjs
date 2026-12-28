@@ -150,6 +150,7 @@ for (const [hardfork, amsterdam] of [['osaka', false], ['amsterdam', true]]) {
 const amsterdamNode = native.nodeCreate('{"hardfork":"amsterdam"}');
 try {
   require('./amsterdam-gas.cjs')(json => native.nodeRpc(amsterdamNode, json));
+  require('./point-evaluation.cjs')(json => native.nodeRpc(amsterdamNode, json));
 } finally {
   native.nodeDestroy(amsterdamNode);
 }
