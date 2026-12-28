@@ -9,7 +9,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:105 (mayContainLegacy)
+;; --- src/lsm/bloom.zig:107 (mayContainLegacy)
 ;;   | fn mayContainLegacy(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
 ;;   |     var probes = LegacyProbes.init(filter, hash);
@@ -19,7 +19,7 @@
 ;;   |     }
 ;;   |     return true;
 ;;   | }
-;; --- src/lsm/bloom.zig:116 (mayContainHash)
+;; --- src/lsm/bloom.zig:118 (mayContainHash)
 ;;   | pub fn mayContainHash(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
 ;;   |     return mayContainFast(filter, blockedBlockCount(filter), hash);

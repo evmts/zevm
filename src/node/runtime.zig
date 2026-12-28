@@ -1152,6 +1152,12 @@ pub const NodeRuntime = struct {
     // Dev state overrides are outside the transaction stream. Retain the
     // pre-block state at each override boundary so tracing can replay it.
     historical_prestate_dirty: bool = false,
+    /// `flat_lsm` only: a locally mined block is in memory alone.
+    flat_block_unsaved: bool = false,
+    /// `flat_lsm` only: a dev override at the head is in memory alone.
+    flat_overrides_unsaved: bool = false,
+    /// `flat_lsm` only: the datadir has a head override record, perhaps a stale one.
+    flat_override_record: bool = false,
     historical_prestates: std.array_hash_map.Auto([32]u8, state_manager.StateManager) = .empty,
     replay_state_cache: ?state_manager.StateManager,
     replay_state_cache_number: ?u64,
@@ -1375,6 +1381,7 @@ pub const NodeRuntime = struct {
                             rt.full.?.flush_on_close = false;
                             return err;
                         };
+                        try runtime_full.overrides.restoreHead(&rt);
                     }
                 } else {
                     try runtime_disk.attach(&rt, path, .{ .history_retention = config.history_retention });
@@ -1390,6 +1397,10 @@ pub const NodeRuntime = struct {
     /// as one crash-safe batch. No-op without `--datadir`. Callers hold the
     /// runtime mutex (RPC dispatch, interval mining, P2P import).
     pub fn persistToDisk(self: *NodeRuntime) !void {
+        if (comptime full_node_enabled) runtime_full.persistLocalHead(self) catch |err| {
+            log.err(.startup, "datadir_persist_failed error={s}", .{@errorName(err)});
+            return err;
+        };
         const store = self.disk orelse return;
         runtime_disk.sync(self, store) catch |err| {
             log.err(.startup, "datadir_persist_failed error={s}", .{@errorName(err)});
@@ -1514,7 +1525,15 @@ pub const NodeRuntime = struct {
             try genesis.seedDevGenesisState(&state, &managed_accounts, config.initial_balance, fork_backend != null);
             break :blk managed_accounts.len;
         };
-        const genesis_state_root = try block_builder.computeStateRoot(allocator, &state);
+        // The first mined block needs this trie. Building it here instead of a
+        // throwaway one hashes the dev accounts once. Every later round diffs all
+        // accounts against it, so a changed account is still rehashed.
+        var genesis_trie = account_trie_cache.AccountTrieCache.init(allocator);
+        errdefer genesis_trie.deinit();
+        const seed_trie = config.mode == .trusted and fork_backend == null and genesis_alloc_path == null and chain_rlp_path == null;
+        const genesis_state_root = try block_builder.computeStateRootWithCaches(allocator, &state, .{
+            .account_trie_cache = if (seed_trie) &genesis_trie else null,
+        });
         if (genesis_alloc_path) |path| {
             const genesis_state_root_hex = std.fmt.bytesToHex(genesis_state_root, .lower);
             log.info(.startup, "genesis_allocation_loaded path={s} account_count={} state_root=0x{s}", .{
@@ -1742,7 +1761,7 @@ pub const NodeRuntime = struct {
             .state = state,
             .reusable_evm = .{},
             .storage_trie_cache = storage_trie_cache,
-            .account_trie_cache = account_trie_cache.AccountTrieCache.init(allocator),
+            .account_trie_cache = genesis_trie,
             .blockchain = blockchain,
             .owned_block_bodies = owned_block_bodies,
             .genesis_alloc_path = owned_genesis_alloc_path,
@@ -2764,11 +2783,17 @@ pub const NodeRuntime = struct {
                 }
                 break :blk hash;
             };
-            if (historical_prestate) |state| {
-                if (self.historical_prestates.getPtr(block_hash)) |old| old.deinit();
-                self.historical_prestates.putAssumeCapacity(block_hash, state);
-                historical_prestate = null;
-                self.historical_prestate_dirty = false;
+            const saves_overrides = if (comptime full_node_enabled) self.full != null else false;
+            if (historical_prestate) |*state| {
+                if (saves_overrides) {
+                    // A failed write must still revert the state below.
+                    try runtime_full.overrides.saveBlock(self, block_ctx.block_number, block_hash, state);
+                } else {
+                    if (self.historical_prestates.getPtr(block_hash)) |old| old.deinit();
+                    self.historical_prestates.putAssumeCapacity(block_hash, state.*);
+                    historical_prestate = null;
+                    self.historical_prestate_dirty = false;
+                }
             }
             if (pending_checkpoint) {
                 self.state.commit();
@@ -3864,6 +3889,7 @@ pub const NodeRuntime = struct {
     /// states derived from the block stream.
     pub fn noteDevStateOverride(self: *NodeRuntime) void {
         self.historical_prestate_dirty = true;
+        self.flat_overrides_unsaved = true;
         self.invalidateDiskAccountTracking();
         self.clearEngineImportState();
     }
@@ -4104,6 +4130,7 @@ pub const NodeRuntime = struct {
         restored = true;
         self.pruneHistoricalPrestates();
         self.historical_prestate_dirty = true;
+        self.flat_overrides_unsaved = true;
         if (self.event_hub != null and previous_head > self.head_block_number) {
             const hash = self.blockchain.getCanonicalHash(self.head_block_number) orelse return error.MissingParentBlock;
             var number = previous_head;
@@ -4658,12 +4685,15 @@ pub const NodeRuntime = struct {
         // Match cold replay. An older block may lack its impersonation receipts
         // while a later saved prestate already includes all of its effects.
         var number = from_block_number;
-        if (self.historical_prestates.count() != 0) {
+        if (self.historical_prestates.count() != 0 or self.disk != null) {
             var cursor = to_block_number;
             while (true) {
                 const hash = self.blockchain.getCanonicalHash(cursor) orelse return error.ImportedBlockMissing;
-                if (self.historical_prestates.getPtr(hash)) |prestate| {
-                    const resumed = try copyOverlay(self.allocator, prestate);
+                const saved: ?state_manager.StateManager = if (self.historical_prestates.getPtr(hash)) |prestate|
+                    try copyOverlay(self.allocator, prestate)
+                else
+                    try history_index.materialize(self, cursor - 1);
+                if (saved) |resumed| {
                     self.replay_state_cache.?.deinit();
                     self.replay_state_cache = resumed;
                     number = cursor;
@@ -4721,10 +4751,21 @@ pub const NodeRuntime = struct {
         return self.replayBlockPath(hash, .engine, bytes);
     }
 
+    /// The state `block` was mined on, dev overrides included, from the datadir
+    /// history. Unlike `historical_prestates` it survives a restart. Null when
+    /// `block` is not canonical or history does not cover its parent.
+    fn recordedParentState(self: *NodeRuntime, block: primitives.Block.Block) !?state_manager.StateManager {
+        if (block.header.number == 0) return null;
+        const canonical = self.blockchain.getCanonicalHash(block.header.number) orelse return null;
+        if (!std.mem.eql(u8, &canonical, &block.hash)) return null;
+        return history_index.materialize(self, block.header.number - 1);
+    }
+
     /// Rebuilds the state at the end of `block_hash`. Reads and traces start from
     /// the nearest state saved before a block that a dev override preceded,
-    /// because no transaction carries the override. Otherwise replay starts from
-    /// genesis, or for `.engine` from a remembered parent.
+    /// because no transaction carries the override. The datadir history serves
+    /// the same purpose after a restart. Otherwise replay starts from genesis, or
+    /// for `.engine` from a remembered parent.
     fn replayBlockPath(
         self: *NodeRuntime,
         block_hash: [32]u8,
@@ -4736,6 +4777,7 @@ pub const NodeRuntime = struct {
         defer path.deinit(self.allocator);
 
         var checkpoint_state: ?*state_manager.StateManager = null;
+        var recorded: ?state_manager.StateManager = null;
         var cursor = self.blockchain.getBlockLocal(block_hash) orelse return error.ImportedBlockMissing;
         while (true) {
             if (mode == .engine) {
@@ -4747,12 +4789,16 @@ pub const NodeRuntime = struct {
             if (mode != .engine) {
                 checkpoint_state = self.historical_prestates.getPtr(cursor.hash);
                 if (checkpoint_state != null) break;
+                recorded = try self.recordedParentState(cursor);
+                if (recorded != null) break;
             }
             cursor = self.blockchain.getBlockLocal(cursor.header.parent_hash) orelse return error.MissingParentBlock;
         }
 
         if (mode == .engine and checkpoint_state == null) self.engine_import_genesis_replays +|= 1;
-        var historical = if (checkpoint_state) |state|
+        var historical = if (recorded) |state|
+            state
+        else if (checkpoint_state) |state|
             try copyOverlay(self.allocator, state)
         else if (genesis_bytes) |bytes| seed: {
             var seed_state = try state_manager.StateManager.init(self.allocator, null);
@@ -4829,11 +4875,12 @@ pub const NodeRuntime = struct {
                         block.header.number,
                         &recent_hashes_buf,
                     );
+                    try runtime_full.overrides.applyBlock(self, block.header.number, block.hash, &sm);
                     break :blk sm;
                 }
             }
-            break :blk try self.replayBlockPath(block.header.parent_hash, .trace, null);
-        } else try self.replayBlockPath(block.header.parent_hash, .trace, null);
+            break :blk (try self.recordedParentState(block)) orelse try self.replayBlockPath(block.header.parent_hash, .trace, null);
+        } else (try self.recordedParentState(block)) orelse try self.replayBlockPath(block.header.parent_hash, .trace, null);
         defer {
             historical.detachBackend();
             historical.deinit();

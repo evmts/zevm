@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/lsm/bloom.zig:65 (blockIndex)
+;; --- src/lsm/bloom.zig:67 (blockIndex)
 ;;   | inline fn blockIndex(num_blocks: usize, hash: u64) usize {
 ;;   |     const h2: u32 = @truncate(hash >> 32);
 ;;   |     return @intCast((@as(u64, h2) * @as(u64, num_blocks)) >> 32);
@@ -27,7 +27,7 @@
 ;;   |     if (!std.mem.eql(u8, filter[body_len..], &blocked_trailer)) return 0;
 ;;   |     return body_len / block_bytes;
 ;;   | }
-;; --- src/lsm/bloom.zig:95 (mayContainFast)
+;; --- src/lsm/bloom.zig:97 (mayContainFast)
 ;;   | pub inline fn mayContainFast(filter: []const u8, num_blocks: usize, hash: u64) bool {
 ;;   |     if (num_blocks != 0) {
 ;;   |         const off = blockIndex(num_blocks, hash) * block_bytes;
@@ -37,7 +37,7 @@
 ;;   |     }
 ;;   |     return mayContainLegacy(filter, hash);
 ;;   | }
-;; --- src/lsm/bloom.zig:71 (build)
+;; --- src/lsm/bloom.zig:73 (build)
 ;;   | pub fn build(allocator: std.mem.Allocator, hashes: []const u64) ![]u8 {
 ;;   |     var num_blocks = @max(@as(usize, 1), (hashes.len * bits_per_key + block_bits - 1) / block_bits);
 ;;   |     const legacy_len = @max(@as(usize, 8), hashes.len * bits_per_key / 8 + 1);

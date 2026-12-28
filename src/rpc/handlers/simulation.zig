@@ -106,6 +106,8 @@ const ExecuteOptions = struct {
     inspector: ?guillotine_mini.Inspector = null,
     /// Only the upper-bound estimation run borrows this output.
     estimate_path: ?*bool = null,
+    /// The caller knows EVM bytecode will run, so Mini needs its frame list.
+    reserve_frames: bool = false,
     allow_failure: bool = false,
     persist_state: bool = false,
     increment_nonce: bool = false,
@@ -2493,6 +2495,13 @@ fn executeOnceWithOptions(
     );
     defer if (combinedOverridesOwned(&override_buf, precompile_overrides, effective_overrides))
         allocator.free(effective_overrides);
+    // Only peek at code this node already holds. Asking the host could start a
+    // fork read that the call itself never needs.
+    var message_options = options;
+    message_options.reserve_frames = if (tx.to) |to|
+        (rt.state.journaled_state.contract_cache.get(to) orelse &.{}).len != 0
+    else
+        true;
     var result = executeMessage(
         allocator,
         adapter.hostInterface(),
@@ -2501,7 +2510,7 @@ fn executeOnceWithOptions(
         tx,
         execution_gas,
         intrinsic,
-        options,
+        message_options,
         effective_overrides,
     ) catch |err| {
         if (adapter.takeHostError() != null) return error.ExecutionFailed;
@@ -2598,6 +2607,21 @@ pub fn combinedOverridesOwned(
     return combined.len > buf.len and combined.ptr != caller.ptr;
 }
 
+/// Reserve the frame list Mini would allocate on its first frame. A typed
+/// allocation fills all 1,025 frames with 0xaa in safe builds, once per
+/// estimate probe, although most messages push one frame. `rawAlloc` leaves
+/// the memory untouched. Mini writes each frame whole when it pushes it, and
+/// never reads or grows past `items`. `evm.arena` owns the block.
+pub fn reserveFrames(evm: anytype) error{OutOfMemory}!void {
+    const Frame = std.meta.Elem(@TypeOf(evm.frames.items));
+    const capacity = std.meta.Child(@TypeOf(evm)).max_frames;
+    std.debug.assert(evm.frames.capacity == 0);
+    const block = evm.arena.allocator().rawAlloc(@sizeOf(Frame) * capacity, .of(Frame), @returnAddress()) orelse
+        return error.OutOfMemory;
+    const frames: [*]Frame = @ptrCast(@alignCast(block));
+    evm.frames = .{ .items = frames[0..0], .capacity = capacity };
+}
+
 fn executeMessage(
     allocator: std.mem.Allocator,
     host: guillotine_mini.HostInterface,
@@ -2625,6 +2649,7 @@ fn executeMessage(
         else => return error.ExecutionFailed,
     };
     defer evm.deinit();
+    if (options.reserve_frames) try reserveFrames(&evm);
     if (options.tracer) |tracer| evm.setTracer(tracer);
     if (options.inspector) |insp| evm.setInspector(insp);
     var path: EstimatePath = undefined;

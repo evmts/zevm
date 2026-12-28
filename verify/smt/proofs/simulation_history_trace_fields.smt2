@@ -14,7 +14,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/rpc/handlers/simulation.zig:437 (handleDebugTraceCall)
+;; --- src/rpc/handlers/simulation.zig:439 (handleDebugTraceCall)
 ;;   | pub fn handleDebugTraceCall(allocator: std.mem.Allocator, rt: *runtime.NodeRuntime, params: ?std.json.Value) !std.json.Value {
 ;;   |     const items = try paramsArrayItems(params);
 ;;   |     if (items.len < 2 or items.len > 3) return error.InvalidParams;
@@ -62,7 +62,7 @@
 ;;   |     // ResponseEnvelope frees number_string and serializes it as a JSON number.
 ;;   |     return std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{ .allocate = .alloc_always, .parse_numbers = false });
 ;;   | }
-;; --- src/rpc/handlers/simulation.zig:624 (TraceResponse.jsonStringify)
+;; --- src/rpc/handlers/simulation.zig:626 (TraceResponse.jsonStringify)
 ;;   |     pub fn jsonStringify(self: @This(), writer: anytype) !void {
 ;;   |         try writer.beginObject();
 ;;   |         try writer.objectField("gas");

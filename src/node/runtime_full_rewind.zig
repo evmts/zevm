@@ -286,6 +286,7 @@ pub fn rollbackPersistedRewind(
     host.node.head_number = snapshot.old_head_number;
     rt.head_block_number = snapshot.old_head_number;
     rt.state.resetOverlay();
+    runtime_full.overrides.discardHead(rt);
     host.node.attachStateManager(&rt.state, snapshot.old_head_hash);
     snapshot.active = false;
 
@@ -308,6 +309,7 @@ pub fn resyncHeadToPersisted(rt: *runtime_mod.NodeRuntime) !void {
     host.node.head_number = persisted.number;
     rt.head_block_number = persisted.number;
     rt.state.resetOverlay();
+    runtime_full.overrides.discardHead(rt);
     host.node.attachStateManager(&rt.state, persisted.hash);
     if (try runtime_full.ensureLocalBlock(rt, persisted.hash)) |blk| {
         rt.head_block_timestamp = blk.header.timestamp;

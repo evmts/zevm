@@ -22,7 +22,7 @@
 ;;   |     if (!std.mem.eql(u8, filter[body_len..], &blocked_trailer)) return 0;
 ;;   |     return body_len / block_bytes;
 ;;   | }
-;; --- src/lsm/bloom.zig:95 (mayContainFast)
+;; --- src/lsm/bloom.zig:97 (mayContainFast)
 ;;   | pub inline fn mayContainFast(filter: []const u8, num_blocks: usize, hash: u64) bool {
 ;;   |     if (num_blocks != 0) {
 ;;   |         const off = blockIndex(num_blocks, hash) * block_bytes;
@@ -32,7 +32,7 @@
 ;;   |     }
 ;;   |     return mayContainLegacy(filter, hash);
 ;;   | }
-;; --- src/lsm/bloom.zig:105 (mayContainLegacy)
+;; --- src/lsm/bloom.zig:107 (mayContainLegacy)
 ;;   | fn mayContainLegacy(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
 ;;   |     var probes = LegacyProbes.init(filter, hash);
@@ -42,7 +42,7 @@
 ;;   |     }
 ;;   |     return true;
 ;;   | }
-;; --- src/lsm/bloom.zig:116 (mayContainHash)
+;; --- src/lsm/bloom.zig:118 (mayContainHash)
 ;;   | pub fn mayContainHash(filter: []const u8, hash: u64) bool {
 ;;   |     if (filter.len == 0) return true;
 ;;   |     return mayContainFast(filter, blockedBlockCount(filter), hash);

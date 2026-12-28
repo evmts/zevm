@@ -96,6 +96,36 @@ test "NodeRuntime.init seeds dev account balances" {
     try std.testing.expect(!std.mem.eql(u8, &genesis_block.header.state_root, &primitives.Hash.ZERO));
 }
 
+test "the first mined block reuses the genesis account trie" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, null);
+    defer rt.deinit();
+    const accounts = rt.account_trie_cache.leaves.count();
+    try std.testing.expect(rt.account_trie_cache.valid);
+    try std.testing.expect(accounts > genesis.DEV_ACCOUNTS.len);
+
+    // Change one account outside a block. The seeded trie must not hide it.
+    const changed = runtime.DEFAULT_DEV_ACCOUNTS[3];
+    try rt.setBalance(changed, 7);
+    try rt.mineBlocks(1, 0);
+    const block = (try rt.blockchain.getBlockByNumber(1)).?;
+    const rebuilt = try block_builder.computeStateRoot(std.testing.allocator, &rt.state);
+    try std.testing.expectEqualSlices(u8, &rebuilt, &block.header.state_root);
+    // Only accounts that changed since genesis were hashed again.
+    try std.testing.expect(rt.account_trie_cache.last_round_updates >= 1);
+    try std.testing.expect(rt.account_trie_cache.last_round_updates < genesis.DEV_ACCOUNTS.len);
+
+    // The cache also survives a rollback, which replaces state behind its back.
+    const at_one = try rt.snapshot();
+    try rt.setBalance(changed, 9);
+    try rt.mineBlocks(1, 0);
+    try std.testing.expect(try rt.revertToSnapshot(at_one));
+    try rt.setBalance(runtime.DEFAULT_DEV_ACCOUNTS[4], 11);
+    try rt.mineBlocks(1, 0);
+    const replaced = (try rt.blockchain.getBlockByNumber(2)).?;
+    const replaced_root = try block_builder.computeStateRoot(std.testing.allocator, &rt.state);
+    try std.testing.expectEqualSlices(u8, &replaced_root, &replaced.header.state_root);
+}
+
 test "NodeRuntime.init seeds trusted genesis allocation from file" {
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();

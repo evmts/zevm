@@ -6,6 +6,10 @@
 - Move the pinned EVM and cryptography sources to their Zig 0.17.1 lines: Guillotine `840f87e6` to `4a93feef`, `guillotine-mini` `695bd57a` to `e12f6d63`, and Voltaire `a5cd094a` to `29c9ee27`. Builds no longer rewrite Guillotine's source for an older compiler.
 - Return an error when memory runs out while deleting an account or a storage slot. The process previously panicked.
 - Charge the right gas for calls to existing empty accounts before Spurious Dragon, in blocks and in `eth_call`, `eth_estimateGas` and `debug_traceCall`. Every call to such an account paid the 25,000 gas new-account cost.
+- Charge 183,600 state gas in Amsterdam when a transaction sends value to an account that does not exist (EIP-2780, EIP-8037). Such a transfer needs 204,600 gas in total. It previously cost 21,000.
+- Keep locally mined blocks after a crash with the `flat_lsm` engine. A killed node previously reopened at the last flushed block, up to 128 blocks behind and usually at genesis, without the later blocks, receipts or state.
+- Keep dev state overrides such as `anvil_setBalance` when a `flat_lsm` data directory is reopened.
+- Trace blocks that ran on dev state overrides correctly. `flat_lsm` returned `NonceMismatch`. `legacy_disk` lost the overrides after a restart.
 - Return the correct point from BN254 multiplication (`0x07`) for scalars whose second GLV half is negative.
 - Run eligible local contract batches on Apple GPUs with [experimental Metal execution](./tools/metal/README.md). The block builder uses device gas, status, logs and storage changes, and retries unsupported batches on CPU.
 - Keep the data directory and overrides supplied by class getters in `createFullClient`. These settings could previously disappear and leave the node running in memory.
@@ -15,6 +19,7 @@
 - Add opt-in [Metal comparisons](./tools/metal/README.md) for local mining and payload previews on Apple silicon. Reuse GPU sessions across growing batches, limit scratch space to the session capacity and overlap GPU work with CPU root computation. Existing CPU builds and configurations are unchanged.
 - Keep unrelated contracts' storage slots in the `flat_lsm` read cache when a flush wipes a contract's storage. Previously, one wipe cleared every cached slot.
 - Add `--arrival-ms=N` to `bench/cross-client/chain_1000_bench.mjs`. Blocks then arrive at a fixed interval, and the results include queueing latency, start lag, missed deadlines and delivered rate. Runs without the flag are unchanged.
+- Speed up JSON-RPC on in-memory development nodes. `eth_call` and `eth_estimateGas` no longer fill about 1,000 unused call frames on each execution, `eth_sendRawTransaction` decodes its payload with the vectorized hex parser, and the first mined block reuses the account trie built at genesis. Responses, state roots and block hashes are unchanged.
 
 ## 0.3.0
 

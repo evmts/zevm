@@ -46,14 +46,16 @@ pub inline fn blockedBlockCount(filter: []const u8) usize {
     return body_len / block_bytes;
 }
 
+// Load and store through vector pointers. Zig 0.17 lowers a `@bitCast` between
+// a byte array and a vector one byte at a time, which is 20 times slower.
 inline fn loadWords(bytes: *const [block_bytes]u8) @Vector(8, u32) {
-    const raw: @Vector(8, u32) = @bitCast(bytes.*);
+    const raw = @as(*align(1) const @Vector(8, u32), @ptrCast(bytes)).*;
     return if (comptime builtin.cpu.arch.endian() == .big) @byteSwap(raw) else raw;
 }
 
 inline fn storeWords(dst: *[block_bytes]u8, words: @Vector(8, u32)) void {
     const encoded = if (comptime builtin.cpu.arch.endian() == .big) @byteSwap(words) else words;
-    dst.* = @bitCast(encoded);
+    @as(*align(1) @Vector(8, u32), @ptrCast(dst)).* = encoded;
 }
 
 inline fn simdMask(hash: u64) @Vector(8, u32) {
