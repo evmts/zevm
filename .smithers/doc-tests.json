@@ -1,0 +1,6 @@
+{
+  "npm/zevm/README.md": [
+    "tools/node_config.test.mjs",
+    "tools/dev_state.test.mjs"
+  ]
+}
