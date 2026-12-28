@@ -2499,7 +2499,7 @@ fn executeOnceWithOptions(
     // fork read that the call itself never needs.
     var message_options = options;
     message_options.reserve_frames = if (tx.to) |to|
-        (rt.state.journaled_state.contract_cache.get(to) orelse &.{}).len != 0
+        if (rt.state.journaled_state.contract_cache.get(to)) |code| code.len != 0 else false
     else
         true;
     var result = executeMessage(
@@ -2619,7 +2619,8 @@ pub fn reserveFrames(evm: anytype) error{OutOfMemory}!void {
     const block = evm.arena.allocator().rawAlloc(@sizeOf(Frame) * capacity, .of(Frame), @returnAddress()) orelse
         return error.OutOfMemory;
     const frames: [*]Frame = @ptrCast(@alignCast(block));
-    evm.frames = .{ .items = frames[0..0], .capacity = capacity };
+    evm.frames.items = frames[0..0];
+    evm.frames.capacity = capacity;
 }
 
 fn executeMessage(
