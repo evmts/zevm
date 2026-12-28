@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Build from source with Zig 0.17.1. Zig 0.15.2 no longer works. The prebuilt npm, C and WebAssembly packages need no Zig, and their APIs do not change.
-- Move the pinned EVM and cryptography sources to their Zig 0.17.1 lines: Guillotine `840f87e6` to `4a93feef`, `guillotine-mini` `695bd57a` to `e12f6d63`, and Voltaire `a5cd094a` to `242957a0`. Builds no longer rewrite Guillotine's source for an older compiler.
+- Move the pinned EVM and cryptography sources to their Zig 0.17.1 lines: Guillotine `840f87e6` to `4a93feef`, `guillotine-mini` `695bd57a` to `e12f6d63`, and Voltaire `a5cd094a` to `3a2241b9`. Builds no longer rewrite Guillotine's source for an older compiler.
 - Return an error when memory runs out while deleting an account or a storage slot. The process previously panicked.
 - Charge the right gas for calls to existing empty accounts before Spurious Dragon, in blocks and in `eth_call`, `eth_estimateGas` and `debug_traceCall`. Every call to such an account paid the 25,000 gas new-account cost.
 - Return the correct point from BN254 multiplication (`0x07`) for scalars whose second GLV half is negative.

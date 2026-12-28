@@ -65,7 +65,7 @@ fn copyStoppedDatadir(allocator: std.mem.Allocator, source: []const u8, log_len:
         .directory => try image.tmp.dir.createDirPath(std.testing.io, entry.path),
         .file => {
             if (std.mem.eql(u8, entry.path, @import("datadir_lock.zig").file_name)) continue;
-            try from.copyFile(entry.path, image.tmp.dir, entry.path, .{});
+            try from.copyFile(entry.path, image.tmp.dir, entry.path, std.testing.io, .{});
             if (!std.mem.eql(u8, entry.basename, "wal.log")) continue;
             const log = try image.tmp.dir.openFile(std.testing.io, entry.path, .{ .mode = .read_write });
             defer log.close(std.testing.io);
