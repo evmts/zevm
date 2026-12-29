@@ -2925,6 +2925,42 @@ No network presets. Default assumed nonzero. Other options valid.""",
 
 
 theorem(Theorem(
+    name="simulation_history_gas_search_step",
+    claim="""Every probe stays below the successful upper bound and strictly
+shrinks the u64 interval. Bisection at least halves its width. If success
+is monotone with a threshold in the interval, the step retains that threshold.""",
+    notes="""One loop iteration of estimateGasWithOptions after admission.
+The optional first probe uses the lower bound. Later probes bisect.
+Success replaces high, ExecutionFailed raises low, and other errors exit.
+High starts at the full-gas run, which the source requires to succeed.
+Progress holds for either outcome, even on gas-dependent paths. This does
+not prove the initial bound, EVM monotonicity, or allocator behavior.""",
+    logic="QF_LIA",
+    decls="""(declare-const low Int)
+(declare-const high Int)
+(declare-const threshold Int)
+(declare-const try_bound Bool)
+(declare-const success Bool)
+(define-fun width () Int (- high low))
+(define-fun mid () Int (ite try_bound low (+ low (div width 2))))
+(define-fun next_low () Int (ite success low (+ mid 1)))
+(define-fun next_high () Int (ite success mid high))
+(define-fun next_width () Int (- next_high next_low))""",
+    hyps=[
+        ("active u64 search", f"(and (<= 0 low) (< low high) (<= high {MAX64}))"),
+    ],
+    goal="""(and (<= low mid) (< mid high)
+     (<= low next_low next_high high)
+     (< next_width width)
+     (=> (not try_bound) (<= (* 2 next_width) width))
+     (=> (and (<= low threshold high) (= success (>= mid threshold)))
+         (<= next_low threshold next_high)))""",
+    sources=src("src/rpc/handlers/simulation.zig", "estimateGasWithOptions"),
+    solver="z3",
+))
+
+
+theorem(Theorem(
     name="simulation_history_selected_state",
     claim="""For every numeric height the unforked in-memory selector rejects
 future heights and selects either the live or the historical state. The
