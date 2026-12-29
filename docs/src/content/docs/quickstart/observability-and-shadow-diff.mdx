@@ -46,6 +46,17 @@ All endpoints support `GET` (and `/metrics`, `/healthz`, `/readyz` support `HEAD
 | `/debug/storage` | JSON | `flat_lsm` FlatDB `layers`, `persistedBlock`, `historyFloor`, `accountCache` & `storageCache` hits/misses/entries, `codeCache` entries/usedBytes, `lsmBlockCache` hits/misses/evictions/usedBytes/budgetBytes/entries, and `residentMemoryBytes` (`null` for `flatDb`/`lsmBlockCache` when not `flat_lsm`) |
 | `/debug/shadow` | JSON | Live Geth shadow-diff counters (`active`, `failFast`, `comparedTotal`, `matchedTotal`, `divergedTotal`, `transportErrors`, `lastMethod`, `lastDiff`) |
 
+### When the runtime is busy
+
+If the listener cannot acquire the runtime lock within 20 ms, it skips the snapshot for that request.
+`/healthz` still returns HTTP `200` with `"status":"ok"`. The process is alive.
+`/readyz` returns HTTP `503` with `"status":"not_ready"` because readiness is unknown.
+Both responses include `"ready":false`, `"notReadyReason":"runtime_busy"`, `"snapshotAvailable":false` and the version.
+Treat missing fields such as `headBlock` and `peers` as unavailable.
+
+`/metrics`, `/debug/storage` and `/debug/otel` return HTTP `503` for a missed snapshot.
+Retry the request once the runtime is free. While waiting, use `/debug/telemetry`, `/debug/trace` or `/debug/shadow` to investigate.
+
 ### Quick Probe Commands
 
 ```bash

@@ -1607,6 +1607,17 @@ All endpoints support `GET` (and `/metrics`, `/healthz`, `/readyz` support `HEAD
 | `/debug/storage` | JSON | `flat_lsm` FlatDB `layers`, `persistedBlock`, `historyFloor`, `accountCache` & `storageCache` hits/misses/entries, `codeCache` entries/usedBytes, `lsmBlockCache` hits/misses/evictions/usedBytes/budgetBytes/entries, and `residentMemoryBytes` (`null` for `flatDb`/`lsmBlockCache` when not `flat_lsm`) |
 | `/debug/shadow` | JSON | Live Geth shadow-diff counters (`active`, `failFast`, `comparedTotal`, `matchedTotal`, `divergedTotal`, `transportErrors`, `lastMethod`, `lastDiff`) |
 
+### When the runtime is busy
+
+If the listener cannot acquire the runtime lock within 20 ms, it skips the snapshot for that request.
+`/healthz` still returns HTTP `200` with `"status":"ok"`. The process is alive.
+`/readyz` returns HTTP `503` with `"status":"not_ready"` because readiness is unknown.
+Both responses include `"ready":false`, `"notReadyReason":"runtime_busy"`, `"snapshotAvailable":false` and the version.
+Treat missing fields such as `headBlock` and `peers` as unavailable.
+
+`/metrics`, `/debug/storage` and `/debug/otel` return HTTP `503` for a missed snapshot.
+Retry the request once the runtime is free. While waiting, use `/debug/telemetry`, `/debug/trace` or `/debug/shadow` to investigate.
+
 ### Quick Probe Commands
 
 ```bash
@@ -2390,7 +2401,8 @@ Start full nodes with `--metrics-port 6060` (and optionally `ZEVM_PROFILE=1`) so
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `GET /readyz` returns HTTP `503` | Node is syncing (`notReadyReason`: `waiting_peers`, `accounts`, `storage_and_code`, `trie_build`, `healing`, `adopting`, `node_syncing`, or `cl_sync_pending`) | Inspect `curl -s http://127.0.0.1:6060/healthz \| jq .` to track `snapPhase`, `snapPivotBlock`, `snapAccountsSynced`, `snapStorageSlotsSynced`, `snapHealNodes`, and `peers` |
+| `/readyz` reports `runtime_busy` or a scrape returns HTTP `503` with `runtime_busy` | A runtime operation held the lock past the 20 ms snapshot deadline | Check `/healthz` for liveness and `/debug/telemetry` for slow operations. Retry the [snapshot](./observability-and-shadow-diff#when-the-runtime-is-busy) after the operation finishes. |
+| `GET /readyz` returns HTTP `503` with a sync reason | Node is syncing (`notReadyReason`: `waiting_peers`, `accounts`, `storage_and_code`, `trie_build`, `healing`, `adopting`, `node_syncing`, or `cl_sync_pending`) | Inspect `curl -s http://127.0.0.1:6060/healthz \| jq .` to track `snapPhase`, `snapPivotBlock`, `snapAccountsSynced`, `snapStorageSlotsSynced`, `snapHealNodes`, and `peers` |
 | Stuck in `waiting_peers` or low `snapPeers` | Port `30303` TCP/UDP blocked by firewall/NAT, or `--max-peers` too low | Open both TCP and UDP on `--p2p-port` (default `30303`), pass `--max-peers 80 --snap`, and verify bootnodes aren't overridden to unreachable peers |
 | Consensus client (Lighthouse / Prysm / Lodestar) gets HTTP `401` on `:8551` | Mismatched `jwt.hex` or host clock skew `> 60 s` | Verify identical 64-hex-char secret on both CL and ZEVM (`--authrpc.jwtsecret`), mode `0600`, and sync host NTP clock (`timedatectl` / `chronyc`) |
 | `EMFILE` / too many open files during Mainnet sync | OS hard `NOFILE` limit (`ulimit -Hn`) is below Mainnet SSTable + peer headroom | ZEVM automatically raises its soft `RLIMIT_NOFILE` up to `262,144` within the hard limit. Raise the OS hard limit (`LimitNOFILE=262144` in systemd or `/etc/security/limits.conf`) |

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep [observability probes](./docs/quickstart/observability-and-shadow-diff.mdx) responsive during runtime lock contention. After 20 ms, `/healthz` still reports liveness, while `/readyz` and snapshot exports return HTTP `503` with `runtime_busy`.
 - Keep locally mined blocks after a crash with the `flat_lsm` engine. A killed node previously reopened at the last flushed block, up to 128 blocks behind and usually at genesis, without the later blocks, receipts or state.
 - Keep dev state overrides such as `anvil_setBalance` when a `flat_lsm` data directory is reopened.
 - Trace blocks that ran on dev state overrides correctly. `flat_lsm` returned `NonceMismatch`. `legacy_disk` lost the overrides after a restart.

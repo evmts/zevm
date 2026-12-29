@@ -88,23 +88,35 @@ pub fn notReadyReason(s: NodeSnapshot) ?[]const u8 {
     return null;
 }
 
-pub fn captureNodeSnapshot(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) NodeSnapshot {
-    var snap = blk: {
-        rt.runtime_mutex.lock();
+/// The HTTP listener serves one connection at a time. Tolerate brief lock holds
+/// without making unrelated probes wait for a long import or RPC.
+pub fn tryCaptureNodeSnapshot(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) ?NodeSnapshot {
+    const state = blk: {
+        if (!rt.runtime_mutex.tryLock()) {
+            const budget = 20 * std.time.ns_per_ms;
+            var timer = std.time.Timer.start() catch return null;
+            while (true) {
+                const remaining = budget -| timer.read();
+                if (remaining == 0) return null;
+                std.Thread.sleep(@min(remaining, std.time.ns_per_ms));
+                if (timer.read() >= budget) return null;
+                if (rt.runtime_mutex.tryLock()) break;
+            }
+        }
         defer rt.runtime_mutex.unlock();
         break :blk captureNodeStateOnlyLocked(rt);
     };
-    // Read OS memory outside `runtime_mutex` to avoid blocking block import/RPC on `/proc`.
-    snap.rss_bytes = readResidentMemoryBytes();
-    const base_ts = if (start_ts_s > 0) start_ts_s else processStartTs();
-    const now_s = std.time.timestamp();
-    snap.uptime_seconds = if (now_s > base_ts) @intCast(now_s - base_ts) else 0;
-    return snap;
+    // Keep OS memory reads outside the HTTP listener's runtime critical section.
+    return finishSnapshot(state, start_ts_s);
 }
 
 /// Captures a snapshot when caller already holds `rt.runtime_mutex`.
 pub fn captureNodeSnapshotLocked(rt: *runtime_mod.NodeRuntime, start_ts_s: i64) NodeSnapshot {
-    var snap = captureNodeStateOnlyLocked(rt);
+    return finishSnapshot(captureNodeStateOnlyLocked(rt), start_ts_s);
+}
+
+fn finishSnapshot(state: NodeSnapshot, start_ts_s: i64) NodeSnapshot {
+    var snap = state;
     snap.rss_bytes = readResidentMemoryBytes();
     const base_ts = if (start_ts_s > 0) start_ts_s else processStartTs();
     const now_s = std.time.timestamp();
@@ -506,6 +518,18 @@ pub fn renderStorageStatsJson(allocator: std.mem.Allocator, s: NodeSnapshot) ![]
         },
     }, .{}, &out.writer);
     return out.toOwnedSlice();
+}
+
+/// A live process can answer probes even when its node state is unavailable.
+pub fn renderBusyHealthJson(allocator: std.mem.Allocator, ready_probe: bool) ![]u8 {
+    const status: []const u8 = if (ready_probe) "not_ready" else "ok";
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .status = status,
+        .ready = false,
+        .notReadyReason = "runtime_busy",
+        .version = cli.VERSION,
+        .snapshotAvailable = false,
+    }, .{});
 }
 
 pub fn renderHealthJson(allocator: std.mem.Allocator, s: NodeSnapshot, ready_probe: bool) ![]u8 {
