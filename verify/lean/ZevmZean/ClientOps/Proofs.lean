@@ -8,9 +8,9 @@
     3. `eth69_range_valid`: exact `earliest ≤ latest` decision across all `2^128` pairs
     4. `premerge_ommer_depth_valid`: underflow-free, exact `ommer < block ∧ block - ommer ≤ 6`
     5. `eip7918_reserve_u64`: underflow-free, exact `8192 * base_fee > 131072 * blob_fee` across all `2^128` pairs!
-    6. `history_floor_some`: underflow-free, exact `computeHistoryFloor`, monotone, and `≤ persisted`
+    6. `history_floor_some`: underflow-free, exact `computeHistoryFloor`, `≥ cf`, and `≤ persisted` when `cf ≤ persisted`
 
-  Zero `sorry`, zero custom axioms (checked via `#print axioms` at bottom of file).
+  Zero `sorry`, zero custom axioms (enforced by `ZevmZean.ClientOps.AxiomAudit`).
 -/
 import ZevmZean.ClientOps.Programs
 import Compiler.ZigAir.BitwiseProofs

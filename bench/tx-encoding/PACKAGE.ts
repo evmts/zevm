@@ -5,6 +5,8 @@ const suite = benchSuite({
   summary: "Legacy and EIP-1559 RLP encoding/decoding, tx hashing, signing, and secp256k1 sender recovery",
   srcs: [
     "src/bn254_fast.zig",
+    "src/browser_kzg_setup.zig",
+    "src/kzg_verification.zig",
     "src/modexp256.zig",
     "src/native_precompiles.zig",
     "src/secp256k1_c.zig",
