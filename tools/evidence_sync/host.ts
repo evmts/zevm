@@ -13,7 +13,7 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import * as Option from "effect/Option"
 import * as References from "effect/References"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { EvidenceSync, implementations, QUESTION, STATE } from "./flow.ts"
@@ -106,7 +106,10 @@ export const answer = (directory: string, executionId: string, principal: string
   )
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Node resolves symlinks in import.meta.url but not in argv, so compare real paths.
+const script = process.argv[1]
+const isMain = script && existsSync(script) && realpathSync(script) === realpathSync(fileURLToPath(import.meta.url))
+if (isMain) {
   const [command, ...args] = process.argv.slice(2)
   const report = (result: any) => {
     if (result.exit._tag === "Success") {

@@ -13,6 +13,7 @@ const sharedBenchInputs: ReadonlyArray<Input.Declared> = [
   S.file("//build.zig"),
   S.file("//build.zig.zon"),
   S.file("//native-dependencies.json"),
+  S.file("//src/native/secp256k1_batch.c"),
   S.file("//src/root.zig"),
   S.file("//bench/harness.zig"),
   S.file("//bench/pmu.zig"),

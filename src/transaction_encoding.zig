@@ -1016,10 +1016,9 @@ fn rlpAuthorizationTuplePayloadLen(auth: primitives.Authorization.Authorization)
         rlpBytesLen(trimLeadingZeros(&auth.s));
 }
 
-fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Authorization) !usize {
+fn rlpAuthorizationListPayloadLen(auth_list: []const primitives.Authorization.Authorization) usize {
     var payload_len: usize = 0;
     for (auth_list) |auth| {
-        if (auth.v > 1) return error.InvalidSignature;
         const tuple_payload_len = rlpAuthorizationTuplePayloadLen(auth);
         payload_len += rlpHeaderLen(tuple_payload_len) + tuple_payload_len;
     }
@@ -1103,9 +1102,7 @@ pub fn recoverLegacySenderForFork(
     tx: primitives.Transaction.LegacyTransaction,
     fork: primitives.Hardfork,
 ) !primitives.Address {
-    if (!legacyVIsValidForFork(tx.v, fork)) return error.InvalidSignatureV;
-    const signing_hash = try legacySigningHash(allocator, tx);
-    return recoverSignerForFork(signing_hash, legacyRecoveryId(tx.v), tx.r, tx.s, fork);
+    return recoverEnvelopeSenderForFork(allocator, .{ .legacy = tx }, fork);
 }
 
 /// Recovers the sender under Spurious Dragon and later rules: EIP-2 low-s
@@ -1128,46 +1125,48 @@ pub fn recoverEnvelopeSenderForFork(
     decoded: DecodedEnvelope,
     fork: primitives.Hardfork,
 ) !primitives.Address {
-    return switch (decoded) {
-        .legacy => |tx| recoverLegacySenderForFork(allocator, tx, fork),
-        .eip2930 => |tx| recoverTypedSender(allocator, 0x01, tx.y_parity, tx.r, tx.s, tx, fork),
-        .eip1559 => |tx| recoverTypedSender(allocator, 0x02, tx.y_parity, tx.r, tx.s, tx, fork),
-        .eip4844 => |tx| recoverTypedSender(allocator, 0x03, tx.y_parity, tx.r, tx.s, tx, fork),
-        .eip7702 => |tx| recoverTypedSender(allocator, 0x04, tx.y_parity, tx.r, tx.s, tx, fork),
+    _ = allocator;
+    const signature = try envelopeSignature(decoded, fork);
+    return precompiles.secp256k1_c.recoverAddress(
+        &signature.hash,
+        &signature.r,
+        &signature.s,
+        signature.recovery_id,
+        signature.allow_high_s,
+    );
+}
+
+/// The signature that `recoverEnvelopeSenderForFork` recovers, for callers that
+/// recover several at once with `secp256k1_c.recoverAddresses`.
+pub fn envelopeSignature(
+    decoded: DecodedEnvelope,
+    fork: primitives.Hardfork,
+) !precompiles.secp256k1_c.Signature {
+    const hash, const recovery_id, const r, const s = switch (decoded) {
+        .legacy => |tx| blk: {
+            if (!legacyVIsValidForFork(tx.v, fork)) return error.InvalidSignatureV;
+            break :blk .{ legacySigningHashForChainId(tx, legacyChainId(tx)), legacyRecoveryId(tx.v), tx.r, tx.s };
+        },
+        .eip2930 => |tx| .{ try typedSigningHash(0x01, tx), tx.y_parity, tx.r, tx.s },
+        .eip1559 => |tx| .{ try typedSigningHash(0x02, tx), tx.y_parity, tx.r, tx.s },
+        .eip4844 => |tx| .{ try typedSigningHash(0x03, tx), tx.y_parity, tx.r, tx.s },
+        .eip7702 => |tx| .{ try typedSigningHash(0x04, tx), tx.y_parity, tx.r, tx.s },
+    };
+    if (recovery_id > 1) return error.InvalidRecoveryId;
+    // EIP-2 (Homestead): s <= n / 2. Frontier: any r and s in [1, n - 1].
+    return .{
+        .hash = hash,
+        .r = r,
+        .s = s,
+        .recovery_id = recovery_id,
+        .allow_high_s = !fork.isAtLeast(.HOMESTEAD),
     };
 }
 
-fn recoverTypedSender(
-    allocator: std.mem.Allocator,
-    comptime tx_type: u8,
-    y_parity: u8,
-    r: [32]u8,
-    s: [32]u8,
-    tx: anytype,
-    fork: primitives.Hardfork,
-) !primitives.Address {
-    const signing_hash = try typedSigningHash(allocator, tx_type, tx);
-    return recoverSignerForFork(signing_hash, y_parity, r, s, fork);
-}
-
-fn recoverSignerForFork(
-    signing_hash: [32]u8,
-    recovery_id: u8,
-    r: [32]u8,
-    s: [32]u8,
-    fork: primitives.Hardfork,
-) !primitives.Address {
-    if (recovery_id > 1) return error.InvalidRecoveryId;
-    // EIP-2 (Homestead): s <= n / 2. Frontier: any r and s in [1, n - 1].
-    return precompiles.secp256k1_c.recoverAddress(&signing_hash, &r, &s, recovery_id, !fork.isAtLeast(.HOMESTEAD));
-}
-
 fn typedSigningHash(
-    allocator: std.mem.Allocator,
     comptime tx_type: u8,
     tx: anytype,
 ) ![32]u8 {
-    _ = allocator;
     var hasher = FastKeccak{};
     const type_prefix = [_]u8{tx_type};
     hasher.update(&type_prefix);
@@ -1252,7 +1251,7 @@ fn typedSigningHash(
             }
         },
         0x04 => {
-            const auth_payload_len = try rlpAuthorizationListPayloadLen(tx.authorization_list);
+            const auth_payload_len = rlpAuthorizationListPayloadLen(tx.authorization_list);
             const auth_len = rlpHeaderLen(auth_payload_len) + auth_payload_len;
             const payload_len =
                 rlpUintLen(u64, tx.chain_id) +
@@ -2061,6 +2060,30 @@ test "eip7702 authorization chain ids decode across the full u256 range" {
     try std.testing.expectError(error.InvalidLength, decodeEnvelope(allocator, &oversized_raw));
 }
 
+test "an authorization with an unusable signature does not invalidate its transaction" {
+    const allocator = std.testing.allocator;
+    const address_item = [_]u8{0x94} ++ [_]u8{0xaa} ** 20;
+    // EIP-7702 only bounds y_parity by 2^8. A tuple that does not recover is
+    // skipped during execution. chain_id = 1, nonce = 0, r = 1, s = 1.
+    inline for (.{ [_]u8{0x02}, [_]u8{0x1b}, [_]u8{ 0x81, 0xff } }) |y_parity| {
+        const tuple = [_]u8{0x01} ++ address_item ++ [_]u8{0x80} ++ y_parity ++ [_]u8{ 0x01, 0x01 };
+        const list = [_]u8{ 0xc0 + tuple.len + 1, 0xc0 + tuple.len } ++ tuple;
+        // chain_id = 1, nonce = 0, tip = 1, fee cap = 2, gas = 21000, to, value,
+        // data, access list, authorizations.
+        const fields = [_]u8{ 0x01, 0x80, 0x01, 0x02, 0x82, 0x52, 0x08 } ++ address_item ++ [_]u8{ 0x80, 0x80, 0xc0 } ++ list;
+        const signature = [_]u8{ 0x80, 0x01, 0x01 };
+        const raw = [_]u8{ 0x04, 0xf8, fields.len + signature.len } ++ fields ++ signature;
+        const decoded = try decodeEnvelope(allocator, &raw);
+        defer decoded.deinit(allocator);
+
+        const preimage = [_]u8{ 0x04, 0xf8, fields.len } ++ fields;
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(&preimage, &expected, .{});
+        try std.testing.expectEqual(expected, try typedSigningHash(0x04, decoded.eip7702));
+        try std.testing.expect(std.meta.isError(envelopeAuthorizationList(decoded)[0].authority()));
+    }
+}
+
 test "requireCanonicalEnvelope rejects only network wrappers and streaming signing hashes allocate nothing" {
     // Non-wrapper bytes pass through; full decoding rejects malformed bodies later.
     try requireCanonicalEnvelope(&.{});
@@ -2104,7 +2127,7 @@ test "requireCanonicalEnvelope rejects only network wrappers and streaming signi
     };
     const ref_1559 = try primitives.Transaction.encodeEip1559ForSigning(std.testing.allocator, eip1559_tx);
     defer std.testing.allocator.free(ref_1559);
-    const actual_1559_hash = try typedSigningHash(zero_alloc.allocator(), 0x02, eip1559_tx);
+    const actual_1559_hash = try typedSigningHash(0x02, eip1559_tx);
     try std.testing.expectEqualSlices(u8, &transactionHash(ref_1559), &actual_1559_hash);
 }
 

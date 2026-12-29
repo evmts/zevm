@@ -478,6 +478,7 @@ pub fn promoteEngineHead(
     host.node.head_hash = head_hash;
     host.node.head_number = head_number;
     rt.state.resetOverlay();
+    overrides.discardHead(rt);
     host.node.attachStateManager(&rt.state, head_hash);
     // Once promotion committed, both in-memory views must follow the disk
     // head even when the next batch fails. Retrying that head completes it.
@@ -507,6 +508,8 @@ pub fn prepareCurrentFinality(rt: *runtime_mod.NodeRuntime, finality: PromoteFin
 }
 
 pub const rewind = @import("runtime_full_rewind.zig");
+/// Dev state overrides, which no block layer carries.
+pub const overrides = @import("runtime_full_overrides.zig");
 pub const PersistedRewindSnapshot = rewind.PersistedRewindSnapshot;
 pub const beginPersistedRewind = rewind.beginPersistedRewind;
 pub const rollbackPersistedRewind = rewind.rollbackPersistedRewind;
@@ -633,6 +636,26 @@ pub fn commitMinedBlock(
         .tx_hashes = tx_hashes,
     }, true);
     rt.head_block_number = block.header.number;
+    // The block consumed the overrides, and its own record now keeps them.
+    rt.historical_prestate_dirty = false;
+    rt.flat_overrides_unsaved = false;
+    rt.flat_block_unsaved = true;
+}
+
+/// Writes locally mined blocks and dev overrides to the datadir. Runs after
+/// each request or interval tick that made one. A consensus client sends
+/// Engine API blocks again after a crash, so those may wait in memory. Nothing
+/// can send a locally mined block again.
+pub fn persistLocalHead(rt: *runtime_mod.NodeRuntime) !void {
+    if (comptime !enabled) return;
+    const host = rt.full orelse return;
+    // Blocks first: the override record names the head it applies to. An
+    // override alone must not flush, because a flush drops every sibling of an
+    // unfinalized Engine API head.
+    if (rt.flat_block_unsaved) try host.node.flushHead(true);
+    rt.flat_block_unsaved = false;
+    if (rt.flat_overrides_unsaved) try overrides.saveHead(rt);
+    rt.flat_overrides_unsaved = false;
 }
 
 /// Fills up to 256 ancestor canonical hashes from `DiskChainStore` so

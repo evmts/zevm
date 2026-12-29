@@ -1,5 +1,6 @@
 name = "ZevmZean"
 defaultTargets = ["ZevmZean"]
+testDriver = "ZevmZeanTest"
 
 # Direct Zig 0.17.1 AIR -> Lean 4 formal verification framework (OKcontract Labs, v0.2.1).
 [[require]]
@@ -9,4 +10,7 @@ rev = "68f76f88e57704c54c64f8885fbe44f27fe4019f"
 
 [[lean_lib]]
 name = "ZevmZean"
-globs = ["ZevmZean.+"]
+globs = ["ZevmZean.*"]
+
+[[lean_lib]]
+name = "ZevmZeanTest"

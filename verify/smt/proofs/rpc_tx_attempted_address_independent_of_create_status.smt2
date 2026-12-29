@@ -11,7 +11,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/tx_processor.zig:530 (processTransactionWithOptions)
+;; --- src/tx_processor.zig:547 (processTransactionWithOptions)
 ;;   | pub fn processTransactionWithOptions(
 ;;   |     allocator: std.mem.Allocator,
 ;;   |     sm: *state_manager.StateManager,
@@ -64,7 +64,7 @@
 ;;   |     // first state change, so an invalid transaction leaves the state untouched.
 ;;   |     if (tx.to == null) {
 ;;   |         // EIP-3860.
-;;   |         if (hardfork.isAtLeast(.SHANGHAI) and tx.data.len > MAX_INITCODE_SIZE) return TxError.InitcodeTooLarge;
+;;   |         if (tx.data.len > maxInitcodeSize(hardfork)) return TxError.InitcodeTooLarge;
 ;;   |         // EIP-4844 and EIP-7702 define `to` as a mandatory address.
 ;;   |         if (options.receipt_type == .eip4844 or options.receipt_type == .eip7702) return TxError.ContractCreationNotAllowed;
 ;;   |     }
@@ -85,19 +85,17 @@
 ;;   |     const current_nonce = sm.getNonce(caller) catch |err| return stateError(err);
 ;;   |     if (!options.skip_nonce_validation and current_nonce != tx.nonce) return TxError.NonceMismatch;
 ;;   | 
-;;   |     const zero_bytes = countZeroBytes(tx.data);
-;;   |     var intrinsic = try intrinsicGasFromZeroBytes(tx.data.len, zero_bytes, tx.to == null, hardfork);
-;;   |     if (options.access_list) |access_list| {
-;;   |         intrinsic = std.math.add(u64, intrinsic, primitives.AccessList.calculateAccessListGasCost(access_list)) catch return TxError.IntrinsicGasExceedsLimit;
-;;   |     }
-;;   |     if (options.receipt_type == .eip7702) {
-;;   |         const authorizations = options.authorization_list orelse &.{};
-;;   |         const auth_intrinsic = std.math.mul(u64, AUTH_PER_EMPTY_ACCOUNT_GAS, authorizations.len) catch return TxError.IntrinsicGasExceedsLimit;
-;;   |         intrinsic = std.math.add(u64, intrinsic, auth_intrinsic) catch return TxError.IntrinsicGasExceedsLimit;
-;;   |     }
-;;   |     if (intrinsic > tx.gas_limit) return TxError.IntrinsicGasExceedsLimit;
-;;   |     const gas_floor = try transactionGasFloorFromZeroBytes(tx.data.len, zero_bytes, hardfork);
-;;   |     if (gas_floor > tx.gas_limit) return TxError.IntrinsicGasExceedsLimit;
+;;   |     const access_list: primitives.AccessList.AccessList = options.access_list orelse &.{};
+;;   |     const authorizations: []const primitives.Authorization.Authorization =
+;;   |         if (options.receipt_type == .eip7702) options.authorization_list orelse &.{} else &.{};
+;;   |     const charges = try transaction_gas.Charges.init(hardfork, (transaction_gas.Shape{
+;;   |         .sender = caller,
+;;   |         .to = tx.to,
+;;   |         .value = tx.value,
+;;   |         .data = tx.data,
+;;   |         .authorizations = authorizations.len,
+;;   |     }).withAccessList(access_list));
+;;   |     const budget = try charges.budget(hardfork, tx.gas_limit);
 ;;   | 
 ;;   |     const is_dynamic_fee = switch (options.receipt_type) {
 ;;   |         .eip1559, .eip4844, .eip7702 => true,
@@ -201,20 +199,55 @@
 ;;   |     var applied_authorities: std.ArrayList(primitives.Address) = .empty;
 ;;   |     defer applied_authorities.deinit(allocator);
 ;;   | 
+;;   |     // Amsterdam pays for the authorization list and the delegate out of the
+;;   |     // execution budget. If that fails, the whole list is undone and the
+;;   |     // transaction is included as an out-of-gas failure.
+;;   |     var dispatch = budget;
+;;   |     var prepared = true;
+;;   |     const metered = hardfork.isAtLeast(.AMSTERDAM) and authorizations.len > 0;
+;;   |     if (metered) sm.checkpoint() catch |err| return stateError(err);
+;;   |     var preparation_open = metered;
+;;   |     errdefer if (preparation_open) sm.revert();
+;;   |     var meter = AuthorizationMeter{ .allocator = allocator, .budget = &dispatch, .sender = caller, .to = tx.to, .value = tx.value };
+;;   |     defer meter.deinit();
+;;   | 
 ;;   |     const authorization_refund = applySetCodeAuthorizations(
 ;;   |         allocator,
 ;;   |         sm,
 ;;   |         adapter,
 ;;   |         block_ctx.chain_id,
-;;   |         if (options.receipt_type == .eip7702) options.authorization_list else null,
+;;   |         authorizations,
 ;;   |         &warm_authorities,
 ;;   |         &applied_authorities,
-;;   |     ) catch |err| return stateError(err);
+;;   |         if (metered) &meter else null,
+;;   |     ) catch |err| switch (err) {
+;;   |         error.AuthorizationOutOfGas => blk: {
+;;   |             prepared = false;
+;;   |             break :blk 0;
+;;   |         },
+;;   |         else => return stateError(err),
+;;   |     };
 ;;   | 
 ;;   |     const target_code: []const u8 = if (tx.to) |to|
 ;;   |         sm.getCode(to) catch |err| return stateError(err)
 ;;   |     else
 ;;   |         &.{};
+;;   |     if (prepared) if (tx.to) |to| {
+;;   |         prepared = transaction_gas.chargeDelegateAccess(hardfork, target_code, caller, to, block_ctx.block_coinbase, access_list, warm_authorities.items, &dispatch);
+;;   |         // The EVM charges this transfer inside its own checkpoint. Check here
+;;   |         // that it can, while the authorization list can still be undone.
+;;   |         if (prepared and metered and tx.value != 0 and !(accountExists(sm, adapter, to) catch |err| return stateError(err))) {
+;;   |             var after_transfer = dispatch;
+;;   |             prepared = after_transfer.chargeState(guillotine_mini.hardfork_hooks.GasSchedule.forFork(hardfork).new_account.state);
+;;   |         }
+;;   |     };
+;;   |     if (preparation_open) {
+;;   |         if (prepared) sm.commit() else {
+;;   |             sm.revert();
+;;   |             applied_authorities.clearRetainingCapacity();
+;;   |         }
+;;   |         preparation_open = false;
+;;   |     }
 ;;   | 
 ;;   |     // Fast path for plain EOA-to-EOA native ETH transfers on Spurious Dragon+:
 ;;   |     // skips the inner state checkpoint and full EVM instantiation when `to` has no
@@ -233,8 +266,6 @@
 ;;   |         hardfork.isAtLeast(.SPURIOUS_DRAGON) and
 ;;   |         !guillotine_mini.evm.isPrecompileAddress(tx.to.?, hardfork);
 ;;   | 
-;;   |     const execution_gas = tx.gas_limit - intrinsic;
-;;   | 
 ;;   |     if (!is_fast_eoa_transfer) {
 ;;   |         sm.checkpoint() catch |err| return stateError(err);
 ;;   |     }
@@ -242,6 +273,13 @@
 ;;   |     errdefer if (evm_checkpoint_open) sm.revert();
 ;;   | 
 ;;   |     var result = blk: {
+;;   |         if (!prepared) break :blk evm_backend.ExecutionResult{
+;;   |             .success = false,
+;;   |             .failure = .out_of_gas,
+;;   |             .gas_left = 0,
+;;   |             .state_gas_left = budget.state,
+;;   |             .output = &.{},
+;;   |         };
 ;;   |         if (is_fast_eoa_transfer) {
 ;;   |             const to = tx.to.?;
 ;;   |             if (tx.value > 0) {
@@ -257,7 +295,8 @@
 ;;   |             break :blk evm_backend.ExecutionResult{
 ;;   |                 .success = true,
 ;;   |                 .evaluator = .transfer,
-;;   |                 .gas_left = execution_gas,
+;;   |                 .gas_left = dispatch.regular,
+;;   |                 .state_gas_left = dispatch.state,
 ;;   |                 .output = &.{},
 ;;   |                 .refund_counter = 0,
 ;;   |                 .logs = &.{},
@@ -280,12 +319,14 @@
 ;;   |                             sm.setBalance(to, std.math.add(u256, target_balance, tx.value) catch return TxError.StateError) catch |err| return stateError(err);
 ;;   |                         }
 ;;   |                     }
-;;   |                     break :blk try executePrecompileOverrideOwned(
+;;   |                     var overridden = try executePrecompileOverrideOwned(
 ;;   |                         allocator,
 ;;   |                         override,
 ;;   |                         tx.data,
-;;   |                         execution_gas,
+;;   |                         dispatch.regular,
 ;;   |                     );
+;;   |                     overridden.state_gas_left = dispatch.state;
+;;   |                     break :blk overridden;
 ;;   |                 }
 ;;   |             }
 ;;   |         }
@@ -306,7 +347,8 @@
 ;;   |             .to = tx.to,
 ;;   |             .value = tx.value,
 ;;   |             .input = tx.data,
-;;   |             .gas = execution_gas,
+;;   |             .gas = dispatch.regular,
+;;   |             .state_gas = dispatch.state,
 ;;   |             .gas_price = effective_gas_price,
 ;;   |             .code = target_code,
 ;;   |             .access_list = options.access_list,
@@ -351,15 +393,15 @@
 ;;   |         evm_checkpoint_open = false;
 ;;   |     }
 ;;   | 
-;;   |     const gas_consumed = if (result.gas_left > execution_gas) 0 else execution_gas - result.gas_left;
+;;   |     const gas_consumed = budget.spent(result.gas_left, result.state_gas_left);
 ;;   |     // EIP-7623: the refund cap is computed on the non-floored gas
 ;;   |     // (intrinsic + execution gas), the refund is subtracted from that
 ;;   |     // non-floored value, and only THEN is the calldata floor applied as a
 ;;   |     // hard lower bound. Applying the floor first would both inflate the
 ;;   |     // refund cap and allow the final gas used to drop below the floor.
-;;   |     const gas_used_without_floor = intrinsic + gas_consumed;
+;;   |     const gas_used_without_floor = charges.intrinsic + gas_consumed;
 ;;   |     const refund_counter = std.math.add(u64, result.refund_counter, authorization_refund) catch std.math.maxInt(u64);
-;;   |     const effective_gas_used = effectiveGasUsed(gas_used_without_floor, gas_floor, refund_counter, hardfork);
+;;   |     const effective_gas_used = effectiveGasUsed(gas_used_without_floor, charges.floor, refund_counter, hardfork);
 ;;   |     const effective_gas_used_u256: u256 = @as(u256, effective_gas_used);
 ;;   | 
 ;;   |     const charged_gas_wei = std.math.mul(u256, effective_gas_price, effective_gas_used_u256) catch return TxError.StateError;
@@ -444,7 +486,7 @@
 ;;   |     if (options.capture_output) |output| output.* = captured_output.?;
 ;;   |     if (options.capture_execution) |info| {
 ;;   |         info.* = .{
-;;   |             .max_used_gas = @max(gas_used_without_floor, gas_floor),
+;;   |             .max_used_gas = @max(gas_used_without_floor, charges.floor),
 ;;   |             .failure = if (result.success) null else result.failure orelse .other_halt,
 ;;   |             .evaluator = result.evaluator,
 ;;   |         };
