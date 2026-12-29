@@ -11,7 +11,7 @@
 ;; This file asserts ONLY the hypotheses. Expected `sat`: the hypotheses
 ;; are consistent, so the companion `unsat` proof is not vacuous.
 ;; Modeled Zig source:
-;; --- src/telemetry.zig:666 (findOrCreateRpcSlotLocked)
+;; --- src/telemetry.zig:670 (findOrCreateRpcSlotLocked)
 ;;   | fn findOrCreateRpcSlotLocked(clean: []const u8) *RpcMethodStats {
 ;;   |     const reserve_cap = MAX_RPC_METHODS - 1;
 ;;   |     for (global_registry.rpc_methods[0..global_registry.rpc_method_count]) |*entry| {
@@ -25,7 +25,7 @@
 ;;   |     }
 ;;   |     return allocRpcSlotLocked(OVERFLOW_METHOD_NAME);
 ;;   | }
-;; --- src/telemetry.zig:680 (allocRpcSlotLocked)
+;; --- src/telemetry.zig:684 (allocRpcSlotLocked)
 ;;   | fn allocRpcSlotLocked(label: []const u8) *RpcMethodStats {
 ;;   |     const slot = &global_registry.rpc_methods[global_registry.rpc_method_count];
 ;;   |     slot.* = .{};
@@ -35,7 +35,7 @@
 ;;   |     global_registry.rpc_method_count += 1;
 ;;   |     return slot;
 ;;   | }
-;; --- src/telemetry.zig:630 (recordRpc)
+;; --- src/telemetry.zig:634 (recordRpc)
 ;;   | pub fn recordRpc(
 ;;   |     method: []const u8,
 ;;   |     total_ns: u64,

@@ -391,7 +391,7 @@ test "history: snap replies refresh stale roots before penalties and batch verif
         allocator: std.mem.Allocator = t.allocator,
         client: Client,
         host: struct { node: struct { kv: kv_mod.KvBackend } },
-        repivots: std.atomic.Value(u64),
+        repivots: @import("../portable_atomic.zig").Value(u64),
         storage_slots_synced: std.atomic.Value(usize) = .init(0),
     };
     const State = enum { current, stale, missing, unchanged, still_invalid };

@@ -15,6 +15,7 @@
 //! so after a failure the next write retries. A failed fsync is different: writes
 //! are then refused until the store is reopened.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const block = @import("block.zig");
 const block_cache = @import("block_cache.zig");
 const compaction = @import("compaction.zig");
@@ -228,10 +229,10 @@ pub const NativeFlatKv = struct {
     compactor_stop_atomic: std.atomic.Value(bool) = .init(false),
     compactor_needed: bool = false,
     compactor_thread: ?std.Thread = null,
-    prefix_generation: std.atomic.Value(u64) = .init(0),
-    visible_seq: std.atomic.Value(u64) = .init(0),
-    flushed_seq: std.atomic.Value(u64) = .init(0),
-    next_table_id: std.atomic.Value(u64),
+    prefix_generation: portable_atomic.Value(u64) = .init(0),
+    visible_seq: portable_atomic.Value(u64) = .init(0),
+    flushed_seq: portable_atomic.Value(u64) = .init(0),
+    next_table_id: portable_atomic.Value(u64),
     closed: bool = false,
     stats: Stats = .{},
 
@@ -582,6 +583,11 @@ pub const NativeFlatKv = struct {
         try self.checkFlushError();
         if (ops.len == 0) return if (sync) self.syncLog();
         _ = try wal.payloadLen(ops);
+        const previous_seq = self.visible_seq.load(.monotonic);
+        const last_seq = try std.math.add(u64, previous_seq, ops.len);
+        // Replay needs a representable cursor after the last sequence.
+        if (last_seq == std.math.maxInt(u64)) return error.Overflow;
+        const first_seq = previous_seq + 1;
         if (self.memtableBytes() >= self.options.memtable_bytes) {
             if (self.options.background_compaction) {
                 try self.scheduleAsyncFlush();
@@ -589,7 +595,6 @@ pub const NativeFlatKv = struct {
                 try self.maintain();
             }
         }
-        const first_seq = self.visible_seq.load(.monotonic) + 1;
         try self.node_buf.resize(self.allocator, ops.len);
         const nodes = self.node_buf.items;
         // Allocate before logging, so nothing can fail once the batch is in the log.
@@ -604,17 +609,18 @@ pub const NativeFlatKv = struct {
                 offset.* = start;
                 start += count;
             }
-            for (ops, first_seq..) |op, seq| {
+            for (ops, 0..) |op, index| {
+                const seq = first_seq + index;
                 const c = @intFromEnum(op.column);
                 nodes[ends[c]] = try self.columns[c].memory.prepare(op.key, op.value, seq);
                 ends[c] += 1;
             }
         } else {
-            for (nodes, ops, first_seq..) |*node, op, seq| {
+            for (nodes, ops, 0..) |*node, op, index| {
+                const seq = first_seq + index;
                 node.* = try self.columns[@intFromEnum(op.column)].memory.prepare(op.key, op.value, seq);
             }
         }
-        const last_seq = first_seq + ops.len - 1;
         var order = BatchOrder{};
         {
             order.start(&self.columns, nodes, &ends);
@@ -1523,4 +1529,41 @@ test "manifest retry preserves installed compaction output across reopen" {
     defer out.deinit(a);
     try std.testing.expect(try reopened.backend().get(.accounts, "k", &out, a));
     try std.testing.expectEqualStrings("latest", out.items);
+}
+
+test "NativeFlatKv commits full-width sequence numbers on every pointer width" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(path);
+    var store: NativeFlatKv = undefined;
+    try store.init(allocator, path, .{ .cache_bytes = 64 * 1024, .full_sync = false });
+    defer store.deinit();
+
+    const before: u64 = std.math.maxInt(u32);
+    store.visible_seq.store(before, .release);
+    const ops = [_]kv.Op{
+        .{ .column = .accounts, .key = "first", .value = "a" },
+        .{ .column = .accounts, .key = "second", .value = "b" },
+    };
+    try store.commit(&ops, true);
+    try std.testing.expectEqual(before + 2, store.visible_seq.load(.acquire));
+    try std.testing.expectEqual(before + 2, store.activeWal().synced_seq);
+
+    // The batched path buckets ops by column before publishing the sequence.
+    var batched: [memtable.batch_threshold]kv.Op = undefined;
+    for (&batched, 0..) |*op, i| {
+        op.* = ops[i % ops.len];
+        if (i % 2 == 1) op.column = .storage;
+    }
+    try store.commit(&batched, true);
+    try std.testing.expectEqual(before + 2 + batched.len, store.visible_seq.load(.acquire));
+    try std.testing.expectEqual(before + 2 + batched.len, store.activeWal().synced_seq);
+
+    store.visible_seq.store(std.math.maxInt(u64) - 2, .release);
+    const wal_len = store.activeWal().len;
+    try std.testing.expectError(error.Overflow, store.commit(&ops, true));
+    try std.testing.expectEqual(wal_len, store.activeWal().len);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64) - 2), store.visible_seq.load(.acquire));
 }

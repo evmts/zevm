@@ -197,6 +197,7 @@ test {
         _ = @import("metrics_render.zig");
         _ = @import("metrics_memory.zig");
         _ = @import("heap_accounting.zig");
+        _ = @import("portable_atomic.zig");
         _ = @import("process_allocator.zig");
         _ = @import("mcp.zig");
         _ = @import("mcp_catalog.zig");

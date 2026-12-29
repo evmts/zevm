@@ -108,19 +108,23 @@ function exclusion(native, addonPath, engine) {
     open(rpc => {
       rpc('anvil_setBalance', address, '0xcafe');
       rpc('evm_mine');
+    });
+    // On Windows the owner locks the first WAL byte even against a second
+    // handle in this process. Compare the complete log between owner sessions.
+    const before = fs.readFileSync(log);
+    open(rpc => {
       const alias = path.join(config.datadir, '..', 'alias');
       fs.symlinkSync(config.datadir, alias, 'junction');
       const scratch = path.join(config.datadir, 'kv', 'in-progress.sst.tmp');
       fs.writeFileSync(scratch, 'unfinished');
-      const before = fs.readFileSync(log);
       const child = spawnSync(process.execPath, [__filename, addonPath, JSON.stringify({ ...config, datadir: alias })],
         { encoding: 'utf8', timeout: 15000 });
       if (child.error) throw child.error;
       assert.equal(child.status, 0, child.stderr);
       assert.equal(fs.readFileSync(scratch, 'utf8'), 'unfinished');
-      assert.deepEqual(fs.readFileSync(log), before);
       assert.equal(rpc('eth_getBalance', address, 'latest'), '0xcafe');
     });
+    assert.deepEqual(fs.readFileSync(log), before);
     open(rpc => assert.equal(rpc('eth_getBalance', address, 'latest'), '0xcafe'));
   });
 }

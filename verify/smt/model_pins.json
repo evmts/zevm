@@ -63,7 +63,7 @@
   "src/flat/read_cache.zig::remove": "5b3cc2688eab1643",
   "src/fullnode/dao_fork.zig::validateDaoExtraData": "4faa3266c603794d",
   "src/fullnode/premerge.zig::difficultyForkForBlock": "282d27b502d5072c",
-  "src/fullnode/premerge.zig::validateOmmers": "5ba414886b254db3",
+  "src/fullnode/premerge.zig::validateOmmers": "ecc09eb8f55f7074",
   "src/gpu_execute.zig::Row.execute": "4e1be1b098788080",
   "src/gpu_execute.zig::prepare": "fe30c29f650b875a",
   "src/gpu_shadow.zig::LogCheck.advance": "683e0f078b67c55b",

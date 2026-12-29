@@ -23,6 +23,12 @@
 - Recover eight transaction senders at once on x86-64 CPUs with AVX-512 IFMA. Other CPUs and every signature the batch kernel cannot finish use libsecp256k1 as before.
 - Use glibc `malloc` as the default allocator of the `zevm` process on glibc Linux. `ZEVM_ALLOCATOR=smp` restores the previous one. A sustained 2,000-block import with 400,000 accounts used less memory and ran faster.
 
+### Windows addon portability
+
+- Use full-width counters and WAL sequences on 32-bit native builds. Keep parallel EVM execution limited to targets with the full Guillotine backend.
+- Open `flat_lsm` full nodes on 32-bit native builds, which previously failed with `DataDirUnsupportedMode`. Larger `cacheMb` values, including the 2,048 MiB default, are reduced to 512 MiB there and logged as `fullnode_cache_reduced`.
+- Use Winsock for bounded HTTP connections and socket timeouts. Normalize Windows line endings before adapting Guillotine for Zig 0.15.
+
 ## 0.3.0
 
 npm `0.2.0` was built from `cb8fb685` and contains only the changes listed under 0.2.0 below. Every change in this section ships on npm for the first time in `0.3.0`, including the full-node work that earlier revisions of this file listed under 0.2.0.

@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
 const telemetry = @import("../telemetry.zig");
+const portable_atomic = @import("../portable_atomic.zig");
 const otel = @import("../otel.zig");
 const platform_http = @import("../platform/http.zig");
 const native_http = @import("../platform/native/http.zig");
@@ -85,10 +86,10 @@ pub const ShadowDiff = struct {
     /// Shared serialization lock held across ZEVM dispatch + Geth mirroring across
     /// all concurrent HTTP/WS connections and both public & Engine API listeners.
     dispatch_mutex: std.Thread.Mutex = .{},
-    compared_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    matched_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    diverged_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    transport_errors: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    compared_total: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    matched_total: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    diverged_total: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
+    transport_errors: portable_atomic.Value(u64) = portable_atomic.Value(u64).init(0),
     detail_mutex: std.Thread.Mutex = .{},
     last_method_buf: [64]u8 = [_]u8{0} ** 64,
     last_method_len: usize = 0,

@@ -5,6 +5,7 @@
 //! file-backed multi-column LSM (`src/lsm/`); browsers, Cloudflare Workers,
 //! and unit tests plug in `MemKv` or an OPFS/IndexedDB adapter.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 
 /// Isolated key-value column families matching Nethermind FlatDB separation.
 pub const Column = enum(u8) {
@@ -72,7 +73,7 @@ pub const KvBackend = struct {
     /// Optional bounded seek. False proves absence until the next write.
     /// Only even generations are stable. Odd means publication is in progress.
     pub const PrefixProbe = struct {
-        generation: *const std.atomic.Value(u64),
+        generation: *const portable_atomic.Value(u64),
         mayContain: *const fn (*anyopaque, std.mem.Allocator, Column, []const u8) Error!bool,
     };
     prefix_probe: ?PrefixProbe = null,
@@ -181,7 +182,7 @@ pub const MemKv = struct {
     columns: [Column.count]std.ArrayListUnmanaged(OwnedEntry),
     budgets: [Column.count]u64 = [_]u64{0} ** Column.count,
     closed: bool = false,
-    generation: std.atomic.Value(u64) = .init(0),
+    generation: portable_atomic.Value(u64) = .init(0),
 
     const vtable = KvBackend.VTable{
         .get = getVTable,

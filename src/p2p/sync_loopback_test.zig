@@ -2,6 +2,7 @@
 //! between in-process `NodeRuntime`s. Covers multi-peer download, a reorg
 //! onto a longer fork, and Engine-API-triggered ancestor backfill.
 const std = @import("std");
+const portable_atomic = @import("../portable_atomic.zig");
 const primitives = @import("primitives");
 const service_mod = @import("service.zig");
 const enode = @import("enode.zig");
@@ -212,7 +213,7 @@ test "p2p sync loopback: a node on a shorter fork reorgs to the longer peer chai
     try t.expectEqual(@as(usize, 1), svc_a.peerCount());
 }
 
-fn waitCounter(counter: *const std.atomic.Value(u64), want: u64) !void {
+fn waitCounter(counter: *const portable_atomic.Value(u64), want: u64) !void {
     var waited_ms: u64 = 0;
     while (waited_ms < 15_000) : (waited_ms += 10) {
         if (counter.load(.seq_cst) >= want) return;

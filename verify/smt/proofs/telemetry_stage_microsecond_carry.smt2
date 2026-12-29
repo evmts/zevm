@@ -13,7 +13,7 @@
 ;; Method  : assert hypotheses and NOT(claim). Expected `unsat`: no
 ;;           counterexample exists over the full bit-precise input space.
 ;; Modeled Zig source:
-;; --- src/telemetry.zig:100 (addFrom)
+;; --- src/telemetry.zig:101 (addFrom)
 ;;   |     pub fn addFrom(self: *BlockStageProfile, other: BlockStageProfile) void {
 ;;   |         self.tx_count +|= other.tx_count;
 ;;   |         self.gas_used +|= other.gas_used;
@@ -47,7 +47,7 @@
 ;;   |         self.evm_instances_created +|= other.evm_instances_created;
 ;;   |         self.evm_instances_reused +|= other.evm_instances_reused;
 ;;   |     }
-;; --- src/telemetry.zig:573 (recordBlock)
+;; --- src/telemetry.zig:577 (recordBlock)
 ;;   | pub fn recordBlock(profile: BlockStageProfile) void {
 ;;   |     if (!isEnabled()) return;
 ;;   |     {
@@ -65,7 +65,7 @@
 ;;   |         logBlockProfileStderr(profile);
 ;;   |     }
 ;;   | }
-;; --- src/metrics_render.zig:384 (writeTelemetryMetrics)
+;; --- src/metrics_render.zig:385 (writeTelemetryMetrics)
 ;;   | fn writeTelemetryMetrics(w: anytype, t: *const telemetry.PrometheusSnapshot) !void {
 ;;   |     const last_mgas: f64 = if (t.last_block) |b| b.mgasPerSec() else 0.0;
 ;;   |     try w.print(

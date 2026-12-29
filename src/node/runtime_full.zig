@@ -12,7 +12,7 @@ const zevm_build_options = @import("zevm_build_options");
 const log = @import("../log.zig");
 const runtime_mod = @import("runtime.zig");
 
-pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm() and @sizeOf(usize) >= 8;
+pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};
@@ -38,6 +38,17 @@ pub const AttachOptions = struct {
     lsm_cache_bytes_override: ?u64 = null,
     flat_cache_bytes_override: ?usize = null,
 };
+
+const min_cache_mb: u32 = 16;
+/// Caches, memtables, thread stacks and, under Node, V8 share the 2 to 4 GiB
+/// address space of a 32-bit process. The 64-bit default alone can fill it.
+const max_cache_mb_32bit: u32 = 512;
+
+/// The cache budget a process with `pointer_bits`-wide addresses can hold.
+fn effectiveCacheMb(requested: u32, pointer_bits: u16) u32 {
+    const floored = @max(requested, min_cache_mb);
+    return if (pointer_bits < 64) @min(floored, max_cache_mb_32bit) else floored;
+}
 
 /// Keep one validated payload's transaction hashes for the usual newPayload
 /// followed by forkchoice. The block hash commits to the transaction root.
@@ -72,7 +83,7 @@ pub const FullNodeHost = if (enabled) struct {
     exec: *native_exec.NativeExecutor,
     node: fullnode.FullNode,
     staged_hashes: StagedHashes = .{},
-    parallel_pool: parallel_exec.WorkerPool,
+    parallel_pool: if (evm_backend.guillotine_supported) parallel_exec.WorkerPool else void,
     /// Ordinary layer writes move the persisted marker without syncing the
     /// log. Only a successful durable checkpoint advances this height.
     /// Start conservatively after reopen, even if forkchoice survived.
@@ -87,16 +98,20 @@ pub const FullNodeHost = if (enabled) struct {
         const kv_ptr = try allocator.create(lsm.NativeFlatKv);
         errdefer allocator.destroy(kv_ptr);
 
-        const total_cache: u64 = @as(u64, @max(options.cache_mb, 16)) * 1024 * 1024;
+        const cache_mb = effectiveCacheMb(options.cache_mb, @bitSizeOf(usize));
+        if (cache_mb < options.cache_mb) {
+            log.warn(.startup, "fullnode_cache_reduced requested_mb={} used_mb={}", .{ options.cache_mb, cache_mb });
+        }
+        const total_cache: u64 = @as(u64, cache_mb) * 1024 * 1024;
         const lsm_cache = options.lsm_cache_bytes_override orelse (total_cache / 2);
-        const flat_cache: usize = options.flat_cache_bytes_override orelse @intCast(total_cache / 4);
+        const flat_cache: usize = options.flat_cache_bytes_override orelse (std.math.cast(usize, total_cache / 4) orelse return error.InvalidCacheBudget);
 
         const mib: u64 = 1024 * 1024;
-        const lsm_opts: lsm.Options = if (options.lsm_cache_bytes_override == null and options.cache_mb >= 512) .{
+        const lsm_opts: lsm.Options = if (options.lsm_cache_bytes_override == null and cache_mb >= 512) .{
             // Scale LSM geometry for Mainnet-size state (100+ GB) with lock-free
             // background compaction so multi-shard snap sync and live blocks never
             // stall behind L0->L4 table rewrites.
-            .memtable_bytes = if (options.cache_mb >= 2048) 128 * 1024 * 1024 else 64 * 1024 * 1024,
+            .memtable_bytes = if (cache_mb >= 2048) 128 * 1024 * 1024 else 64 * 1024 * 1024,
             .cache_bytes = lsm_cache,
             .level_bytes = .{ 512 * mib, 2048 * mib, 16384 * mib, 65536 * mib, 524288 * mib },
             .table_bytes = .{ 0, 32 * mib, 64 * mib, 128 * mib, 256 * mib },
@@ -122,7 +137,7 @@ pub const FullNodeHost = if (enabled) struct {
             .kv = kv_ptr,
             .exec = exec_ptr,
             .node = node,
-            .parallel_pool = parallel_exec.WorkerPool.init(allocator),
+            .parallel_pool = if (evm_backend.guillotine_supported) parallel_exec.WorkerPool.init(allocator) else {},
         };
         return host;
     }
@@ -133,7 +148,7 @@ pub const FullNodeHost = if (enabled) struct {
                 log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
             };
         }
-        self.parallel_pool.deinit();
+        if (comptime evm_backend.guillotine_supported) self.parallel_pool.deinit();
         self.node.deinit();
         self.exec.deinit();
         self.allocator.destroy(self.exec);
@@ -949,6 +964,21 @@ fn importEra1Directory(rt: *runtime_mod.NodeRuntime, host: *FullNodeHost, dir_pa
             rep.blocks_imported,
             rep.last_block,
         });
+    }
+}
+
+test "cache budget is bounded by the address space of the process" {
+    for ([_][3]u32{
+        // requested, 64-bit, 32-bit
+        .{ 0, 16, 16 },
+        .{ 32, 32, 32 },
+        .{ 512, 512, 512 },
+        .{ 513, 513, 512 },
+        .{ 2048, 2048, 512 },
+        .{ std.math.maxInt(u32), std.math.maxInt(u32), 512 },
+    }) |case| {
+        try std.testing.expectEqual(case[1], effectiveCacheMb(case[0], 64));
+        try std.testing.expectEqual(case[2], effectiveCacheMb(case[0], 32));
     }
 }
 
