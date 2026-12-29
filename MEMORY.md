@@ -11,14 +11,14 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 221 |
-| Audited `(file, scope)` entries | 1747 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4792 |
+| Audited `(file, scope)` entries | 1749 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4795 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 72 / 1747 (4%) |
-| Scopes with `[FUZZ]` evidence | 1077 / 1747 (61%) |
-| Scopes with `[TEST]` evidence | 1747 / 1747 (100%) |
-| Scopes with an `[ARG]` safety argument | 1747 / 1747 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 238 |
+| Scopes with `[FV]` evidence | 72 / 1749 (4%) |
+| Scopes with `[FUZZ]` evidence | 1077 / 1749 (61%) |
+| Scopes with `[TEST]` evidence | 1749 / 1749 (100%) |
+| Scopes with an `[ARG]` safety argument | 1749 / 1749 (100%) |
+| Scopes whose argument a reviewer wrote by hand | 240 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -611,12 +611,14 @@ Block and transaction execution. Per-block and per-transaction work uses caller-
 | `src/genesis_alloc.zig` | `parseHexBytes` | `alloc:2, free:1` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/genesis_alloc_test.zig`, `src/genesis_alloc.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. 1 `errdefer` statement undoes partial work when a later step fails. |
 | `src/genesis_alloc.zig` | `parseHexBytesScratch` | `resize:1` | [FUZZ] `src/fuzz/config_cli_genesis_fuzz_test.zig`; [TEST] `src/genesis_alloc_test.zig`, `src/genesis_alloc.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The result (`![]const u8`) is returned to the caller, which owns and frees it. |
 | `src/guillotine_backend.zig` | `<module>` | `dupe:1, put:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 3 `errdefer` statements undo partial work when a later step fails. 6 `defer` statements release scope-local resources on every exit path. |
+| `src/guillotine_backend.zig` | `HostDatabase.CodeDigest.deinit` | `destroy:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Each HostDatabase owns its digest slots. A slot with storage releases exactly one fixed buffer at database teardown through the allocator used by get. Empty slots own nothing. The owned slice is never exposed to the caller. |
+| `src/guillotine_backend.zig` | `HostDatabase.CodeDigest.get` | `create:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | A slot lazily owns one fixed 24 KiB buffer from the database allocator. The caller bounds the length before entry. Misses copy into that buffer, never retain transaction bytes, and return the computed digest without changing the slot on allocation failure. The database destroys every populated slot at teardown. |
 | `src/guillotine_backend.zig` | `HostDatabase.accountSlots` | `getOrPut:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/guillotine_backend.zig` | `HostDatabase.buildLoadedAccount` | `put:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/guillotine_backend.zig` | `HostDatabase.clearSlots` | `append:1, deinit:2` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/guillotine_backend.zig` | `HostDatabase.clear_account_storage` | `append:1, put:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/guillotine_backend.zig` | `HostDatabase.create_snapshot` | `append:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
-| `src/guillotine_backend.zig` | `HostDatabase.deinit` | `deinit:13` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Release-only scope (13 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
+| `src/guillotine_backend.zig` | `HostDatabase.deinit` | `deinit:14` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Release-only scope (14 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/guillotine_backend.zig` | `HostDatabase.delete_account` | `append:1, put:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/guillotine_backend.zig` | `HostDatabase.get_storage` | `put:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Uses the allocator stored on the owning value at construction, so each release uses the allocator that made the allocation. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/guillotine_backend.zig` | `HostDatabase.init` | `ArenaAllocator:1` | [TEST] `src/guillotine_backend_test.zig`, `src/guillotine_backend.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. |
