@@ -1714,9 +1714,13 @@ fn addSecp256k1Library(
         }))
     else
         b.dupeStrings(&common_flags);
+    // secp256k1_batch.c includes secp256k1.c, because it needs its static functions.
+    const source = voltaire.path("packages/voltaire-zig/lib/libwally-core/src/secp256k1/src");
+    lib.root_module.addIncludePath(source);
+    lib.root_module.addCSourceFile(.{ .file = b.path("src/native/secp256k1_batch.c"), .flags = flags });
     lib.root_module.addCSourceFiles(.{
-        .root = voltaire.path("packages/voltaire-zig/lib/libwally-core/src/secp256k1/src"),
-        .files = &.{ "secp256k1.c", "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
+        .root = source,
+        .files = &.{ "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
         .flags = flags,
     });
     return lib;

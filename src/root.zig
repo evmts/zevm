@@ -91,6 +91,7 @@ else
 pub const post_quantum = @import("post_quantum.zig");
 pub const log = log_mod;
 pub const heap_accounting = @import("heap_accounting.zig");
+pub const process_allocator = @import("process_allocator.zig");
 
 pub fn Node(comptime Extensions: anytype) type {
     return exex.NodeWith(node_runtime.NodeRuntime, Extensions);
@@ -197,6 +198,7 @@ test {
         _ = @import("metrics_memory.zig");
         _ = @import("heap_accounting.zig");
         _ = @import("portable_atomic.zig");
+        _ = @import("process_allocator.zig");
         _ = @import("mcp.zig");
         _ = @import("mcp_catalog.zig");
     }

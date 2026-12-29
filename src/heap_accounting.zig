@@ -12,7 +12,8 @@
 //!
 //! `std.heap.smp_allocator` serves requests up to 32 KiB from power-of-two
 //! size classes that it never returns to the OS, so the counters also track
-//! that "small" share and what it occupies after rounding.
+//! that "small" share and what it occupies after rounding. That figure describes
+//! `ZEVM_ALLOCATOR=smp`. glibc `malloc` does not round to powers of two.
 //!
 //! The counters are process-wide atomics. Accounting is off by default: each
 //! allocation then costs nothing extra.
