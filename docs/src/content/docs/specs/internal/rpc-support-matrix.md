@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: RPC Support Matrix"
+description: "Check which Ethereum JSON-RPC methods and development controls are available in each ZEVM runtime."
 ---
 
 # ZEVM Internal Support: RPC Support Matrix

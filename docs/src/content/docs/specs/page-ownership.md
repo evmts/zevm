@@ -1,5 +1,6 @@
 ---
 title: "Public Docs Page Ownership and Anchors"
+description: "Trace public ZEVM documentation pages to their source specifications and maintainers."
 ---
 
 # Public Docs Page Ownership and Anchors

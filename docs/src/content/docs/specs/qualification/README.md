@@ -1,5 +1,6 @@
 ---
 title: "Release Qualification Assertion Map"
+description: "Map phase-one ZEVM release requirements to the assertions used for qualification."
 ---
 
 # Release Qualification Assertion Map

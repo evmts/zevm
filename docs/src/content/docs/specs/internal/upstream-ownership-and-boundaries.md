@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Upstream Ownership And Boundaries"
+description: "Find where ZEVM integration ends and the upstream Ethereum libraries take responsibility."
 ---
 
 # ZEVM Internal Support: Upstream Ownership And Boundaries

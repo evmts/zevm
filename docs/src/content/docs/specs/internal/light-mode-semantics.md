@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Light Mode Semantics"
+description: "Understand read-only Ethereum queries in ZEVM light mode and how proof verification affects results."
 ---
 
 # ZEVM Internal Support: Light Mode Semantics

@@ -1,5 +1,6 @@
 ---
 title: "Submodule Update Policy"
+description: "Review the pins and checks for updating ZEVM execution specifications, fixtures and verification tools."
 ---
 
 # Submodule Update Policy

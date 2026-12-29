@@ -10,7 +10,7 @@
 
 ## Overview
 
-- [ZEVM](https://zevm.sh/docs/raw/index.md): High-performance Zig Ethereum execution client — Mainnet-capable full node (Guillotine EVM + Nethermind-inspired flat_lsm), trustless light client, and local dev/fork/embedded runtime.
+- [Ethereum execution and light client in Zig](https://zevm.sh/docs/raw/index.md): Run an Ethereum full node, verify state with a light client or embed the same Zig execution engine in a local app.
 
 ## Quickstart
 

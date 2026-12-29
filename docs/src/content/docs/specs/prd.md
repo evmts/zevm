@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Product Requirements"
+description: "Read the ZEVM product requirements for runtime modes, startup, network configuration and release behavior."
 ---
 
 # ZEVM Product Requirements
