@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Trusted Mode Semantics"
+description: "Explore writable state and local development controls in the ZEVM trusted runtime."
 ---
 
 # ZEVM Internal Support: Trusted Mode Semantics

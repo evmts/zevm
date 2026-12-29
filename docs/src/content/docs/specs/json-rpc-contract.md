@@ -1,5 +1,6 @@
 ---
 title: "ZEVM JSON-RPC Contract"
+description: "Look up ZEVM JSON-RPC parameters, result types, method aliases and error responses."
 ---
 
 # ZEVM JSON-RPC Contract

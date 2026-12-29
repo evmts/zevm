@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Documentation Process"
+description: "Learn how ZEVM maintainers specify an interface, implement it and keep the documentation in sync."
 ---
 
 # ZEVM Documentation Process

@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Startup And Configuration"
+description: "Choose a ZEVM runtime and configure the node at startup using the documented options."
 ---
 
 # ZEVM Internal Support: Startup And Configuration

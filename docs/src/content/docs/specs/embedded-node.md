@@ -1,5 +1,6 @@
 ---
 title: "Embedded execution node"
+description: "Create a native ZEVM node, send JSON-RPC requests and release resources through the C interface."
 ---
 
 # Embedded execution node

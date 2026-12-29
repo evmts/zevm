@@ -7,6 +7,15 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "ZEVM",
+      head: [
+        { tag: "meta", attrs: { property: "og:image", content: "https://zevm.sh/docs/social.png" } },
+        { tag: "meta", attrs: { property: "og:image:type", content: "image/png" } },
+        { tag: "meta", attrs: { property: "og:image:width", content: "1200" } },
+        { tag: "meta", attrs: { property: "og:image:height", content: "630" } },
+        { tag: "meta", attrs: { property: "og:image:alt", content: "ZEVM — Ethereum execution in Zig" } },
+        { tag: "meta", attrs: { name: "twitter:image", content: "https://zevm.sh/docs/social.png" } },
+        { tag: "meta", attrs: { name: "twitter:image:alt", content: "ZEVM — Ethereum execution in Zig" } },
+      ],
       favicon: "/favicon.svg",
       logo: {
         src: "./favicon.svg",

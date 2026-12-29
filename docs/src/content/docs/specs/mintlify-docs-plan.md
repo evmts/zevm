@@ -1,5 +1,6 @@
 ---
 title: "Active Plan: Public Docs Maintenance"
+description: "Review the maintenance plan for ZEVM documentation, from navigation to specification coverage."
 ---
 
 # Active Plan: Public Docs Maintenance

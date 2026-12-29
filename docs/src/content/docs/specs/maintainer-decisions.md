@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Maintainer Decisions"
+description: "Follow the history of ZEVM design decisions and the specifications that define current behavior."
 ---
 
 # ZEVM Maintainer Decisions

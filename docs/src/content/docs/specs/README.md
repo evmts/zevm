@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Specs Index"
+description: "Find the ZEVM product requirements and JSON-RPC contract alongside supporting design notes."
 ---
 
 # ZEVM Specs Index

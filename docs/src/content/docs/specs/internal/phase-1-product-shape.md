@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Phase 1 Product Shape"
+description: "Review the initial ZEVM release scope, from source builds to trusted mode and proof-backed reads."
 ---
 
 # ZEVM Internal Support: Phase 1 Product Shape

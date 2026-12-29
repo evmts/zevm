@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Runtime Modes And Boundaries"
+description: "Compare the writable local development chain with the proof-backed light client in ZEVM."
 ---
 
 # ZEVM Internal Support: Runtime Modes And Boundaries

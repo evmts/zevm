@@ -1,5 +1,6 @@
 ---
 title: "Latest-Fork State Tests"
+description: "Run Cancun and Prague state tests against ZEVM and investigate mismatches by fork and test category."
 ---
 
 # Latest-Fork State Tests

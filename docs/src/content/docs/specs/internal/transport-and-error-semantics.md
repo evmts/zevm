@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: Transport And Error Semantics"
+description: "Understand how ZEVM handles transport errors, invalid requests and JSON-RPC method failures."
 ---
 
 # ZEVM Internal Support: Transport And Error Semantics

@@ -1,5 +1,6 @@
 ---
 title: "ZEVM Internal Support: State Fork And Snapshot Semantics"
+description: "Learn how a ZEVM development node forks Ethereum state, records snapshots and restores earlier state."
 ---
 
 # ZEVM Internal Support: State Fork And Snapshot Semantics
