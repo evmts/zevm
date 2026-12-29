@@ -36,6 +36,8 @@ For a persistent node, use `createFullClient({ datadir })`. It defaults to `stor
 
 Use non-negative safe integers for `fork.blockNumber` and `historyRetention`, or equivalent `bigint` values. Use an integer from 16 through 4,294,967,295 for `cacheMb` in MiB. The same bounds apply to `fork_block_number`, `history_retention` and `cache_mb`. Omit the fork height to follow the upstream default of `latest`.
 
+The [option tests](https://github.com/evmts/zevm/blob/main/tools/node_config.test.mjs) check these bounds and which spelling wins. The [package test](https://github.com/evmts/zevm/blob/main/npm/zevm/scripts/full-client-consumer.mjs) packs the SDK and checks the `createFullClient` defaults and overrides.
+
 The loader prefers an explicitly configured `ZEVM_NATIVE_PATH`, then a matching platform package, then the locally built addon. It rejects addons without execution bindings. The existing `LightClient` wrapper remains available independently.
 
 ## Inspect one simulation
