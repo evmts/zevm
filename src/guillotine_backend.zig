@@ -207,9 +207,8 @@ pub const HostDatabase = struct {
     hot_code_gen: u64 = 1,
     hot_code_gens: [256]u64 = .{0} ** 256,
     hot_code: [256]CachedCode = undefined,
-    last_code_ptr: usize = 0,
-    last_code_len: usize = 0,
-    last_code_hash: [32]u8 = ZERO_CODE_HASH,
+    // Each worker owns its entries. Never retain slices into transaction arenas.
+    bytecode_hashes: [128]CodeDigest = @splat(.{}),
     precompile_probed: bool = false,
     precompile_accounts_mask: u32 = 0,
     precompile_p256_account_present: bool = false,
@@ -245,6 +244,7 @@ pub const HostDatabase = struct {
         self.storage.deinit(self.allocator);
         self.transient_storage.deinit(self.allocator);
         self.cleared_storage_addrs.deinit(self.allocator);
+        for (&self.bytecode_hashes) |*entry| entry.deinit(self.allocator);
         self.code_by_hash.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
         self.undo_log.deinit(self.allocator);
@@ -374,8 +374,6 @@ pub const HostDatabase = struct {
         self.bumpStorageEpoch();
         self.bumpSnapshotEpoch();
         self.resetHotCode();
-        self.last_code_ptr = 0;
-        self.last_code_len = 0;
         _ = self.code_arena.reset(.retain_capacity);
     }
 
@@ -403,32 +401,76 @@ pub const HostDatabase = struct {
         return hash;
     }
 
-    /// keccak256 of `code`, which `host.getCode(address)` just returned.
-    /// A `HostAdapter` host serves the hash from `ContractCache.getCodeHash`,
-    /// which hashes each deployed code once and drops the entry whenever the
-    /// code at `address` changes or reverts; other hosts hash every load.
-    fn cachedHostCodeHash(
-        self: *HostDatabase,
-        host: guillotine_mini.HostInterface,
-        address: primitives.Address,
-        code: []const u8,
-    ) [32]u8 {
-        const ptr = @intFromPtr(code.ptr);
-        if (ptr == self.last_code_ptr and code.len == self.last_code_len) return self.last_code_hash;
-        const hash = hostCodeHash(host, address, code);
-        self.last_code_ptr = ptr;
-        self.last_code_len = code.len;
-        self.last_code_hash = hash;
-        return hash;
+    const CodeDigest = struct {
+        storage: ?*[max_code_len]u8 = null,
+        len: usize = 0,
+        digest: [32]u8 = undefined,
+
+        const max_code_len = 24 * 1024;
+
+        fn deinit(self: *CodeDigest, allocator: std.mem.Allocator) void {
+            if (self.storage) |buf| allocator.destroy(buf);
+        }
+
+        fn get(self: *CodeDigest, allocator: std.mem.Allocator, code: []const u8) [32]u8 {
+            std.debug.assert(code.len != 0 and code.len <= max_code_len);
+            if (self.storage) |buf| {
+                if (std.mem.eql(u8, buf[0..self.len], code)) return self.digest;
+            }
+            const digest = primitives.Hash.keccak256(code);
+            // One lazy allocation per slot. Evictions never grow an arena.
+            const buf = self.storage orelse allocator.create([max_code_len]u8) catch return digest;
+            @memcpy(buf[0..code.len], code);
+            self.storage = buf;
+            self.len = code.len;
+            self.digest = digest;
+            return digest;
+        }
+    };
+
+    /// Generic hosts supply bytes without a digest. The index only selects a
+    /// candidate. Reuse requires exact byte equality across calls and reverts.
+    fn cachedHostCodeHash(self: *HostDatabase, code: []const u8) [32]u8 {
+        if (code.len < 128 or code.len > CodeDigest.max_code_len) return primitives.Hash.keccak256(code);
+        const index: usize = @intCast(std.hash.Wyhash.hash(0, code) % self.bytecode_hashes.len);
+        return self.bytecode_hashes[index].get(self.allocator, code);
     }
 
-    fn hostCodeHash(host: guillotine_mini.HostInterface, address: primitives.Address, code: []const u8) [32]u8 {
-        std.debug.assert(code.len > 0);
-        if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
-            const contracts = &adapter.state.journaled_state.contract_cache;
-            if (contracts.getCodeHash(address)) |hash| return hash;
+    test "HostDatabase digest checks every byte across collisions and pointer reuse" {
+        const allocator = std.testing.allocator;
+        var entry = CodeDigest{};
+        defer entry.deinit(allocator);
+        var code = [_]u8{0x55} ** 256;
+        const original = entry.get(allocator, &code);
+        try std.testing.expectEqual(primitives.Hash.keccak256(&code), original);
+        code[100] = 0x56;
+        try std.testing.expectEqual(primitives.Hash.keccak256(&code), entry.get(allocator, &code));
+        try std.testing.expectEqual(primitives.Hash.keccak256(code[0..200]), entry.get(allocator, code[0..200]));
+        code[100] = 0x55;
+        try std.testing.expectEqual(original, entry.get(allocator, &code));
+        var empty = CodeDigest{};
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        try std.testing.expectEqual(primitives.Hash.keccak256(code[0..129]), empty.get(failing.allocator(), code[0..129]));
+        try std.testing.expectEqual(original, entry.get(allocator, &code));
+    }
+
+    test "HostDatabase generic hash cache owns bytes across transaction reset and size boundaries" {
+        const allocator = std.testing.allocator;
+        var sm = try @import("state-manager").StateManager.init(allocator, null);
+        defer sm.deinit();
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        var db = HostDatabase.init(allocator);
+        defer db.deinit();
+        var bytes = [_]u8{0x42} ** (CodeDigest.max_code_len + 1);
+        for ([_]usize{ 0, 127, 128, CodeDigest.max_code_len, CodeDigest.max_code_len + 1 }) |size| {
+            const code = bytes[0..size];
+            const expected = primitives.Hash.keccak256(code);
+            try std.testing.expectEqual(expected, db.cachedHostCodeHash(code));
+            db.resetForTx(adapter.hostInterface(), .OSAKA, null, &.{});
+            try std.testing.expectEqual(expected, db.cachedHostCodeHash(code));
+            bytes[0] ^= 1;
+            try std.testing.expectEqual(primitives.Hash.keccak256(code), db.cachedHostCodeHash(code));
         }
-        return primitives.Hash.keccak256(code);
     }
 
     fn parseDelegationTarget(code: []const u8) ?primitives.Address {
@@ -502,7 +544,7 @@ pub const HostDatabase = struct {
             }
         } else if (host.accountExists(addr)) {
             const code = host.getCode(addr);
-            const known_hash = if (code.len > 0) self.cachedHostCodeHash(host, addr, code) else ZERO_CODE_HASH;
+            const known_hash = if (code.len > 0) self.cachedHostCodeHash(code) else ZERO_CODE_HASH;
             loaded = try self.buildLoadedAccount(address, host.getBalance(addr), host.getNonce(addr), code, known_hash);
         } else if (try self.overrideCodeFor(address)) |hash| {
             if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
