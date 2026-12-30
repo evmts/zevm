@@ -11,14 +11,14 @@ memory operation is added, removed, or changed without updating its row here.
 | Metric | Count |
 | --- | ---: |
 | Production Zig files with memory operations | 221 |
-| Audited `(file, scope)` entries | 1758 |
-| Tracked allocation, growth, mapping, spawn, and free operations | 4825 |
+| Audited `(file, scope)` entries | 1759 |
+| Tracked allocation, growth, mapping, spawn, and free operations | 4826 |
 | FFI boundary symbols (C ABI, WASM ABI, Node-API) | 43 |
-| Scopes with `[FV]` evidence | 72 / 1758 (4%) |
-| Scopes with `[FUZZ]` evidence | 1086 / 1758 (61%) |
-| Scopes with `[TEST]` evidence | 1758 / 1758 (100%) |
-| Scopes with an `[ARG]` safety argument | 1758 / 1758 (100%) |
-| Scopes whose argument a reviewer wrote by hand | 249 |
+| Scopes with `[FV]` evidence | 72 / 1759 (4%) |
+| Scopes with `[FUZZ]` evidence | 1086 / 1759 (61%) |
+| Scopes with `[TEST]` evidence | 1759 / 1759 (100%) |
+| Scopes with an `[ARG]` safety argument | 1759 / 1759 (100%) |
+| Scopes whose argument a reviewer wrote by hand | 250 |
 <!-- MEMORY_AUDIT_SUMMARY_END -->
 
 The counts above are written by `scripts/memory-audit-rows.py` from the scan of
@@ -1116,6 +1116,7 @@ Everything that parses untrusted network bytes. Message decoders bound lengths b
 | `src/node/history_index.zig` | `restoreSlot` | `put:1` | [TEST] `src/node/history_index_test.zig`, `src/node/history_index.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Growth lands in a container owned by the caller or by `self`; a failed growth returns the error and leaves the earlier contents valid. |
 | `src/node/node.zig` | `ConfiguredNode.deinit` | `deinit:2` | [TEST] `src/node/node.zig`; [ARG] | Works through a container or handle that carries its allocator; no allocator is chosen here. Release-only scope (2 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/node.zig` | `ConfiguredNode.init` | `deinit:1` | [TEST] `src/node/node.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. Release-only scope (1 release call): it frees memory its owner acquired earlier and does not read that memory afterwards. 1 `errdefer` statement undoes partial work when a later step fails. |
+| `src/node/parallel_exec.zig` | `JournalMark.putDirty` | `put:1` | [TEST] `src/node/parallel_exec_test.zig`, `src/node/parallel_exec.zig`; [ARG] | Copies addresses by value into the existing block-local dirty set. The committer releases the set on every exit. Failed insertion switches the rest of the block to full validation, so partial coverage cannot be trusted. |
 | `src/node/parallel_exec.zig` | `WorkerPool.deinit` | `deinit:3, free:3` | [TEST] `src/node/parallel_exec_test.zig`, `src/node/parallel_exec.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. Release-only scope (6 release calls): it frees memory its owner acquired earlier and does not read that memory afterwards. |
 | `src/node/parallel_exec.zig` | `WorkerPool.ensureWorkers` | `ArenaAllocator:1, alloc:3, deinit:1, free:3` | [TEST] `src/node/parallel_exec_test.zig`, `src/node/parallel_exec.zig`; [ARG] | Allocations go to an arena that its owner releases as a whole, so no per-object free is needed and an early return cannot leak. 3 `errdefer` statements undo partial work when a later step fails. |
 | `src/node/parallel_exec.zig` | `accessListFromEnvelope` | `alloc:1` | [TEST] `src/node/parallel_exec_test.zig`, `src/node/parallel_exec.zig`; [ARG] | Uses the `std.mem.Allocator` passed by the caller, who keeps it for the paired release. The allocation is stored in, or handed to, an owner that frees it in its `deinit`. |

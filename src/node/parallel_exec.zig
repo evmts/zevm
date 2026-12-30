@@ -677,6 +677,7 @@ fn commitOutcomes(
             continue;
         }
 
+        const journal_mark = if (!all_dirty) JournalMark.capture(sm) else null;
         try flushPendingCoinbase(sm, adapter, cfg.block_ctx.block_coinbase, &pending_coinbase_tip, &coinbase_touched);
         if (cfg.state_root_prep) |prep| {
             streamFallbackHints(prep, &inp, out);
@@ -697,7 +698,13 @@ fn commitOutcomes(
             &next_log_index,
             receipts,
         );
-        all_dirty = true;
+        if (!all_dirty) {
+            if (journal_mark) |mark| {
+                if (!mark.recordDirty(allocator, sm, &dirty_accounts)) all_dirty = true;
+            } else {
+                all_dirty = true;
+            }
+        }
         reexecuted_serial += 1;
     }
 
@@ -717,6 +724,126 @@ const DirtyStorageMap = std.HashMapUnmanaged(
     parallel_state.StorageKeyContext,
     std.hash_map.default_max_load_percentage,
 );
+
+const state_backend_compiled = !zevm_build_options.light_only_wasm and
+    @TypeOf(@as(state_manager.StateManager, undefined).journaled_state.deleted_accounts) != void;
+
+const CacheMark = struct {
+    base: usize,
+    top: usize,
+    len: usize,
+};
+
+/// The attached backend and the outer checkpoint must remain fixed for
+/// the entire commit loop. Do not retire or replace outer checkpoints here.
+/// The surrounding block checkpoint remains live across balanced nested
+/// calls. Nested commits preserve each cache undo entry. Nested reverts
+/// remove their own entries. Capture before flushing the beneficiary so
+/// the dirty set also covers that write. Mark whole addresses for slot
+/// changes because validateOutcome checks dirty_accounts on all read paths.
+/// Fall back to full validation if any mark or insertion fails.
+const JournalMark = struct {
+    depth: usize,
+    account: CacheMark,
+    storage: CacheMark,
+    contract: CacheMark,
+    cleared: CacheMark,
+    deleted: CacheMark,
+
+    fn captureCache(cache: anytype, depth: usize) ?CacheMark {
+        if (cache.checkpoints.items.len != depth) return null;
+        return .{
+            .base = cache.checkpoints.items[0],
+            .top = cache.checkpoints.items[depth - 1],
+            .len = cache.undo_log.items.len,
+        };
+    }
+
+    fn cacheStable(cache: anytype, depth: usize, mark: CacheMark) bool {
+        return cache.checkpoints.items.len == depth and
+            cache.checkpoints.items[0] == mark.base and
+            cache.checkpoints.items[depth - 1] == mark.top and
+            cache.undo_log.items.len >= mark.len;
+    }
+
+    fn putDirty(
+        allocator: std.mem.Allocator,
+        dirty_accounts: *std.AutoHashMapUnmanaged([20]u8, void),
+        last_addr: *?[20]u8,
+        addr: [20]u8,
+    ) bool {
+        if (last_addr.*) |prev| {
+            if (std.mem.eql(u8, &prev, &addr)) return true;
+        }
+        dirty_accounts.put(allocator, addr, {}) catch return false;
+        last_addr.* = addr;
+        return true;
+    }
+
+    fn capture(sm: *const state_manager.StateManager) ?JournalMark {
+        if (comptime !state_backend_compiled) {
+            return null;
+        }
+        if (!sm.hasBackend()) return null;
+        const j = &sm.journaled_state;
+        if (j.fork_backend != null) return null;
+        const depth = j.account_cache.checkpoints.items.len;
+        if (depth == 0) return null;
+        return .{
+            .depth = depth,
+            .account = captureCache(&j.account_cache, depth) orelse return null,
+            .storage = captureCache(&j.storage_cache, depth) orelse return null,
+            .contract = captureCache(&j.contract_cache, depth) orelse return null,
+            .cleared = captureCache(&j.cleared_storage_accounts, depth) orelse return null,
+            .deleted = captureCache(&j.deleted_accounts, depth) orelse return null,
+        };
+    }
+
+    fn recordDirty(
+        self: JournalMark,
+        allocator: std.mem.Allocator,
+        sm: *const state_manager.StateManager,
+        dirty_accounts: *std.AutoHashMapUnmanaged([20]u8, void),
+    ) bool {
+        if (comptime !state_backend_compiled) {
+            return false;
+        }
+        if (!sm.hasBackend()) return false;
+        const j = &sm.journaled_state;
+        if (j.fork_backend != null) return false;
+        if (!cacheStable(&j.account_cache, self.depth, self.account) or
+            !cacheStable(&j.storage_cache, self.depth, self.storage) or
+            !cacheStable(&j.contract_cache, self.depth, self.contract) or
+            !cacheStable(&j.cleared_storage_accounts, self.depth, self.cleared) or
+            !cacheStable(&j.deleted_accounts, self.depth, self.deleted))
+        {
+            return false;
+        }
+
+        var last_addr: ?[20]u8 = null;
+        for (j.account_cache.undo_log.items[self.account.len..]) |*entry| {
+            if (!putDirty(allocator, dirty_accounts, &last_addr, entry.address.bytes)) return false;
+        }
+        for (j.storage_cache.undo_log.items[self.storage.len..]) |*entry| {
+            const addr = switch (entry.*) {
+                .slot => |*s| s.address.bytes,
+                .new_account => |a| a.bytes,
+                .removed_account => |*r| r.address.bytes,
+            };
+            if (!putDirty(allocator, dirty_accounts, &last_addr, addr)) return false;
+        }
+        for (j.contract_cache.undo_log.items[self.contract.len..]) |*entry| {
+            if (!putDirty(allocator, dirty_accounts, &last_addr, entry.address.bytes)) return false;
+        }
+        for (j.cleared_storage_accounts.undo_log.items[self.cleared.len..]) |*entry| {
+            if (!putDirty(allocator, dirty_accounts, &last_addr, entry.address.bytes)) return false;
+        }
+        for (j.deleted_accounts.undo_log.items[self.deleted.len..]) |*entry| {
+            if (!putDirty(allocator, dirty_accounts, &last_addr, entry.address.bytes)) return false;
+        }
+        return true;
+    }
+};
 
 fn streamAcceptedOutcome(
     prep: *block_commit.StateRootPrep,
@@ -1089,4 +1216,306 @@ test "parallel_exec partitions interleaved senders in first-seen order without d
     try std.testing.expectEqual(0, heads[0]);
     for (next[0 .. next.len - 1], 1..) |link, i| try std.testing.expectEqual(i, link.?);
     try std.testing.expect(next[next.len - 1] == null);
+}
+
+test "JournalMark gates on real backend, no fork, and active stable checkpoint" {
+    if (comptime !state_backend_compiled) return error.SkipZigTest;
+    const native_exec = @import("../platform/native/executor.zig");
+    const kv_mod = @import("../platform/kv.zig");
+    const fullnode = @import("../fullnode/root.zig");
+
+    const allocator = std.testing.allocator;
+    var dirty = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dirty.deinit(allocator);
+
+    var sm_mem = try state_manager.StateManager.init(allocator, null);
+    defer sm_mem.deinit();
+    try std.testing.expect(JournalMark.capture(&sm_mem) == null);
+    try sm_mem.checkpoint();
+    try std.testing.expect(JournalMark.capture(&sm_mem) == null);
+    sm_mem.commit();
+
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    const opts = fullnode.Options{ .cache_bytes = 0, .max_unpersisted_layers = 1, .reorg_window = 0 };
+    var node = try fullnode.FullNode.open(allocator, mem.backend(), exec.executor(), opts);
+    defer node.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    node.attachStateManager(&sm, node.head_hash);
+
+    try std.testing.expect(JournalMark.capture(&sm) == null);
+
+    try sm.checkpoint();
+    const base_mark = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+
+    {
+        // Only the presence of a fork matters here. Never query its contents.
+        var fork: @TypeOf(sm.journaled_state.fork_backend.?.*) = undefined;
+        sm.journaled_state.fork_backend = &fork;
+        defer sm.journaled_state.fork_backend = null;
+        try std.testing.expect(JournalMark.capture(&sm) == null);
+        try std.testing.expect(!base_mark.recordDirty(allocator, &sm, &dirty));
+    }
+
+    const extra_mark = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    try sm.checkpoint();
+    try std.testing.expect(!extra_mark.recordDirty(allocator, &sm, &dirty));
+    sm.commit();
+
+    try sm.setBalance(primitives.Address.fromU256(0x101), 5);
+    try sm.checkpoint();
+    const retire_mark = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    sm.journaled_state.retireOldestCheckpoint();
+    try std.testing.expect(!retire_mark.recordDirty(allocator, &sm, &dirty));
+
+    // Restoring the original depth cannot restore the lost log prefix.
+    try sm.checkpoint();
+    try std.testing.expect(!retire_mark.recordDirty(allocator, &sm, &dirty));
+    sm.commit();
+    const pop_mark = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    sm.commit();
+    try std.testing.expect(!pop_mark.recordDirty(allocator, &sm, &dirty));
+}
+
+test "JournalMark tracks storage, code, clear, delete/recreate, nested revert, beneficiary, and clearCaches" {
+    if (comptime !state_backend_compiled) return error.SkipZigTest;
+    const native_exec = @import("../platform/native/executor.zig");
+    const kv_mod = @import("../platform/kv.zig");
+    const fullnode = @import("../fullnode/root.zig");
+    const chain_store = @import("../chainstore/disk_chain_store.zig");
+
+    const allocator = std.testing.allocator;
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    const opts = fullnode.Options{ .cache_bytes = 0, .max_unpersisted_layers = 1, .reorg_window = 0 };
+    var node = try fullnode.FullNode.open(allocator, mem.backend(), exec.executor(), opts);
+    defer node.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    node.attachStateManager(&sm, node.head_hash);
+
+    const acct_bal = primitives.Address.fromU256(0xA01);
+    const acct_slot = primitives.Address.fromU256(0xA02);
+    const acct_code = primitives.Address.fromU256(0xA03);
+    const acct_clear = primitives.Address.fromU256(0xA04);
+    const acct_del = primitives.Address.fromU256(0xA05);
+    const acct_recreate = primitives.Address.fromU256(0xA06);
+    const acct_reverted = primitives.Address.fromU256(0xA07);
+    const acct_untouched = primitives.Address.fromU256(0xA08);
+    const coinbase = primitives.Address.fromU256(0xFEE1);
+    const empty_coinbase = primitives.Address.fromU256(0xFEE2);
+
+    try sm.setBalance(acct_bal, 100);
+    try sm.setBalance(acct_slot, 1);
+    try sm.setCode(acct_slot, &.{0x00});
+    try sm.setStorage(acct_slot, 1, 11);
+    try sm.setStorage(acct_slot, 2, 22);
+    try sm.setBalance(acct_code, 1);
+    try sm.setCode(acct_code, &.{ 0x60, 0x01, 0x00 });
+    try sm.setBalance(acct_clear, 1);
+    try sm.setCode(acct_clear, &.{0x00});
+    try sm.setStorage(acct_clear, 5, 55);
+    try sm.setBalance(acct_del, 50);
+    try sm.setCode(acct_del, &.{0x00});
+    try sm.setStorage(acct_del, 9, 99);
+    try sm.setBalance(acct_recreate, 60);
+    try sm.setCode(acct_recreate, &.{0x00});
+    try sm.setStorage(acct_recreate, 3, 33);
+    try sm.setBalance(acct_reverted, 70);
+    try sm.setStorage(acct_reverted, 4, 44);
+    try sm.setBalance(acct_untouched, 80);
+    try sm.setStorage(acct_untouched, 6, 66);
+    try sm.setBalance(coinbase, 10);
+
+    const genesis_hash = [_]u8{0x11} ** 32;
+    const bundle = chain_store.BlockBundle{
+        .number = 0,
+        .hash = genesis_hash,
+        .header_rlp = &.{},
+        .body_rlp = null,
+        .receipts_bytes = null,
+        .canonical = true,
+    };
+    _ = try node.commitBlock(&sm, .{
+        .block_number = 0,
+        .block_hash = genesis_hash,
+        .parent_hash = node.head_hash,
+        .prune_empty = true,
+    }, bundle, false);
+    try node.flat.flushTo(genesis_hash, false);
+
+    const base = try parallel_state.BaseSnapshot.init(&sm, &node.flat, genesis_hash);
+    var mv = parallel_state.MVMemory.init(allocator);
+    defer mv.deinit();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var scratch = std.ArrayList(u8){};
+    defer scratch.deinit(allocator);
+    var spec = parallel_state.SpeculativeHost{
+        .arena = arena.allocator(),
+        .scratch_alloc = allocator,
+        .base = &base,
+        .mv = &mv,
+        .tx_idx = 0,
+        .coinbase = coinbase.bytes,
+        .scratch = &scratch,
+    };
+    const read_addrs = [_]primitives.Address{
+        acct_code,
+        acct_del,
+        acct_recreate,
+        acct_reverted,
+        acct_untouched,
+        coinbase,
+    };
+    for (read_addrs) |a| _ = try spec.loadAccount(a);
+    try std.testing.expectEqual(read_addrs.len, spec.read_accounts.items.len);
+
+    try sm.checkpoint();
+    defer sm.commit();
+
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    var dirty = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dirty.deinit(allocator);
+    var dirty_storage = DirtyStorageMap.empty;
+    defer dirty_storage.deinit(allocator);
+    var dirty_storage_addrs = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dirty_storage_addrs.deinit(allocator);
+
+    const m1 = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    try sm.setStorage(acct_slot, 1, 111);
+    try sm.checkpoint();
+    try sm.setBalance(acct_bal, 200);
+    try sm.checkpoint();
+    try sm.setBalance(acct_reverted, 999);
+    try sm.setStorage(acct_reverted, 4, 444);
+    try sm.setCode(acct_reverted, &.{0xfe});
+    try sm.markStorageCleared(acct_reverted);
+    try sm.deleteAccount(acct_reverted);
+    sm.revert();
+    sm.commit();
+    try std.testing.expect(m1.recordDirty(allocator, &sm, &dirty));
+    try std.testing.expect(dirty.contains(acct_slot.bytes));
+    try std.testing.expect(dirty.contains(acct_bal.bytes));
+    try std.testing.expect(!dirty.contains(acct_reverted.bytes));
+    try std.testing.expect(!dirty.contains(acct_untouched.bytes));
+
+    const m2 = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    try sm.setCode(acct_code, &.{ 0x60, 0x02, 0x00 });
+    try sm.markStorageCleared(acct_clear);
+    try sm.deleteAccount(acct_del);
+    try sm.deleteAccount(acct_recreate);
+    try sm.setBalance(acct_recreate, 123);
+    try sm.setCode(acct_recreate, &.{0x5b});
+    try sm.setStorage(acct_recreate, 3, 333);
+    try std.testing.expect(m2.recordDirty(allocator, &sm, &dirty));
+    try std.testing.expect(dirty.contains(acct_code.bytes));
+    try std.testing.expect(dirty.contains(acct_clear.bytes));
+    try std.testing.expect(dirty.contains(acct_del.bytes));
+    try std.testing.expect(dirty.contains(acct_recreate.bytes));
+
+    const m3 = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    var pending_tip: u256 = 500;
+    var coinbase_touched = true;
+    try flushPendingCoinbase(&sm, &adapter, coinbase, &pending_tip, &coinbase_touched);
+    try std.testing.expect(m3.recordDirty(allocator, &sm, &dirty));
+    try std.testing.expect(dirty.contains(coinbase.bytes));
+
+    try sm.setBalance(empty_coinbase, 0);
+    const m3b = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    var zero_tip: u256 = 0;
+    var empty_touched = true;
+    try flushPendingCoinbase(&sm, &adapter, empty_coinbase, &zero_tip, &empty_touched);
+    try std.testing.expect(m3b.recordDirty(allocator, &sm, &dirty));
+    try std.testing.expect(dirty.contains(empty_coinbase.bytes));
+
+    // Serial writes, wipes and tombstones must invalidate earlier slot reads.
+    const slots = [_]parallel_state.StorageRead{
+        .{ .address = acct_slot.bytes, .slot = 1, .value = 11, .from_base = true },
+        .{ .address = acct_clear.bytes, .slot = 5, .value = 55, .from_base = true },
+        .{ .address = acct_del.bytes, .slot = 9, .value = 99, .from_base = true },
+        .{ .address = acct_recreate.bytes, .slot = 3, .value = 33, .from_base = true },
+    };
+    for (slots) |r| {
+        const out = TxOutcome{ .read_storage = &.{r} };
+        try std.testing.expect(!try validateOutcome(&sm, &adapter, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
+    }
+    for ([_]primitives.Address{ acct_clear, acct_del }) |a| {
+        const out = TxOutcome{ .read_has_storage = &.{.{ .address = a.bytes, .has_storage = true, .from_base = true }} };
+        try std.testing.expect(!try validateOutcome(&sm, &adapter, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
+    }
+    const expected_valid = [_]bool{ false, false, false, true, true, false };
+    for (expected_valid, 0..) |want, idx| {
+        const out = TxOutcome{ .read_accounts = spec.read_accounts.items[idx .. idx + 1] };
+        try std.testing.expectEqual(
+            want,
+            try validateOutcome(&sm, &adapter, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs),
+        );
+    }
+    try std.testing.expect(!sm.journaled_state.read_account_cache.contains(acct_untouched));
+
+    dirty.clearRetainingCapacity();
+    const m4 = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    sm.clearCaches();
+    try std.testing.expect(m4.recordDirty(allocator, &sm, &dirty));
+    for ([_]primitives.Address{
+        acct_bal,
+        acct_slot,
+        acct_code,
+        acct_clear,
+        acct_del,
+        acct_recreate,
+        coinbase,
+        empty_coinbase,
+    }) |a| {
+        try std.testing.expect(dirty.contains(a.bytes));
+    }
+    try std.testing.expect(!dirty.contains(acct_untouched.bytes));
+}
+
+test "JournalMark recordDirty fails closed on allocation failure without leaking" {
+    if (comptime !state_backend_compiled) return error.SkipZigTest;
+    const native_exec = @import("../platform/native/executor.zig");
+    const kv_mod = @import("../platform/kv.zig");
+    const fullnode = @import("../fullnode/root.zig");
+
+    const allocator = std.testing.allocator;
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    const opts = fullnode.Options{ .cache_bytes = 0, .max_unpersisted_layers = 1, .reorg_window = 0 };
+    var node = try fullnode.FullNode.open(allocator, mem.backend(), exec.executor(), opts);
+    defer node.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    node.attachStateManager(&sm, node.head_hash);
+
+    try sm.checkpoint();
+    defer sm.commit();
+    const mark = JournalMark.capture(&sm) orelse return error.TestUnexpectedResult;
+    for (0..20) |i| {
+        const a = primitives.Address.fromU256(0xB00 + i);
+        try sm.setBalance(a, i + 1);
+        try sm.setStorage(a, i, i + 10);
+        try sm.setCode(a, &.{0x00});
+    }
+
+    var fail_first = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var dirty0 = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dirty0.deinit(fail_first.allocator());
+    try std.testing.expect(!mark.recordDirty(fail_first.allocator(), &sm, &dirty0));
+
+    var fail_grow = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 1 });
+    var dirty1 = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dirty1.deinit(fail_grow.allocator());
+    try std.testing.expect(!mark.recordDirty(fail_grow.allocator(), &sm, &dirty1));
 }
