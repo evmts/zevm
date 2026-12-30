@@ -191,9 +191,25 @@ pub const HostDatabase = struct {
         writable: bool = true,
     };
 
+    pub const LoadedAccount = struct {
+        balance: u256,
+        nonce: u64,
+        code: []const u8,
+        /// Cryptographically verified `keccak256(code)` proven against `code`
+        /// by the loader, or `null` when empty or unverified.
+        verified_code_hash: ?[32]u8 = null,
+    };
+
+    pub const AccountLoader = struct {
+        host_ptr: *anyopaque,
+        vtable: *const guillotine_mini.HostInterface.VTable,
+        load: *const fn (host_ptr: *anyopaque, address: [20]u8) Error!?LoadedAccount,
+    };
+
     allocator: std.mem.Allocator,
     code_arena: std.heap.ArenaAllocator,
     host: ?guillotine_mini.HostInterface = null,
+    account_loader: ?AccountLoader = null,
     hardfork: primitives.Hardfork = .OSAKA,
     top_level_code_override: ?TopLevelCodeOverride = null,
     synthetic_zero_nonce_sender: ?[20]u8 = null,
@@ -340,6 +356,12 @@ pub const HostDatabase = struct {
         self.precompile_probed = true;
     }
 
+    inline fn matchingAccountLoader(self: *const HostDatabase, host: guillotine_mini.HostInterface) ?AccountLoader {
+        const loader = self.account_loader orelse return null;
+        if (loader.host_ptr == host.ptr and loader.vtable == host.vtable) return loader;
+        return null;
+    }
+
     pub fn resetForTx(
         self: *HostDatabase,
         host: guillotine_mini.HostInterface,
@@ -348,6 +370,11 @@ pub const HostDatabase = struct {
         code: []const u8,
     ) void {
         self.host = host;
+        if (self.account_loader) |loader| {
+            if (loader.host_ptr != host.ptr or loader.vtable != host.vtable) {
+                self.account_loader = null;
+            }
+        }
         self.hardfork = hardfork;
         self.synthetic_zero_nonce_sender = null;
         self.oom_occurred = false;
@@ -485,7 +512,7 @@ pub const HostDatabase = struct {
         balance: u256,
         nonce: u64,
         code: []const u8,
-        known_code_hash: [32]u8,
+        known_code_hash: ?[32]u8,
     ) Error!guillotine.Account {
         var code_hash = ZERO_CODE_HASH;
         var delegated_address: ?primitives.Address = null;
@@ -494,10 +521,10 @@ pub const HostDatabase = struct {
                 if (parseDelegationTarget(code)) |target| delegated_address = target;
             }
             if (delegated_address == null) {
-                code_hash = if (!isEmptyCodeHash(known_code_hash))
-                    known_code_hash
+                code_hash = if (known_code_hash) |kh|
+                    if (!isEmptyCodeHash(kh)) kh else self.cachedHostCodeHash(code)
                 else
-                    primitives.Hash.keccak256(code);
+                    self.cachedHostCodeHash(code);
                 self.code_by_hash.put(self.allocator, code_hash, code) catch return self.noteOom();
                 self.rememberCode(address, code_hash, code);
             }
@@ -542,10 +569,23 @@ pub const HostDatabase = struct {
                 if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
                 loaded = .{ .balance = 0, .nonce = 0, .code_hash = hash, .storage_root = ZERO_CODE_HASH };
             }
+        } else if (self.matchingAccountLoader(host)) |loader| {
+            const maybe_acc = loader.load(loader.host_ptr, address) catch |err| {
+                if (err == Error.OutOfMemory) return self.noteOom();
+                if (self.failure == null) self.failure = err;
+                return err;
+            };
+            if (maybe_acc) |acc| {
+                loaded = try self.buildLoadedAccount(address, acc.balance, acc.nonce, acc.code, acc.verified_code_hash);
+            } else if (try self.overrideCodeFor(address)) |hash| {
+                if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
+                loaded = .{ .balance = 0, .nonce = 0, .code_hash = hash, .storage_root = ZERO_CODE_HASH };
+            }
         } else if (host.accountExists(addr)) {
             const code = host.getCode(addr);
-            const known_hash = if (code.len > 0) self.cachedHostCodeHash(code) else ZERO_CODE_HASH;
-            loaded = try self.buildLoadedAccount(address, host.getBalance(addr), host.getNonce(addr), code, known_hash);
+            const balance = host.getBalance(addr);
+            const nonce = host.getNonce(addr);
+            loaded = try self.buildLoadedAccount(address, balance, nonce, code, null);
         } else if (try self.overrideCodeFor(address)) |hash| {
             if (self.top_level_code_override) |ovr| self.rememberCode(address, hash, ovr.code);
             loaded = .{ .balance = 0, .nonce = 0, .code_hash = hash, .storage_root = ZERO_CODE_HASH };
@@ -1305,6 +1345,19 @@ pub const ReusableEvm = struct {
         };
     }
 
+    /// Execute `request` with a host-matched bundled account loader, clearing
+    /// the attachment unconditionally before returning.
+    pub fn executeWithAccountLoader(
+        self: *ReusableEvm,
+        result_allocator: std.mem.Allocator,
+        request: evm_backend.ExecutionRequest,
+        loader: HostDatabase.AccountLoader,
+    ) evm_backend.ExecuteError!evm_backend.ExecutionResult {
+        self.db.account_loader = loader;
+        defer self.db.account_loader = null;
+        return self.execute(result_allocator, request);
+    }
+
     fn getOrCreateInstance(
         self: *ReusableEvm,
         comptime fork: CanonicalFork,
@@ -2008,4 +2061,275 @@ test "guillotine differential: SSTORE refund, LOG1, REVERT, BLOCKHASH, BLOBHASH,
         try std.testing.expectEqual(@as(usize, 1), hook.called);
         try std.testing.expectEqualSlices(u8, &.{ 0xca, 0xfe }, r.output);
     }
+}
+
+test "HostDatabase AccountLoader uses verified hash, preserves overrides, Prague delegation, generic hosts, and OOM" {
+    const allocator = std.testing.allocator;
+
+    const MockHost = struct {
+        exists_calls: usize = 0,
+        code_calls: usize = 0,
+        balance_calls: usize = 0,
+        nonce_calls: usize = 0,
+        loader_calls: usize = 0,
+        target_addr: [20]u8,
+        target_account: ?HostDatabase.LoadedAccount = null,
+        caller_addr: [20]u8 = [_]u8{0} ** 20,
+        caller_balance: u256 = 0,
+        fail_oom: bool = false,
+        fail_read: bool = false,
+
+        const vtable = guillotine_mini.HostInterface.VTable{
+            .getBalance = getBalance,
+            .setBalance = setBalance,
+            .getCode = getCode,
+            .setCode = setCode,
+            .getStorage = getStorage,
+            .setStorage = setStorage,
+            .getNonce = getNonce,
+            .setNonce = setNonce,
+            .accountExists = accountExists,
+            .accountHasStorage = accountHasStorage,
+            .deleteAccount = deleteAccount,
+        };
+
+        fn hostInterface(self: *@This()) guillotine_mini.HostInterface {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        fn accountLoader(self: *@This()) HostDatabase.AccountLoader {
+            const iface = self.hostInterface();
+            return .{
+                .host_ptr = iface.ptr,
+                .vtable = iface.vtable,
+                .load = loadAccount,
+            };
+        }
+
+        fn loadAccount(host_ptr: *anyopaque, address: [20]u8) HostDatabase.Error!?HostDatabase.LoadedAccount {
+            const self: *@This() = @ptrCast(@alignCast(host_ptr));
+            self.loader_calls += 1;
+            if (self.fail_read) return HostDatabase.Error.AccountNotFound;
+            if (self.fail_oom) return HostDatabase.Error.OutOfMemory;
+            if (std.mem.eql(u8, &address, &self.target_addr)) return self.target_account;
+            if (self.caller_balance > 0 and std.mem.eql(u8, &address, &self.caller_addr)) {
+                return .{ .balance = self.caller_balance, .nonce = 0, .code = &.{}, .verified_code_hash = null };
+            }
+            return null;
+        }
+
+        fn getBalance(ptr: *anyopaque, addr: primitives.Address) u256 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.balance_calls += 1;
+            if (std.mem.eql(u8, &addr.bytes, &self.target_addr)) {
+                if (self.target_account) |acc| return acc.balance;
+            }
+            if (std.mem.eql(u8, &addr.bytes, &self.caller_addr)) return self.caller_balance;
+            return 0;
+        }
+
+        fn setBalance(_: *anyopaque, _: primitives.Address, _: u256) void {}
+
+        fn getCode(ptr: *anyopaque, addr: primitives.Address) []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.code_calls += 1;
+            if (std.mem.eql(u8, &addr.bytes, &self.target_addr)) {
+                if (self.target_account) |acc| return acc.code;
+            }
+            return &.{};
+        }
+
+        fn setCode(_: *anyopaque, _: primitives.Address, _: []const u8) void {}
+
+        fn getStorage(_: *anyopaque, _: primitives.Address, _: u256) u256 {
+            return 0;
+        }
+
+        fn setStorage(_: *anyopaque, _: primitives.Address, _: u256, _: u256) void {}
+
+        fn getNonce(ptr: *anyopaque, addr: primitives.Address) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.nonce_calls += 1;
+            if (std.mem.eql(u8, &addr.bytes, &self.target_addr)) {
+                if (self.target_account) |acc| return acc.nonce;
+            }
+            return 0;
+        }
+
+        fn setNonce(_: *anyopaque, _: primitives.Address, _: u64) void {}
+
+        fn accountExists(ptr: *anyopaque, addr: primitives.Address) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.exists_calls += 1;
+            if (std.mem.eql(u8, &addr.bytes, &self.target_addr)) return self.target_account != null;
+            if (std.mem.eql(u8, &addr.bytes, &self.caller_addr)) return self.caller_balance > 0;
+            return false;
+        }
+
+        fn accountHasStorage(_: *anyopaque, _: primitives.Address) bool {
+            return false;
+        }
+
+        fn deleteAccount(_: *anyopaque, _: primitives.Address) void {}
+    };
+
+    const caller = primitives.Address.fromU256(0x101);
+    const target = primitives.Address.fromU256(0x202);
+    const delegate = primitives.Address.fromU256(0x303);
+    // CALLER BALANCE, PUSH2 0x0303 BALANCE, ADD, then return the word.
+    // Both account reads affect the result even with zero call value.
+    const code = [_]u8{ 0x33, 0x31, 0x61, 0x03, 0x03, 0x31, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+    const code_hash = primitives.Hash.keccak256(&code);
+    const override_code = [_]u8{ 0x60, 0x01, 0x00 };
+    const override_hash = primitives.Hash.keccak256(&override_code);
+    var delegation: [23]u8 = undefined;
+    delegation[0] = 0xef;
+    delegation[1] = 0x01;
+    delegation[2] = 0x00;
+    @memcpy(delegation[3..23], &delegate.bytes);
+    const delegation_hash = primitives.Hash.keccak256(&delegation);
+
+    var host_a = MockHost{
+        .target_addr = target.bytes,
+        .caller_addr = caller.bytes,
+        .caller_balance = 1_000_000,
+        .target_account = .{ .balance = 55, .nonce = 4, .code = &code, .verified_code_hash = code_hash },
+    };
+    var host_b = MockHost{
+        .target_addr = target.bytes,
+        .target_account = .{ .balance = 99, .nonce = 7, .code = &code, .verified_code_hash = null },
+    };
+
+    var db = HostDatabase.init(allocator);
+    defer db.deinit();
+
+    // 1. Bundled verified load avoids generic vtable calls and caches per tx.
+    db.account_loader = host_a.accountLoader();
+    db.resetForTx(host_a.hostInterface(), .OSAKA, null, &.{});
+    const loaded = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(@as(u256, 55), loaded.balance);
+    try std.testing.expectEqual(@as(u64, 4), loaded.nonce);
+    try std.testing.expectEqual(code_hash, loaded.code_hash);
+    try std.testing.expectEqualSlices(u8, &code, try db.get_code(code_hash));
+    try std.testing.expect(db.cachedCode(target.bytes) != null);
+    try std.testing.expectEqual(@as(usize, 1), host_a.loader_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.exists_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.code_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.balance_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.nonce_calls);
+    _ = try db.get_account(target.bytes);
+    try std.testing.expectEqual(@as(usize, 1), host_a.loader_calls);
+
+    // 2. Unverified bundled load (`verified_code_hash == null`) hashes bytes.
+    host_a.target_account = .{ .balance = 11, .nonce = 2, .code = &code, .verified_code_hash = null };
+    db.resetForTx(host_a.hostInterface(), .OSAKA, null, &.{});
+    const unverified = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(code_hash, unverified.code_hash);
+
+    // 3. Top-level code override applies on absent and zero-code accounts.
+    host_a.target_account = null;
+    db.resetForTx(host_a.hostInterface(), .OSAKA, target, &override_code);
+    const ovr_absent = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(@as(u256, 0), ovr_absent.balance);
+    try std.testing.expectEqual(override_hash, ovr_absent.code_hash);
+    try std.testing.expectEqualSlices(u8, &override_code, try db.get_code(override_hash));
+
+    host_a.target_account = .{ .balance = 77, .nonce = 3, .code = &.{}, .verified_code_hash = null };
+    db.resetForTx(host_a.hostInterface(), .OSAKA, target, &override_code);
+    const ovr_existing = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(@as(u256, 77), ovr_existing.balance);
+    try std.testing.expectEqual(@as(u64, 3), ovr_existing.nonce);
+    try std.testing.expectEqual(override_hash, ovr_existing.code_hash);
+
+    // 4. Prague delegation sets delegated_address and ZERO_CODE_HASH; Cancun keeps code_hash.
+    host_a.target_account = .{ .balance = 5, .nonce = 1, .code = &delegation, .verified_code_hash = delegation_hash };
+    db.resetForTx(host_a.hostInterface(), .PRAGUE, null, &.{});
+    const prague_acc = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(@as(?primitives.Address, delegate), prague_acc.delegated_address);
+    try std.testing.expectEqual(ZERO_CODE_HASH, prague_acc.code_hash);
+    try std.testing.expect(db.cachedCode(target.bytes) == null);
+
+    db.resetForTx(host_a.hostInterface(), .CANCUN, null, &.{});
+    const cancun_acc = (try db.get_account(target.bytes)).?;
+    try std.testing.expect(cancun_acc.delegated_address == null);
+    try std.testing.expectEqual(delegation_hash, cancun_acc.code_hash);
+
+    // 5. Mismatched host clears AccountLoader and falls back to generic vtable.
+    db.account_loader = host_a.accountLoader();
+    db.resetForTx(host_b.hostInterface(), .OSAKA, null, &.{});
+    try std.testing.expect(db.account_loader == null);
+    const generic_acc = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(@as(u256, 99), generic_acc.balance);
+    try std.testing.expectEqual(@as(u64, 7), generic_acc.nonce);
+    try std.testing.expectEqual(code_hash, generic_acc.code_hash);
+    try std.testing.expectEqual(@as(usize, 1), host_b.exists_calls);
+    try std.testing.expectEqual(@as(usize, 1), host_b.code_calls);
+    try std.testing.expectEqual(@as(usize, 1), host_b.balance_calls);
+    try std.testing.expectEqual(@as(usize, 1), host_b.nonce_calls);
+
+    // Generic host Prague delegation also works cleanly.
+    host_b.target_account = .{ .balance = 1, .nonce = 0, .code = &delegation, .verified_code_hash = null };
+    db.resetForTx(host_b.hostInterface(), .PRAGUE, null, &.{});
+    const generic_prague = (try db.get_account(target.bytes)).?;
+    try std.testing.expectEqual(@as(?primitives.Address, delegate), generic_prague.delegated_address);
+    try std.testing.expectEqual(ZERO_CODE_HASH, generic_prague.code_hash);
+
+    // 6. Loader OOM propagates and marks db.oom_occurred.
+    host_a.fail_read = true;
+    db.account_loader = host_a.accountLoader();
+    db.resetForTx(host_a.hostInterface(), .OSAKA, null, &.{});
+    try std.testing.expectError(HostDatabase.Error.AccountNotFound, db.get_account(target.bytes));
+    try std.testing.expectEqual(@as(HostDatabase.Error, error.AccountNotFound), db.failure orelse return error.TestUnexpectedResult);
+    host_a.fail_read = false;
+    host_a.fail_oom = true;
+    db.account_loader = host_a.accountLoader();
+    db.resetForTx(host_a.hostInterface(), .OSAKA, null, &.{});
+    try std.testing.expectError(HostDatabase.Error.OutOfMemory, db.get_account(target.bytes));
+    try std.testing.expect(db.oom_occurred);
+
+    // 7. ReusableEvm.executeWithAccountLoader uses loader and detaches on exit.
+    host_a.fail_oom = false;
+    host_a.exists_calls = 0;
+    host_a.code_calls = 0;
+    host_a.balance_calls = 0;
+    host_a.nonce_calls = 0;
+    host_a.loader_calls = 0;
+    host_a.caller_balance = 0x2a;
+    host_a.target_account = .{ .balance = 0, .nonce = 1, .code = &code, .verified_code_hash = code_hash };
+
+    var reusable = ReusableEvm.init(allocator);
+    defer reusable.deinit();
+    var res = try reusable.executeWithAccountLoader(allocator, .{
+        .host = host_a.hostInterface(),
+        .hardfork = .OSAKA,
+        .block_context = .{
+            .chain_id = 1,
+            .block_number = 10,
+            .block_timestamp = 1_760_000_000,
+            .block_difficulty = 0,
+            .block_prevrandao = 0x11,
+            .block_coinbase = primitives.Address.fromU256(0x404),
+            .block_gas_limit = 30_000_000,
+            .block_base_fee = 1,
+            .blob_base_fee = 1,
+            .block_hashes = &.{},
+        },
+        .caller = caller,
+        .to = target,
+        .value = 0,
+        .input = &.{},
+        .gas = 100_000,
+        .gas_price = 1,
+        .code = &code,
+    }, host_a.accountLoader());
+    defer res.deinit(allocator);
+    try std.testing.expect(res.success);
+    try std.testing.expectEqual(@as(usize, 32), res.output.len);
+    try std.testing.expectEqual(@as(u256, 0x2a), std.mem.readInt(u256, res.output[0..32], .big));
+    try std.testing.expect(host_a.loader_calls >= 2);
+    try std.testing.expectEqual(@as(usize, 0), host_a.exists_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.code_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.balance_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_a.nonce_calls);
+    try std.testing.expect(reusable.db.account_loader == null);
 }

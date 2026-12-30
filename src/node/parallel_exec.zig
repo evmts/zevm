@@ -43,12 +43,14 @@ pub const WorkerPool = struct {
     evms: []guillotine_backend.ReusableEvm = &.{},
     arenas: []std.heap.ArenaAllocator = &.{},
     scratches: []std.ArrayList(u8) = &.{},
+    code_cache: ?*parallel_state.VerifiedCodeCache = null,
+    base_cache: ?*parallel_state.BaseCache = null,
 
     pub fn init(allocator: std.mem.Allocator) WorkerPool {
         return .{ .allocator = allocator };
     }
 
-    pub fn deinit(self: *WorkerPool) void {
+    fn deinitWorkers(self: *WorkerPool) void {
         const alloc = workerAlloc(self.allocator);
         for (self.evms) |*evm| evm.deinit();
         for (self.arenas) |*arena| arena.deinit();
@@ -61,11 +63,36 @@ pub const WorkerPool = struct {
         self.scratches = &.{};
     }
 
+    pub fn deinit(self: *WorkerPool) void {
+        const alloc = workerAlloc(self.allocator);
+        self.deinitWorkers();
+        if (self.base_cache) |bc| {
+            bc.deinit();
+            alloc.destroy(bc);
+            self.base_cache = null;
+        }
+        if (self.code_cache) |cc| {
+            cc.deinit();
+            alloc.destroy(cc);
+            self.code_cache = null;
+        }
+    }
+
     pub fn ensureWorkers(self: *WorkerPool, count: usize) !void {
         const capped = @min(count, max_workers);
-        if (self.evms.len >= capped) return;
-        self.deinit();
         const alloc = workerAlloc(self.allocator);
+        if (self.code_cache == null) {
+            const cc = try alloc.create(parallel_state.VerifiedCodeCache);
+            cc.* = parallel_state.VerifiedCodeCache.init(alloc);
+            self.code_cache = cc;
+        }
+        if (self.base_cache == null) {
+            const bc = try alloc.create(parallel_state.BaseCache);
+            bc.* = parallel_state.BaseCache.init(alloc);
+            self.base_cache = bc;
+        }
+        if (self.evms.len >= capped) return;
+        self.deinitWorkers();
         const evms = try alloc.alloc(guillotine_backend.ReusableEvm, capped);
         errdefer alloc.free(evms);
         const arenas = try alloc.alloc(std.heap.ArenaAllocator, capped);
@@ -307,12 +334,21 @@ pub fn executeBlockParallel(
     const unique_senders = try buildSenderChains(allocator, inputs, heads, next);
     if (unique_senders < 2) return null;
 
-    const base = try parallel_state.BaseSnapshot.init(sm, flat, cfg.parent_hash);
+    var base = try parallel_state.BaseSnapshot.init(sm, flat, cfg.parent_hash);
     const workers = @min(@min(max_workers, @as(usize, @intCast(exec.parallelism()))), unique_senders);
     if (workers <= 1) return null;
 
     try pool.ensureWorkers(workers);
-    defer pool.resetArenas(workers);
+    const code_cache = pool.code_cache.?;
+    const base_cache = pool.base_cache.?;
+    base_cache.reset();
+    base.code_cache = code_cache;
+    base.base_cache = base_cache;
+    defer {
+        base_cache.reset();
+        code_cache.maybeRotate();
+        pool.resetArenas(workers);
+    }
 
     var mv = parallel_state.MVMemory.init(workerAlloc(allocator));
     defer mv.deinit();
@@ -346,7 +382,31 @@ pub fn executeBlockParallel(
     telemetry.resumeBlockProfile(saved_prof);
     if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t_exec);
 
-    return try commitOutcomes(allocator, sm, adapter, inputs, outcomes, cfg, touched_accounts, receipts);
+    // Keep borrowed account data live through ordered validation and publication.
+    return try commitOutcomes(allocator, sm, adapter, code_cache, inputs, outcomes, cfg, touched_accounts, receipts);
+}
+
+fn loadSpeculativeAccount(
+    host_ptr: *anyopaque,
+    address: [20]u8,
+) guillotine_backend.HostDatabase.Error!?guillotine_backend.HostDatabase.LoadedAccount {
+    const spec: *parallel_state.SpeculativeHost = @ptrCast(@alignCast(host_ptr));
+    const acc = (spec.loadAccountBundled(address) catch return guillotine_backend.HostDatabase.Error.OutOfMemory) orelse return null;
+    return .{
+        .balance = acc.balance,
+        .nonce = acc.nonce,
+        .code = acc.code,
+        .verified_code_hash = acc.verified_code_hash,
+    };
+}
+
+fn speculativeAccountLoader(spec: *parallel_state.SpeculativeHost) guillotine_backend.HostDatabase.AccountLoader {
+    const iface = spec.hostInterface();
+    return .{
+        .host_ptr = iface.ptr,
+        .vtable = iface.vtable,
+        .load = loadSpeculativeAccount,
+    };
 }
 
 fn executeTxSpeculative(
@@ -451,7 +511,7 @@ fn runSpeculativeBody(
             .logs = &.{},
             .created_address = null,
         };
-    } else try evm.execute(arena, .{
+    } else try evm.executeWithAccountLoader(arena, .{
         .host = spec.hostInterface(),
         .hardfork = cfg.hardfork,
         .block_context = cfg.block_ctx,
@@ -466,7 +526,7 @@ fn runSpeculativeBody(
         .access_list = access_list,
         .blob_versioned_hashes = blob_hashes_opt,
         .borrow_reusable_result = true,
-    });
+    }, speculativeAccountLoader(spec));
     defer result.deinit(arena);
     if (spec.host_err != null or spec.force_serial) return .{ .force_serial = true };
 
@@ -598,6 +658,7 @@ fn commitOutcomes(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
     adapter: *host_adapter.HostAdapter,
+    code_cache: ?*parallel_state.VerifiedCodeCache,
     inputs: []const TxInput,
     outcomes: []const TxOutcome,
     cfg: ParallelConfig,
@@ -638,7 +699,7 @@ fn commitOutcomes(
 
         const can_fast = !out.force_serial and
             (!out.accessed_coinbase or (!coinbase_touched and pending_coinbase_tip == 0)) and
-            (try validateOutcome(sm, adapter, out, all_dirty, &dirty_accounts, &dirty_storage, &dirty_storage_addrs));
+            (try validateOutcome(sm, adapter, code_cache, out, all_dirty, &dirty_accounts, &dirty_storage, &dirty_storage_addrs));
 
         if (can_fast) {
             if (inp.tx.gas_limit > remaining_gas) return error.BlockGasLimitExceeded;
@@ -876,6 +937,7 @@ fn streamFallbackHints(
 fn validateOutcome(
     sm: *state_manager.StateManager,
     adapter: *host_adapter.HostAdapter,
+    code_cache: ?*parallel_state.VerifiedCodeCache,
     out: *const TxOutcome,
     all_dirty: bool,
     dirty_accounts: *const std.AutoHashMapUnmanaged([20]u8, void),
@@ -884,7 +946,7 @@ fn validateOutcome(
 ) !bool {
     for (out.read_accounts) |r| {
         if (r.from_base and !all_dirty and !dirty_accounts.contains(r.address)) continue;
-        if (!try validateAccountRead(sm, r)) return false;
+        if (!try validateAccountRead(sm, r, code_cache)) return false;
     }
     for (out.read_storage) |r| {
         if (r.from_base and !all_dirty and !dirty_storage.contains(.{ .address = r.address, .slot = r.slot }) and
@@ -905,7 +967,11 @@ fn validateOutcome(
     return true;
 }
 
-fn validateAccountRead(sm: *state_manager.StateManager, r: parallel_state.AccountRead) !bool {
+fn validateAccountRead(
+    sm: *state_manager.StateManager,
+    r: parallel_state.AccountRead,
+    code_cache: ?*parallel_state.VerifiedCodeCache,
+) !bool {
     const addr = primitives.Address{ .bytes = r.address };
     const presence = if (!zevm_build_options.light_only_wasm and sm.hasBackend())
         try sm.accountPresence(addr)
@@ -936,6 +1002,9 @@ fn validateAccountRead(sm: *state_manager.StateManager, r: parallel_state.Accoun
             if (sm.journaled_state.read_account_cache.get(addr)) |maybe_acc| {
                 if (maybe_acc) |acc| break :blk acc.code_hash;
             }
+        }
+        if (code_cache) |cc| {
+            if (cc.matchesVerifiedHash(code, r.code_hash)) return true;
         }
         break :blk primitives.Hash.keccak256(code);
     };
@@ -1445,18 +1514,18 @@ test "JournalMark tracks storage, code, clear, delete/recreate, nested revert, b
     };
     for (slots) |r| {
         const out = TxOutcome{ .read_storage = &.{r} };
-        try std.testing.expect(!try validateOutcome(&sm, &adapter, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
+        try std.testing.expect(!try validateOutcome(&sm, &adapter, null, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
     }
     for ([_]primitives.Address{ acct_clear, acct_del }) |a| {
         const out = TxOutcome{ .read_has_storage = &.{.{ .address = a.bytes, .has_storage = true, .from_base = true }} };
-        try std.testing.expect(!try validateOutcome(&sm, &adapter, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
+        try std.testing.expect(!try validateOutcome(&sm, &adapter, null, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
     }
     const expected_valid = [_]bool{ false, false, false, true, true, false };
     for (expected_valid, 0..) |want, idx| {
         const out = TxOutcome{ .read_accounts = spec.read_accounts.items[idx .. idx + 1] };
         try std.testing.expectEqual(
             want,
-            try validateOutcome(&sm, &adapter, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs),
+            try validateOutcome(&sm, &adapter, null, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs),
         );
     }
     try std.testing.expect(!sm.journaled_state.read_account_cache.contains(acct_untouched));
@@ -1518,4 +1587,417 @@ test "JournalMark recordDirty fails closed on allocation failure without leaking
     var dirty1 = std.AutoHashMapUnmanaged([20]u8, void).empty;
     defer dirty1.deinit(fail_grow.allocator());
     try std.testing.expect(!mark.recordDirty(fail_grow.allocator(), &sm, &dirty1));
+}
+
+test "parallel_exec bundled AccountLoader preserves EXTCODEHASH, stale metadata, missing code, mutation, and Prague delegation" {
+    const allocator = std.testing.allocator;
+
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+
+    const caller = primitives.Address.fromU256(0x1100);
+    const reader = primitives.Address.fromU256(0x1200);
+    const target_ok = primitives.Address.fromU256(0x1300);
+    const target_stale = primitives.Address.fromU256(0x1400);
+    const target_missing = primitives.Address.fromU256(0x1500);
+    const target_mv_unverified = primitives.Address.fromU256(0x1600);
+    const target_mut = primitives.Address.fromU256(0x1700);
+    const delegated_eoa = primitives.Address.fromU256(0x1800);
+    const delegate_impl = primitives.Address.fromU256(0x1900);
+    const coinbase = primitives.Address.fromU256(0xFEE1);
+
+    // PUSH0 CALLDATALOAD EXTCODEHASH PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
+    const reader_code = [_]u8{ 0x5f, 0x35, 0x3f, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+    const code_ok = [_]u8{ 0x60, 0x01, 0x00 } ** 48;
+    const code_stale = [_]u8{ 0x60, 0x02, 0x00 } ** 48;
+    const code_mut = [_]u8{ 0x60, 0x03, 0x00 } ** 48;
+    // PUSH1 0x2a, PUSH1 0x00, MSTORE, PUSH1 0x20, PUSH1 0x00, RETURN
+    const impl_code = [_]u8{ 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3 };
+
+    const hash_ok = primitives.Hash.keccak256(&code_ok);
+    const hash_stale = primitives.Hash.keccak256(&code_stale);
+    const hash_mut = primitives.Hash.keccak256(&code_mut);
+
+    var delegation: [23]u8 = undefined;
+    @memcpy(delegation[0..3], &EOA_DELEGATION_MARKER);
+    @memcpy(delegation[3..23], &delegate_impl.bytes);
+
+    try sm.setBalance(caller, 10_000_000);
+    try sm.setCode(reader, &reader_code);
+    try sm.setCode(target_ok, &code_ok);
+    try sm.setCode(target_stale, &code_stale);
+    if (sm.journaled_state.contract_cache.cached_code_hashes.getPtr(target_stale)) |h| h.* = hash_ok;
+    if (sm.journaled_state.account_cache.cache.getPtr(target_stale)) |acc| acc.code_hash = hash_ok;
+    try sm.setBalance(target_missing, 10);
+    sm.journaled_state.account_cache.cache.getPtr(target_missing).?.code_hash = hash_ok;
+    try sm.setCode(delegate_impl, &impl_code);
+    try sm.setCode(delegated_eoa, &delegation);
+
+    var pool = WorkerPool.init(allocator);
+    defer pool.deinit();
+    try pool.ensureWorkers(2);
+    const code_cache = pool.code_cache.?;
+    const base_cache = pool.base_cache.?;
+    _ = code_cache.verifyAndIntern(&code_ok, [_]u8{0} ** 32);
+
+    // Growing worker count preserves VerifiedCodeCache entries.
+    try pool.ensureWorkers(4);
+    try std.testing.expect(pool.code_cache.?.matchesVerifiedHash(&code_ok, hash_ok));
+
+    var base = try parallel_state.BaseSnapshot.init(&sm, null, [_]u8{0} ** 32);
+    base.code_cache = pool.code_cache.?;
+    base.base_cache = pool.base_cache.?;
+
+    var mv = parallel_state.MVMemory.init(allocator);
+    defer mv.deinit();
+    try mv.writeAccount(target_mv_unverified.bytes, .{
+        .tx_idx = 0,
+        .exists = true,
+        .non_empty = true,
+        .balance = 1,
+        .nonce = 1,
+        .code_hash = hash_ok,
+        .code = &code_stale,
+        .cleared_storage = false,
+    });
+
+    const block_ctx = guillotine_mini.BlockContext{
+        .chain_id = 1,
+        .block_number = 100,
+        .block_timestamp = 1_760_000_000,
+        .block_difficulty = 0,
+        .block_prevrandao = 0x55,
+        .block_coinbase = coinbase,
+        .block_gas_limit = 30_000_000,
+        .block_base_fee = 1,
+        .blob_base_fee = 1,
+        .block_hashes = &.{},
+    };
+
+    const arena = pool.arenas[0].allocator();
+    const scratch = &pool.scratches[0];
+    const evm = &pool.evms[0];
+
+    // Seed target_mut via SpeculativeHost.setCode and publish to MVMemory.
+    var writer_spec = parallel_state.SpeculativeHost{
+        .arena = arena,
+        .scratch_alloc = allocator,
+        .base = &base,
+        .mv = &mv,
+        .tx_idx = 0,
+        .coinbase = coinbase.bytes,
+        .scratch = scratch,
+    };
+    try writer_spec.setCode(target_mut, &code_mut);
+    var w_accts = std.ArrayListUnmanaged(parallel_state.AccountWrite).empty;
+    var w_slots = std.ArrayListUnmanaged(parallel_state.StorageWrite).empty;
+    try writer_spec.publishWrites(&w_accts, &w_slots);
+
+    const cases = [_]struct { addr: primitives.Address, expected: [32]u8 }{
+        .{ .addr = target_ok, .expected = hash_ok },
+        .{ .addr = target_stale, .expected = hash_stale },
+        .{ .addr = target_missing, .expected = primitives.EMPTY_CODE_HASH },
+        .{ .addr = target_mv_unverified, .expected = hash_stale },
+        .{ .addr = target_mut, .expected = hash_mut },
+    };
+
+    for (cases, 1..) |tc, idx| {
+        var spec = parallel_state.SpeculativeHost{
+            .arena = arena,
+            .scratch_alloc = allocator,
+            .base = &base,
+            .mv = &mv,
+            .tx_idx = @intCast(idx),
+            .coinbase = coinbase.bytes,
+            .scratch = scratch,
+        };
+        var input = [_]u8{0} ** 32;
+        @memcpy(input[12..32], &tc.addr.bytes);
+        var res = try evm.executeWithAccountLoader(allocator, .{
+            .host = spec.hostInterface(),
+            .hardfork = .PRAGUE,
+            .block_context = block_ctx,
+            .caller = caller,
+            .to = reader,
+            .value = 0,
+            .input = &input,
+            .gas = 100_000,
+            .gas_price = 1,
+            .code = &reader_code,
+        }, speculativeAccountLoader(&spec));
+        defer res.deinit(allocator);
+        try std.testing.expect(res.success);
+        try std.testing.expectEqual(@as(usize, 32), res.output.len);
+        try std.testing.expectEqualSlices(u8, &tc.expected, res.output[0..32]);
+    }
+
+    // Prague delegation executes delegate_impl through bundled AccountLoader.
+    {
+        var spec = parallel_state.SpeculativeHost{
+            .arena = arena,
+            .scratch_alloc = allocator,
+            .base = &base,
+            .mv = &mv,
+            .tx_idx = 10,
+            .coinbase = coinbase.bytes,
+            .scratch = scratch,
+        };
+        var res = try evm.executeWithAccountLoader(allocator, .{
+            .host = spec.hostInterface(),
+            .hardfork = .PRAGUE,
+            .block_context = block_ctx,
+            .caller = caller,
+            .to = delegated_eoa,
+            .value = 0,
+            .input = &.{},
+            .gas = 100_000,
+            .gas_price = 1,
+            .code = &delegation,
+        }, speculativeAccountLoader(&spec));
+        defer res.deinit(allocator);
+        try std.testing.expect(res.success);
+        try std.testing.expectEqual(@as(usize, 32), res.output.len);
+        try std.testing.expectEqual(@as(u256, 0x2a), std.mem.readInt(u256, res.output[0..32], .big));
+    }
+
+    // validateAccountRead reuses VerifiedCodeCache accurately.
+    const valid_read = parallel_state.AccountRead{
+        .address = target_ok.bytes,
+        .exists = true,
+        .non_empty = true,
+        .balance = 0,
+        .nonce = 0,
+        .code_hash = hash_ok,
+        .from_base = false,
+    };
+    const invalid_read = parallel_state.AccountRead{
+        .address = target_ok.bytes,
+        .exists = true,
+        .non_empty = true,
+        .balance = 0,
+        .nonce = 0,
+        .code_hash = hash_stale,
+        .from_base = false,
+    };
+    try std.testing.expect(try validateAccountRead(&sm, valid_read, pool.code_cache));
+    try std.testing.expect(!try validateAccountRead(&sm, invalid_read, pool.code_cache));
+
+    base_cache.reset();
+    pool.resetArenas(4);
+}
+
+test "parallel_exec VerifiedCodeCache and BaseCache are race-free across concurrent FlatDb workers and rotations" {
+    if (comptime !state_backend_compiled) return error.SkipZigTest;
+    const native_exec = @import("../platform/native/executor.zig");
+    const kv_mod = @import("../platform/kv.zig");
+    const fullnode = @import("../fullnode/root.zig");
+    const chain_store = @import("../chainstore/disk_chain_store.zig");
+
+    const allocator = std.testing.allocator;
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    const opts = fullnode.Options{ .cache_bytes = 0, .max_unpersisted_layers = 1, .reorg_window = 0 };
+    var node = try fullnode.FullNode.open(allocator, mem.backend(), exec.executor(), opts);
+    defer node.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    node.attachStateManager(&sm, node.head_hash);
+
+    const caller = primitives.Address.fromU256(0x2100);
+    const reader = primitives.Address.fromU256(0x2200);
+    const coinbase = primitives.Address.fromU256(0xFEE1);
+    const reader_code = [_]u8{ 0x5f, 0x35, 0x3f, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3 };
+
+    const contract_count = 8;
+    var contracts: [contract_count]primitives.Address = undefined;
+    var expected_hashes: [contract_count][32]u8 = undefined;
+
+    try sm.setBalance(caller, 10_000_000);
+    try sm.setCode(reader, &reader_code);
+    for (0..contract_count) |i| {
+        contracts[i] = primitives.Address.fromU256(0x2300 + i);
+        var bytecode = [_]u8{0x5b} ** 200;
+        bytecode[0] = @intCast(i + 1);
+        bytecode[199] = 0x00;
+        expected_hashes[i] = primitives.Hash.keccak256(&bytecode);
+        try sm.setBalance(contracts[i], i + 1);
+        try sm.setCode(contracts[i], &bytecode);
+    }
+
+    const genesis_hash = [_]u8{0x22} ** 32;
+    const bundle = chain_store.BlockBundle{
+        .number = 0,
+        .hash = genesis_hash,
+        .header_rlp = &.{},
+        .body_rlp = null,
+        .receipts_bytes = null,
+        .canonical = true,
+    };
+    _ = try node.commitBlock(&sm, .{
+        .block_number = 0,
+        .block_hash = genesis_hash,
+        .parent_hash = node.head_hash,
+        .prune_empty = true,
+    }, bundle, false);
+    try node.flat.flushTo(genesis_hash, false);
+
+    var pool = WorkerPool.init(allocator);
+    defer pool.deinit();
+    try pool.ensureWorkers(4);
+    pool.code_cache.?.max_entries_per_shard = 1;
+
+    const block_ctx = guillotine_mini.BlockContext{
+        .chain_id = 1,
+        .block_number = 2,
+        .block_timestamp = 1_760_000_000,
+        .block_difficulty = 0,
+        .block_prevrandao = 0x99,
+        .block_coinbase = coinbase,
+        .block_gas_limit = 30_000_000,
+        .block_base_fee = 1,
+        .blob_base_fee = 1,
+        .block_hashes = &.{},
+    };
+
+    const BatchWorker = struct {
+        id: usize,
+        pool: *WorkerPool,
+        base: *const parallel_state.BaseSnapshot,
+        mv: *parallel_state.MVMemory,
+        contracts: *const [contract_count]primitives.Address,
+        expected_hashes: *const [contract_count][32]u8,
+        reader: primitives.Address,
+        reader_code: []const u8,
+        caller: primitives.Address,
+        coinbase: [20]u8,
+        block_ctx: guillotine_mini.BlockContext,
+        failed: *std.atomic.Value(bool),
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const arena = self.pool.arenas[self.id].allocator();
+            const scratch = &self.pool.scratches[self.id];
+            const scratch_alloc = workerAlloc(self.pool.allocator);
+            const evm = &self.pool.evms[self.id];
+
+            for (0..contract_count * 2) |step| {
+                const target_idx = (step + self.id) % contract_count;
+                var spec = parallel_state.SpeculativeHost{
+                    .arena = arena,
+                    .scratch_alloc = scratch_alloc,
+                    .base = self.base,
+                    .mv = self.mv,
+                    .tx_idx = @intCast(self.id * 32 + step),
+                    .coinbase = self.coinbase,
+                    .scratch = scratch,
+                };
+                var input = [_]u8{0} ** 32;
+                @memcpy(input[12..32], &self.contracts[target_idx].bytes);
+                var res = evm.executeWithAccountLoader(arena, .{
+                    .host = spec.hostInterface(),
+                    .hardfork = .OSAKA,
+                    .block_context = self.block_ctx,
+                    .caller = self.caller,
+                    .to = self.reader,
+                    .value = 0,
+                    .input = &input,
+                    .gas = 100_000,
+                    .gas_price = 1,
+                    .code = self.reader_code,
+                }, speculativeAccountLoader(&spec)) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                defer res.deinit(arena);
+                if (!res.success or res.output.len != 32 or
+                    !std.mem.eql(u8, res.output[0..32], &self.expected_hashes[target_idx]))
+                {
+                    self.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    // Force non-interned bytecode for the first block.
+    for (0..3) |round| {
+        pool.code_cache.?.max_entries_per_shard = if (round == 0) 0 else 1;
+        sm.clearCaches();
+        var base = try parallel_state.BaseSnapshot.init(&sm, &node.flat, genesis_hash);
+        base.code_cache = pool.code_cache.?;
+        base.base_cache = pool.base_cache.?;
+        pool.base_cache.?.reset();
+        defer {
+            pool.base_cache.?.reset();
+            pool.code_cache.?.maybeRotate();
+            pool.resetArenas(4);
+        }
+
+        var mv = parallel_state.MVMemory.init(allocator);
+        defer mv.deinit();
+        var failed = std.atomic.Value(bool).init(false);
+
+        var workers: [4]BatchWorker = undefined;
+        var tasks: [4]executor_mod.Task = undefined;
+        for (0..4) |w| {
+            workers[w] = .{
+                .id = w,
+                .pool = &pool,
+                .base = &base,
+                .mv = &mv,
+                .contracts = &contracts,
+                .expected_hashes = &expected_hashes,
+                .reader = reader,
+                .reader_code = &reader_code,
+                .caller = caller,
+                .coinbase = coinbase.bytes,
+                .block_ctx = block_ctx,
+                .failed = &failed,
+            };
+            tasks[w] = .{ .ctx = @ptrCast(&workers[w]), .run = BatchWorker.run };
+        }
+        exec.executor().runBatch(&tasks);
+        try std.testing.expect(!failed.load(.acquire));
+
+        // A balance-only publication must not export a borrowed code slice
+        // from the block cache. Later speculative readers still need it.
+        if (round == 0) {
+            const arena = pool.arenas[0].allocator();
+            var spec = parallel_state.SpeculativeHost{
+                .arena = arena,
+                .scratch_alloc = workerAlloc(allocator),
+                .base = &base,
+                .mv = &mv,
+                .tx_idx = 500,
+                .coinbase = coinbase.bytes,
+                .scratch = &pool.scratches[0],
+            };
+            const target = contracts[0];
+            const balance = try spec.getBalance(target);
+            try spec.setBalance(target, balance + 1);
+            var accounts = std.ArrayListUnmanaged(parallel_state.AccountWrite).empty;
+            var slots = std.ArrayListUnmanaged(parallel_state.StorageWrite).empty;
+            try spec.publishWrites(&accounts, &slots);
+            try std.testing.expectEqual(@as(usize, 1), accounts.items.len);
+            try std.testing.expect(accounts.items[0].balance_changed);
+            try std.testing.expect(!accounts.items[0].code_changed);
+            try std.testing.expectEqual(@as(usize, 0), accounts.items[0].code.len);
+            var next = parallel_state.SpeculativeHost{
+                .arena = arena,
+                .scratch_alloc = workerAlloc(allocator),
+                .base = &base,
+                .mv = &mv,
+                .tx_idx = 501,
+                .coinbase = coinbase.bytes,
+                .scratch = &pool.scratches[0],
+            };
+            try std.testing.expectEqual(balance + 1, try next.getBalance(target));
+            const loaded = try next.getCode(target);
+            try std.testing.expect(loaded.len != 0);
+            try std.testing.expectEqual(expected_hashes[0], primitives.Hash.keccak256(loaded));
+        }
+    }
 }
