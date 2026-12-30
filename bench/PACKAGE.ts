@@ -100,6 +100,23 @@ const depsCheck = S.Shell.Test({
   timeout: "1m",
 })
 
+const scorecardTest = S.Shell.Test({
+  summary: "Verify benchmark inventory, paired comparisons, and sustained windows",
+  bin: node,
+  args: ["--test", "bench/scorecard/suite.test.mjs"],
+  data: [
+    S.glob("scorecard/*.mjs"),
+    S.file("scorecard/workloads.tsv"),
+    S.file("scorecard/rpc-example.json"),
+    S.file("baseline.json"),
+    S.file("cross-client/results/2026-12-07-77116d32/chain-1000-results.json"),
+    S.file("//build.zig"),
+    zigSources,
+  ],
+  sandbox: "none",
+  timeout: "1m",
+})
+
 const evidenceSources = [
   S.glob("cross-client/*.mjs"),
   S.file("cross-client/results/mainnet-live-proof.json"),
@@ -160,6 +177,7 @@ export const Package = S.Package({
     "zig-sources": zigSources,
     report,
     "deps-check": depsCheck,
+    "scorecard-test": scorecardTest,
     "evidence-tools-test": evidenceToolsTest,
     "mainnet-proof-check": mainnetProofCheck,
     "update-baseline": updateBaseline,

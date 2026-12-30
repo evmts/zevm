@@ -1,0 +1,39 @@
+id	tier	driver	primary	direction	workload	oracle
+transfer	screen	engine	mgas_s	up	Independent transfers versus a hot sender, separate cells	Receipts, roots and nonces
+contracts	screen	engine	mgas_s	up	Token transfers, swap-like calls, nested calls and reverts separately	Gas, logs, refunds and final values
+compute	screen	engine	mgas_s	up	Memory expansion, arithmetic, native precompiles and cold code separately	Output bytes, status and gas
+state-growth	screen	engine	mgas_s	up	New accounts, new slots, deletes and repeated hot updates separately	Account and storage proofs plus roots
+rpc-smoke	screen	engine	good_rps	up	Read, call, estimate and log queries individually over loopback	Compare result bodies to frozen answers
+import	nightly	chain	mgas_s	up	1000 consecutive mixed blocks unpaced, disk-backed, one canonical fixture	Every import valid and all configured root checkpoints match
+arrivals	nightly	chain	p99_ms	down	Same chain under a fixed arrival interval, include backlog and drain	No dropped requests or divergent chain
+restart	nightly	engine	ready_ms	down	Restart on disk with retained OS cache, measure through first correct query	Head, balances, receipts and new valid child
+crash	nightly	crash	recovery_ms	down	Kill the scratch process at a fixed height and reopen offline	Pre-crash head accepted, no unexpected rollback
+peer-soak	soak	peers	rss_growth_mib_h	down	40 loopback peers, one pinned builder, 150 tx/s, 60 minutes	Stable peer count, expected head and memory plateau
+warm-import	nightly	spec	mgas_s	up	Three disjoint contiguous held-out windows with warm prefix and at least 10000 measured blocks each	Every local header, state and receipt root, hash, gas, count, head and tip match
+slot-latency	nightly	spec	p99_ms	down	Real recorded arrival deltas and late bursts, target 1x then 2x arrival rate	Arrival through valid import and forkchoice, no lost work
+finality	nightly	spec	p99_ms	down	Every block, 32-block steps, stalls and catch-up across durable boundaries	Persisted markers, reopen and historical reads agree
+reorg	nightly	spec	recovery_ms	down	Alternate branches at depths 1, 2, 8 and 64 above finality, repeated switches	State, tx requeue, canonical indexes and removed logs match
+invalid	nightly	spec	reject_p99_ms	down	Early and late invalid payloads, unknown parent and good sibling on the same host	Correct Engine status and latestValidHash, no leaked state
+build	nightly	spec	build_p99_ms	down	Build payload under an explicit deadline from a mixed pool while importing	Validate via second client, record value, gas fill and missed bids
+tx-admission	nightly	spec	accepted_tps	up	Funded senders, hot nonce chains, replacements, gaps and full pool churn	Admission reasons, fee order, eviction and eventual inclusion
+propagation	nightly	spec	p99_ms	down	Loopback peers with delays, fanout, disconnects and reconnects	Exactly expected tx set, convergence, bounded duplicate bytes
+blob-blocks	nightly	spec	p99_ms	down	No blobs, target and maximum supported blobs, distinct hashes and fork transitions	Correct excess gas, versioned hashes, validation and Engine response
+rpc-head	nightly	rpc	p99_ms	down	Open-loop head reads, block bodies, receipts, fees and batched requests at fixed load	Answer digests at anchored block hashes and explicit batch IDs
+rpc-capacity	nightly	spec	good_rps	up	Highest sustained offered rate meeting fixed deadline and error budgets	All responses correct, bounded queue and no missed deadlines at selected rate
+rpc-calls	nightly	rpc	p99_ms	down	Calls, estimates, overrides and reverts on a hot and cold contract set	Return bytes, gas and error semantics
+rpc-history	nightly	rpc	p99_ms	down	Random historical state, proofs, receipts, narrow and wide log ranges	Expected keys, proof verification, order and pruning boundary
+rpc-trace	nightly	rpc	p99_ms	down	Trace and replay large successful and reverting transactions, cap response size	Compare normalized trace events and final state
+rpc-stream	nightly	spec	p99_ms	down	Subscriptions with slow consumers, reconnects and shallow reorgs	Ordered heads, removed logs, disconnect policy and no stale subscriptions
+mixed	nightly	spec	mgas_s	up	Sustained import plus fixed RPC demand, pool writes and peer traffic	All component oracles, both RPC and Engine deadlines
+bootstrap	soak	spec	ready_ms	down	Empty database to verified head from a fixed private peer set or documented snapshot	Verified pivot, head and independently sampled state
+catchup	soak	spec	catchup_s	down	Disconnect at a fixed head, advance peers, reconnect under live load	Convergence, missing ranges, bounded lag and stable head
+cold-start	soak	spec	ready_ms	down	Fresh sandbox and frozen large database, separately measure restore, start and first query	Expected state, first payload accepted, cache state recorded
+large-state	soak	spec	mgas_s	up	Working sets at 0.5x, 2x and 8x memory budget on disk, repeated churn	Reopened roots, history sample and bounded outstanding writes
+maintenance	soak	spec	write_amp	down	Pruning, compaction, snapshot export and restore under serving load	Equivalent retention, restored checkpoint, no backlog growth
+long-run	soak	spec	p99_ms	down	24h mixed service with finality, reorg and checkpoint cycles	Bounded RSS, descriptors and disk slopes, correctness throughout
+recovery	soak	spec	recovery_ms	down	Interrupt around WAL, compaction and snapshot boundaries with isolated process faults	Last promised durable state, no partial publication or double application
+resource-floor	soak	spec	mgas_s	up	Fixed low-memory and CPU caps, constrained storage and isolated slow peers	No unexpected exits, accepted work and recovery after pressure
+fork-transition	nightly	spec	p99_ms	down	Replay before, across and after each supported fork using valid and negative fixtures	Fork-specific receipts, gas, state and Engine version
+observability	screen	spec	overhead_pct	down	Compare identical workload with telemetry, logging and profiling separately	Identical results and complete emitted event counts
+developer	screen	spec	ready_ms	down	CLI launch to usable local chain, snapshot, revert, mine, parallel instances	Isolated state and deterministic dev accounts, balances and timestamps
+light-client	nightly	spec	update_p99_ms	down	Light sync updates, proof RPC and checkpoint restore on supported builds	Verified finalized checkpoint, accepted and rejected update corpus
