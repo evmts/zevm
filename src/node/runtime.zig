@@ -8473,7 +8473,7 @@ test "StateRootPrep parallel signed imports join and revert before a valid sibli
                 var timer = try std.time.Timer.start();
                 while (scratch.processedCount() < 2) {
                     if (timer.read() >= 5 * std.time.ns_per_s) return error.StateRootPrepTimeout;
-                    std.Thread.sleep(std.time.ns_per_ms);
+                    std.atomic.spinLoopHint();
                 }
             }
 
