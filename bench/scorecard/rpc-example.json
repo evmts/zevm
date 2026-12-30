@@ -1,0 +1,11 @@
+{
+  "port": 8545, "rps": 200, "count": 2000, "warmup": 50, "maxPending": 32,
+  "lagBudgetMs": 5, "deadlineMs": 250, "timeoutMs": 2000,
+  "corpus": [
+    {"method":"eth_blockNumber","params":[],"result":"0x0"},
+    [
+      {"method":"eth_blockNumber","params":[],"result":"0x0"},
+      {"method":"eth_getCode","params":["0x0000000000000000000000000000000000000000","0x0"],"result":"0x"}
+    ]
+  ]
+}
