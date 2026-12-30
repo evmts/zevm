@@ -15,6 +15,7 @@ const runtime_mod = @import("runtime.zig");
 pub const enabled = !zevm_build_options.light_only_wasm and !builtin.target.cpu.arch.isWasm();
 
 const lsm = if (enabled) @import("../lsm/root.zig") else struct {};
+const executor_mod = if (enabled) @import("../platform/executor.zig") else struct {};
 const native_exec = if (enabled) @import("../platform/native/executor.zig") else struct {};
 const fullnode = if (enabled) @import("../fullnode/root.zig") else struct {};
 const flat_layer = if (enabled) @import("../flat/layer.zig") else struct {};
@@ -28,6 +29,7 @@ const state_manager = if (enabled) @import("state-manager") else struct {};
 const parallel_exec = if (enabled) @import("parallel_exec.zig") else struct {};
 pub const queries = if (enabled) @import("runtime_full_queries.zig") else struct {};
 pub const state_backend = if (enabled) @import("../fullnode/state_backend.zig") else struct {};
+pub const StateRootPrep = if (enabled) fullnode.block_commit.StateRootPrep else struct {};
 const identity = @import("runtime_full_identity.zig");
 
 pub const AttachOptions = struct {
@@ -84,6 +86,8 @@ pub const FullNodeHost = if (enabled) struct {
     node: fullnode.FullNode,
     staged_hashes: StagedHashes = .{},
     parallel_pool: if (evm_backend.guillotine_supported) parallel_exec.WorkerPool else void,
+    prep_join: native_exec.NativeExecutor.Join = .{},
+    state_root_prep: fullnode.block_commit.StateRootPrep,
     /// Ordinary layer writes move the persisted marker without syncing the
     /// log. Only a successful durable checkpoint advances this height.
     /// Start conservatively after reopen, even if forkchoice survived.
@@ -138,11 +142,13 @@ pub const FullNodeHost = if (enabled) struct {
             .exec = exec_ptr,
             .node = node,
             .parallel_pool = if (evm_backend.guillotine_supported) parallel_exec.WorkerPool.init(allocator) else {},
+            .state_root_prep = fullnode.block_commit.StateRootPrep.init(allocator),
         };
         return host;
     }
 
     pub fn deinit(self: *FullNodeHost) void {
+        self.state_root_prep.deinit();
         if (self.flush_on_close) {
             self.node.flushHead(true) catch |err| {
                 log.err(.startup, "fullnode_final_flush_failed error={s}", .{@errorName(err)});
@@ -155,6 +161,43 @@ pub const FullNodeHost = if (enabled) struct {
         self.kv.deinit();
         self.allocator.destroy(self.kv);
         self.allocator.destroy(self);
+    }
+
+    fn spawnPrepTask(raw: *anyopaque, task: executor_mod.Task) bool {
+        const self: *FullNodeHost = @ptrCast(@alignCast(raw));
+        return self.exec.spawnJoined(&self.prep_join, task);
+    }
+
+    fn joinPrepTask(raw: *anyopaque) void {
+        const self: *FullNodeHost = @ptrCast(@alignCast(raw));
+        self.prep_join.wait();
+    }
+
+    pub fn beginStateRootPrep(self: *FullNodeHost, parent_hash: [32]u8) ?*fullnode.block_commit.StateRootPrep {
+        if (self.exec.executor().parallelism() <= 1) return null;
+        self.state_root_prep.begin(
+            &self.node.flat,
+            .{
+                .ptr = @ptrCast(self),
+                .spawn = spawnPrepTask,
+                .join = joinPrepTask,
+            },
+            parent_hash,
+        ) catch return null;
+        return &self.state_root_prep;
+    }
+
+    pub fn activeStateRootPrep(self: *FullNodeHost) ?*fullnode.block_commit.StateRootPrep {
+        return if (self.state_root_prep.active_block) &self.state_root_prep else null;
+    }
+
+    pub fn prepareCommitInput(self: *FullNodeHost, parent_hash: [32]u8) ?*fullnode.block_commit.StateRootPrep {
+        self.state_root_prep.stopAndJoin();
+        return if (self.state_root_prep.isValidFor(parent_hash)) &self.state_root_prep else null;
+    }
+
+    pub fn finishStateRootPrep(self: *FullNodeHost) void {
+        self.state_root_prep.finish();
     }
 } else struct {};
 
@@ -271,6 +314,7 @@ pub const PreviewRootHookCtx = if (enabled) struct {
                     .block_hash = self.block_hash,
                     .parent_hash = self.parent_hash,
                     .prune_empty = self.prune_empty,
+                    .prepared = self.host.prepareCommitInput(self.parent_hash),
                 },
             );
             const root = layer.state_root;
@@ -305,6 +349,129 @@ pub const PreEncodedStageBytes = struct {
         self.* = .{};
     }
 };
+
+test "StateRootPrep pipelines hashing and immutable parent trie reads on NativeExecutor" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const kv_mod = @import("../platform/kv.zig");
+    const flat_db = @import("../flat/flat_db.zig");
+    const flat_keys = @import("../flat/keys.zig");
+    const path_key = @import("../pathtrie/path_key.zig");
+
+    var mem = kv_mod.MemKv.init(allocator);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(allocator, mem.backend(), .{});
+    defer db.deinit();
+
+    var native: native_exec.NativeExecutor = undefined;
+    try native.init(allocator, 2);
+    defer native.deinit();
+
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+
+    const h0 = db.persistedMarker().hash;
+    const h1 = [_]u8{0x51} ** 32;
+    const h2 = [_]u8{0x52} ** 32;
+    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const contract = primitives.Address{ .bytes = [_]u8{0xc2} ** 20 };
+    const late_addr = primitives.Address{ .bytes = [_]u8{0xd3} ** 20 };
+
+    // Block 1: seed accounts and storage trie, flush to persisted KV.
+    var adapter = state_backend.FlatStateBackend.init(&db, h0);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(alice, 5_000);
+    try sm.setBalance(contract, 1_000);
+    for (0..32) |i| try sm.setStorage(contract, i, i + 100);
+    _ = try fullnode.block_commit.commitBlock(allocator, &db, native.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+    });
+    try db.flushTo(h1, true);
+
+    // Block 2: stream dirty writes asynchronously via spawnJoined while an
+    // independent advisory task also runs and drains on the same NativeExecutor.
+    adapter = state_backend.FlatStateBackend.init(&db, h1);
+    sm.attachBackend(adapter.backend());
+
+    const JoinedHarness = struct {
+        pool: *native_exec.NativeExecutor,
+        join: native_exec.NativeExecutor.Join = .{},
+
+        fn spawn(raw: *anyopaque, task: executor_mod.Task) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.pool.spawnJoined(&self.join, task);
+        }
+
+        fn joinFn(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.join.wait();
+        }
+    };
+    const AdvisoryProbe = struct {
+        ran: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ran.store(true, .release);
+        }
+    };
+
+    var harness = JoinedHarness{ .pool = &native };
+    var prep = fullnode.block_commit.StateRootPrep.init(allocator);
+    defer prep.deinit();
+    try prep.begin(&db, .{
+        .ptr = @ptrCast(&harness),
+        .spawn = JoinedHarness.spawn,
+        .join = JoinedHarness.joinFn,
+    }, h1);
+
+    try sm.setBalance(alice, 4_500);
+    prep.pushAccount(alice.bytes);
+    for (0..16) |i| {
+        try sm.setStorage(contract, i, i + 900);
+        prep.pushStorage(contract.bytes, i);
+    }
+    prep.wakeWorker();
+
+    var probe = AdvisoryProbe{};
+    try std.testing.expect(native.executor().spawnAdvisory(.{
+        .ctx = @ptrCast(&probe),
+        .run = AdvisoryProbe.run,
+    }));
+    native.executor().drain();
+    try std.testing.expect(probe.ran.load(.acquire));
+
+    while (prep.processedCount() < 17) std.atomic.spinLoopHint();
+    try sm.setBalance(late_addr, 777);
+
+    var prepared_layer = try fullnode.block_commit.buildBlockLayer(allocator, &db, native.executor(), &sm, .{
+        .block_number = 2,
+        .block_hash = h2,
+        .parent_hash = h1,
+        .prepared = &prep,
+    });
+    defer prepared_layer.deinit();
+
+    try std.testing.expectEqual(flat_keys.accountHash(alice.bytes), prep.getAccountHash(alice.bytes).?);
+    try std.testing.expectEqual(flat_keys.slotHash(7), prep.getSlotHash(7).?);
+    const root_pk = path_key.encodePath(&.{});
+    try std.testing.expect(prep.getTrieAccount(root_pk.slice()) != null);
+    const stor_root_sk = path_key.encodeStoragePath(flat_keys.accountHash(contract.bytes), &.{});
+    try std.testing.expect(prep.getTrieStorage(stor_root_sk.slice()) != null);
+
+    var baseline_layer = try fullnode.block_commit.buildBlockLayer(allocator, &db, native.executor(), &sm, .{
+        .block_number = 2,
+        .block_hash = h2,
+        .parent_hash = h1,
+    });
+    defer baseline_layer.deinit();
+
+    try std.testing.expectEqualSlices(u8, &baseline_layer.state_root, &prepared_layer.state_root);
+    try std.testing.expectEqual(baseline_layer.approx_bytes, prepared_layer.approx_bytes);
+    try std.testing.expectEqual(baseline_layer.trie_accounts.count(), prepared_layer.trie_accounts.count());
+    try std.testing.expectEqual(baseline_layer.trie_storage.count(), prepared_layer.trie_storage.count());
+}
 
 /// Commits a validated Engine/P2P block overlay as a non-canonical `BlockLayer`
 /// in `FlatDb.layers` and persists its RLP header/body and lossless receipts
