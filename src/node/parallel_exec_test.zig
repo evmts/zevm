@@ -772,3 +772,269 @@ test "parallel_exec forced onto Amsterdam matches sequential receipts and transf
     const par_rr = try block_builder.computeReceiptsRoot(allocator, par_receipts.items);
     try std.testing.expectEqualSlices(u8, &seq_rr, &par_rr);
 }
+
+fn appendJournalTx(
+    allocator: std.mem.Allocator,
+    owned_raws: *std.ArrayList([]u8),
+    inputs: *std.ArrayList(parallel_exec.TxInput),
+    sender: SenderKey,
+    nonce: u64,
+    to: ?primitives.Address,
+    value: u256,
+    data: []const u8,
+    gas_limit: u64,
+    gas_price: u256,
+    impersonated_legacy: bool,
+) !void {
+    const s = try signLegacy(allocator, sender, nonce, to, value, data, gas_limit, gas_price);
+    try owned_raws.append(allocator, s.raw);
+    try inputs.append(allocator, .{
+        .decoded = s.decoded,
+        .tx = tx_encoding.envelopeToLegacyLikeTx(s.decoded),
+        .sender = sender.address,
+        .raw = s.raw,
+        .impersonated_legacy = impersonated_legacy,
+    });
+}
+
+fn seedJournalTestState(
+    node: *fullnode.FullNode,
+    sm: *state_manager.StateManager,
+    senders: []const SenderKey,
+    coinbase: primitives.Address,
+    sink: primitives.Address,
+    contract_hot: primitives.Address,
+    contract_cold: primitives.Address,
+    coinbase_reader: primitives.Address,
+    code_reader: primitives.Address,
+    reverting_hot: primitives.Address,
+    genesis_hash: [32]u8,
+) ![32]u8 {
+    // SLOAD(7) + 1 -> SSTORE(calldataload(0))
+    const ro_reader_code = [_]u8{ 0x60, 0x07, 0x54, 0x60, 0x01, 0x01, 0x60, 0x00, 0x35, 0x55, 0x00 };
+    // BALANCE(COINBASE) -> SSTORE(0)
+    const coinbase_reader_code = [_]u8{ 0x41, 0x31, 0x60, 0x00, 0x55, 0x00 };
+    // EXTCODESIZE(calldataload(0)) -> SSTORE(0)
+    const code_reader_code = [_]u8{ 0x60, 0x00, 0x35, 0x3b, 0x60, 0x00, 0x55, 0x00 };
+    // SSTORE(7, 99) then REVERT
+    const reverting_hot_code = [_]u8{ 0x60, 0x63, 0x60, 0x07, 0x55, 0x60, 0x00, 0x60, 0x00, 0xfd };
+
+    const init_bal: u256 = 10_000_000_000_000_000_000;
+    for (senders) |s| try sm.setBalance(s.address, init_bal);
+    try sm.setBalance(coinbase, 1);
+    try sm.setBalance(sink, 1);
+    try sm.setCode(contract_hot, &ro_reader_code);
+    try sm.setStorage(contract_hot, 7, 42);
+    try sm.setCode(contract_cold, &ro_reader_code);
+    try sm.setStorage(contract_cold, 7, 99);
+    try sm.setCode(coinbase_reader, &coinbase_reader_code);
+    try sm.setCode(code_reader, &code_reader_code);
+    try sm.setCode(reverting_hot, &reverting_hot_code);
+    try sm.setStorage(reverting_hot, 7, 555);
+
+    const root = try commitFlatBlock(node, sm, 0, node.head_hash, genesis_hash);
+    try node.flat.flushTo(genesis_hash, false);
+    return root;
+}
+
+test "parallel_exec with real FlatDb backend and outer checkpoint tracks serial mutations and beneficiary flush" {
+    const allocator = std.testing.allocator;
+    const coinbase = primitives.Address.fromU256(0xFEE5);
+    const sink = primitives.Address.fromU256(0xBEEF);
+    const contract_hot = primitives.Address.fromU256(0xC0DE10);
+    const contract_cold = primitives.Address.fromU256(0xC0DE11);
+    const coinbase_reader = primitives.Address.fromU256(0xC0DE12);
+    const code_reader = primitives.Address.fromU256(0xC0DE13);
+    const reverting_hot = primitives.Address.fromU256(0xC0DE14);
+
+    var senders: [10]SenderKey = undefined;
+    for (0..10) |i| senders[i] = try makeSender(@intCast(i));
+    const deployed_addr = try primitives.Address.calculateCreateAddress(allocator, senders[4].address, 0);
+
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+
+    var mem_seq = kv_mod.MemKv.init(allocator);
+    defer mem_seq.deinit();
+    var mem_par = kv_mod.MemKv.init(allocator);
+    defer mem_par.deinit();
+    var mem_nocp = kv_mod.MemKv.init(allocator);
+    defer mem_nocp.deinit();
+
+    const opts = fullnode.Options{ .cache_bytes = 0, .max_unpersisted_layers = 1, .reorg_window = 0 };
+    var node_seq = try fullnode.FullNode.open(allocator, mem_seq.backend(), exec.executor(), opts);
+    defer node_seq.deinit();
+    var node_par = try fullnode.FullNode.open(allocator, mem_par.backend(), exec.executor(), opts);
+    defer node_par.deinit();
+    var node_nocp = try fullnode.FullNode.open(allocator, mem_nocp.backend(), exec.executor(), opts);
+    defer node_nocp.deinit();
+
+    var sm_seq = try state_manager.StateManager.init(allocator, null);
+    defer sm_seq.deinit();
+    var sm_par = try state_manager.StateManager.init(allocator, null);
+    defer sm_par.deinit();
+    var sm_nocp = try state_manager.StateManager.init(allocator, null);
+    defer sm_nocp.deinit();
+
+    const genesis_hash = makeBlockHash(0x31, 0);
+    const block_hash = makeBlockHash(0x32, 1);
+    node_seq.attachStateManager(&sm_seq, node_seq.head_hash);
+    node_par.attachStateManager(&sm_par, node_par.head_hash);
+    node_nocp.attachStateManager(&sm_nocp, node_nocp.head_hash);
+
+    const g_seq = try seedJournalTestState(&node_seq, &sm_seq, &senders, coinbase, sink, contract_hot, contract_cold, coinbase_reader, code_reader, reverting_hot, genesis_hash);
+    const g_par = try seedJournalTestState(&node_par, &sm_par, &senders, coinbase, sink, contract_hot, contract_cold, coinbase_reader, code_reader, reverting_hot, genesis_hash);
+    const g_nocp = try seedJournalTestState(&node_nocp, &sm_nocp, &senders, coinbase, sink, contract_hot, contract_cold, coinbase_reader, code_reader, reverting_hot, genesis_hash);
+    try std.testing.expectEqualSlices(u8, &g_seq, &g_par);
+    try std.testing.expectEqualSlices(u8, &g_seq, &g_nocp);
+
+    var owned_raws = std.ArrayList([]u8){};
+    defer {
+        for (owned_raws.items) |r| allocator.free(r);
+        owned_raws.deinit(allocator);
+    }
+    var inputs = std.ArrayList(parallel_exec.TxInput){};
+    defer {
+        for (inputs.items) |*inp| inp.decoded.deinit(allocator);
+        inputs.deinit(allocator);
+    }
+
+    // Tx 0: parallel transfer accumulating a deferred coinbase tip.
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[0], 0, sink, 1000, &.{}, 21_000, 2_000_000_000, false);
+    // Tx 1: forced serial with 0 priority fee (only flushPendingCoinbase mutates coinbase) + writes contract_hot slot 7.
+    var slot7 = [_]u8{0} ** 32;
+    slot7[31] = 7;
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[1], 0, contract_hot, 0, &slot7, 100_000, 1_000_000_000, true);
+    // Tx 2: reads BALANCE(coinbase); must see flushed tip from Tx 0 and re-execute serially.
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[2], 0, coinbase_reader, 0, &.{}, 100_000, 2_000_000_000, false);
+    // Tx 3: reads contract_hot slot 7; must observe Tx 1's serial SSTORE and re-execute serially.
+    var slot10 = [_]u8{0} ** 32;
+    slot10[31] = 10;
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[3], 0, contract_hot, 0, &slot10, 100_000, 2_000_000_000, false);
+    // Tx 4: forced serial CREATE deploying 1-byte runtime code [0x00].
+    const deploy_initcode = [_]u8{ 0x60, 0x01, 0x60, 0x00, 0xf3 };
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[4], 0, null, 0, &deploy_initcode, 100_000, 2_000_000_000, true);
+    // Tx 5: reads EXTCODESIZE(deployed_addr); must see Tx 4's deployed code and re-execute serially.
+    var addr_data = [_]u8{0} ** 32;
+    @memcpy(addr_data[12..32], &deployed_addr.bytes);
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[5], 0, code_reader, 0, &addr_data, 100_000, 2_000_000_000, false);
+    // Tx 6: forced serial call that writes storage then reverts inside a nested checkpoint.
+    try appendJournalTx(allocator, &owned_raws, &inputs, senders[6], 0, reverting_hot, 0, &.{}, 100_000, 2_000_000_000, true);
+    // Tx 7..9: disjoint parallel calls reading untouched base slot (contract_cold, 7).
+    for (0..3) |i| {
+        var dst_slot = [_]u8{0} ** 32;
+        dst_slot[31] = @intCast(10 + i);
+        try appendJournalTx(allocator, &owned_raws, &inputs, senders[7 + i], 0, contract_cold, 0, &dst_slot, 100_000, 2_000_000_000, false);
+    }
+
+    var pool = parallel_exec.WorkerPool.init(allocator);
+    defer pool.deinit();
+    var par_reusable = evm_backend.ReusableEvm.init(allocator);
+    defer par_reusable.deinit();
+
+    const cfg = parallel_exec.ParallelConfig{
+        .block_hash = block_hash,
+        .parent_hash = genesis_hash,
+        .block_number = 1,
+        .block_gas_limit = 30_000_000,
+        .max_block_blob_gas = null,
+        .chain_id = 1,
+        .validate_tx_chain_id = true,
+        .hardfork = .CANCUN,
+        .block_ctx = .{
+            .chain_id = 1,
+            .block_number = 1,
+            .block_timestamp = 1_700_000_012,
+            .block_difficulty = 0,
+            .block_prevrandao = 0,
+            .block_coinbase = coinbase,
+            .block_gas_limit = 30_000_000,
+            .block_base_fee = 1_000_000_000,
+            .blob_base_fee = 1,
+        },
+        .backend = .guillotine,
+        .reusable_evm = &par_reusable,
+        .pq_precompiles = false,
+        .record_touched = true,
+        .force_parallel = true,
+    };
+
+    var seq_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (seq_receipts.items) |r| r.deinit(allocator);
+        seq_receipts.deinit(allocator);
+    }
+    const seq_gas = try runSequential(allocator, &sm_seq, inputs.items, cfg, &seq_receipts);
+    const seq_root = try commitFlatBlock(&node_seq, &sm_seq, 1, genesis_hash, block_hash);
+    const seq_rr = try block_builder.computeReceiptsRoot(allocator, seq_receipts.items);
+
+    // With outer block checkpoint active: journal tracks serial dirty addresses and keeps all_dirty == false.
+    var adapter_par = host_adapter.HostAdapter{ .state = &sm_par };
+    var par_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (par_receipts.items) |r| r.deinit(allocator);
+        par_receipts.deinit(allocator);
+    }
+    try sm_par.checkpoint();
+    const par_res = (try parallel_exec.executeBlockParallel(
+        allocator,
+        &sm_par,
+        &adapter_par,
+        &node_par.flat,
+        exec.executor(),
+        &pool,
+        inputs.items,
+        cfg,
+        null,
+        &par_receipts,
+    )).?;
+    if (comptime @TypeOf(sm_par.journaled_state.read_storage_cache) != void) {
+        try std.testing.expect(!sm_par.journaled_state.read_storage_cache.contains(.{ .address = contract_cold, .slot = 7 }));
+    }
+    try std.testing.expectEqual(@as(u256, 1 + 21_000 * 1_000_000_000), try sm_par.getStorage(coinbase_reader, 0));
+    try std.testing.expectEqual(@as(u256, 44), try sm_par.getStorage(contract_hot, 10));
+    try std.testing.expectEqual(@as(u256, 1), try sm_par.getStorage(code_reader, 0));
+    try std.testing.expectEqual(@as(u256, 555), try sm_par.getStorage(reverting_hot, 7));
+    try std.testing.expectEqual(@as(u256, 100), try sm_par.getStorage(contract_cold, 10));
+    sm_par.commit();
+    const par_root = try commitFlatBlock(&node_par, &sm_par, 1, genesis_hash, block_hash);
+    const par_rr = try block_builder.computeReceiptsRoot(allocator, par_receipts.items);
+
+    try std.testing.expectEqual(seq_gas, par_res.cumulative_gas_used);
+    try std.testing.expectEqual(@as(usize, 4), par_res.committed_parallel);
+    try std.testing.expectEqual(@as(usize, 6), par_res.reexecuted_serial);
+    try std.testing.expectEqualSlices(u8, &seq_root, &par_root);
+    try std.testing.expectEqualSlices(u8, &seq_rr, &par_rr);
+
+    // Without outer checkpoint: safely degrades to all_dirty == true and re-validates untouched base storage.
+    var adapter_nocp = host_adapter.HostAdapter{ .state = &sm_nocp };
+    var nocp_receipts = std.ArrayList(primitives.Receipt.Receipt){};
+    defer {
+        for (nocp_receipts.items) |r| r.deinit(allocator);
+        nocp_receipts.deinit(allocator);
+    }
+    const nocp_res = (try parallel_exec.executeBlockParallel(
+        allocator,
+        &sm_nocp,
+        &adapter_nocp,
+        &node_nocp.flat,
+        exec.executor(),
+        &pool,
+        inputs.items,
+        cfg,
+        null,
+        &nocp_receipts,
+    )).?;
+    if (comptime @TypeOf(sm_nocp.journaled_state.read_storage_cache) != void) {
+        try std.testing.expect(sm_nocp.journaled_state.read_storage_cache.contains(.{ .address = contract_cold, .slot = 7 }));
+    }
+    const nocp_root = try commitFlatBlock(&node_nocp, &sm_nocp, 1, genesis_hash, block_hash);
+    const nocp_rr = try block_builder.computeReceiptsRoot(allocator, nocp_receipts.items);
+
+    try std.testing.expectEqual(seq_gas, nocp_res.cumulative_gas_used);
+    try std.testing.expectEqual(@as(usize, 4), nocp_res.committed_parallel);
+    try std.testing.expectEqual(@as(usize, 6), nocp_res.reexecuted_serial);
+    try std.testing.expectEqualSlices(u8, &seq_root, &nocp_root);
+    try std.testing.expectEqualSlices(u8, &seq_rr, &nocp_rr);
+}
