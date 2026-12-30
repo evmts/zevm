@@ -6833,11 +6833,43 @@ fn materializeImportedBlock(
     var cumulative_blob_gas_used: u64 = 0;
     var next_log_index: u32 = 0;
 
+    const StateRootPrepGuard = if (!zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) struct {
+        host: ?*runtime_full.FullNodeHost = null,
+
+        fn begin(self: *@This(), host: *runtime_full.FullNodeHost, parent_hash: [32]u8) ?*runtime_full.StateRootPrep {
+            if (self.host == null) {
+                const prep = host.beginStateRootPrep(parent_hash) orelse return null;
+                self.host = host;
+                return prep;
+            }
+            return host.activeStateRootPrep();
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.host) |host| {
+                host.node.prewarmer.cancelAndDrain();
+                host.finishStateRootPrep();
+                self.host = null;
+            }
+        }
+    } else struct {
+        fn deinit(_: *@This()) void {}
+    };
+    var prep_guard = StateRootPrepGuard{};
+    defer prep_guard.deinit();
+
     var ran_parallel = false;
     if (comptime NodeRuntime.full_node_enabled and evm_backend.guillotine_supported) {
         if (will_run_parallel_evm and prepared.recovery_failure == null) {
             if (options.prewarm_target) |pt| {
                 if (pt.rt.full) |host| {
+                    const state_root_prep = if (comptime !zevm_build_options.light_only_wasm)
+                        (if (!options.replay_only and options.state_root_hook != null and hardfork.isAtLeast(.BYZANTIUM))
+                            prep_guard.begin(host, block.header.parent_hash)
+                        else
+                            null)
+                    else
+                        null;
                     const par_inputs = try allocator.alloc(parallel_exec.TxInput, block.body.transactions.len);
                     defer allocator.free(par_inputs);
                     for (block.body.transactions, 0..) |tx_data, i| {
@@ -6874,6 +6906,7 @@ fn materializeImportedBlock(
                             .reusable_evm = options.reusable_evm,
                             .pq_precompiles = options.pq_precompiles,
                             .record_touched = preserved_empty_accounts != null,
+                            .state_root_prep = state_root_prep,
                         },
                         if (preserved_empty_accounts != null) &touched_accounts else null,
                         &receipts,
@@ -8344,6 +8377,258 @@ test "receipt commitment joins native work and preserves the root, bloom and enc
             defer invalid.wait();
             try std.testing.expectError(error.InvalidReceipt, invalid.finish());
             try std.testing.expect(!invalid.join.active);
+        }
+    }
+}
+
+test "StateRootPrep parallel signed imports join and revert before a valid sibling" {
+    if (comptime zevm_build_options.light_only_wasm or
+        !NodeRuntime.full_node_enabled or !evm_backend.guillotine_supported or
+        @import("builtin").single_threaded) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const expect = std.testing.expect;
+    const equal = std.testing.expectEqual;
+
+    // Four independent nonce-zero senders satisfy both parallel gates.
+    // Each transfer reads and writes the beneficiary. After the first
+    // accepted outcome, pending tips force the next one into serial replay.
+    const senders = genesis.DEV_ACCOUNTS[0..4];
+    const to = genesis.DEV_ACCOUNTS[8].address;
+    var producer = try NodeRuntime.init(allocator, .{});
+    defer producer.deinit();
+    const rt = &producer;
+    const parent = (try producer.blockchain.getBlockByNumber(0)).?;
+    producer.base_fee = try block_builder.expectedBaseFeePerGas(&parent.header);
+    producer.setCoinbase(to);
+    producer.setNextBlockTimestamp(parent.header.timestamp + 12);
+    for (senders) |dev_acct| {
+        const nonce: u64 = 0;
+        const data: []const u8 = &.{0x01};
+        const unsigned = primitives.Transaction.LegacyTransaction{
+            .nonce = nonce,
+            .gas_price = 10_000_000_000,
+            .gas_limit = 500_000,
+            .to = to,
+            .value = 1,
+            .data = data,
+            .v = 0,
+            .r = [_]u8{0} ** 32,
+            .s = [_]u8{0} ** 32,
+        };
+        const signed = try tx_encoding.signLegacyTransaction(allocator, unsigned, dev_acct.private_key, rt.chain_id);
+        const raw = try tx_encoding.encodeLegacyTransactionEnvelope(allocator, signed);
+        defer allocator.free(raw);
+        const tx_hash = tx_encoding.transactionHash(raw);
+        try rt.pool.setNonce(dev_acct.address, nonce);
+        try rt.pool.add(allocator, .{
+            .sender = dev_acct.address,
+            .nonce = signed.nonce,
+            .gas_limit = signed.gas_limit,
+            .max_fee_per_gas = signed.gas_price,
+            .max_priority_fee_per_gas = signed.gas_price,
+            .hash = tx_hash,
+            .to = signed.to,
+            .value = signed.value,
+            .input = signed.data,
+            .raw = &.{},
+            .v = signed.v,
+            .r = signed.r,
+            .s = signed.s,
+        });
+    }
+    try producer.mineBlocks(1, 12);
+    const good = (try producer.blockchain.getBlockByNumber(1)).?;
+    try equal(@as(usize, 4), good.body.transactions.len);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const datadir = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(datadir);
+    var dst = try NodeRuntime.init(allocator, .{
+        .datadir = datadir,
+        .storage_engine = .flat_lsm,
+        .cache_mb = 16,
+        .evm_backend = .guillotine,
+    });
+    defer dst.deinit();
+    const host = dst.full.?;
+    const prep = &host.state_root_prep;
+    try expect(host.exec.executor().parallelism() > 1);
+    try equal(good.header.parent_hash, host.node.head_hash);
+
+    // Observe the real capturing hook on both sides of its production join.
+    // Give the native worker a bounded opportunity to consume the first
+    // sender hint. Never push hints, wake the worker, or join it here.
+    const RootProbe = struct {
+        preview: runtime_full.PreviewRootHookCtx,
+        enabled: bool,
+
+        fn compute(raw: *anyopaque, a: std.mem.Allocator, state: *state_manager.StateManager) anyerror![32]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const scratch = &self.preview.host.state_root_prep;
+            try std.testing.expectEqual(self.enabled, scratch.active_block);
+            if (self.enabled) {
+                try std.testing.expect(scratch.worker_spawned);
+                var timer = try std.time.Timer.start();
+                while (scratch.processedCount() < 2) {
+                    if (timer.read() >= 5 * std.time.ns_per_s) return error.StateRootPrepTimeout;
+                    std.atomic.spinLoopHint();
+                }
+            }
+
+            const inner = self.preview.hook();
+            const root = try inner.compute(inner.ctx, a, state);
+            try std.testing.expect(!self.preview.host.prep_join.active);
+            try std.testing.expect(!scratch.worker_spawned);
+            try std.testing.expectEqual(self.enabled, scratch.isValidFor(self.preview.parent_hash));
+            if (self.enabled) {
+                // The initial coinbase hint is followed by the first sender.
+                try std.testing.expect(scratch.getAccountHash(scratch.ring[1].address) != null);
+            }
+            return root;
+        }
+    };
+
+    const Case = enum { gas, wrong_root, valid };
+    // Deny only the initial prep ring allocation for the control pass.
+    // Both passes retain parallel execution, root capture and the same host.
+    for ([_]bool{ false, true }) |with_prep| {
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        host.node.attachStateManager(&sm, good.header.parent_hash);
+        defer host.node.attachStateManager(&dst.state, host.node.head_hash);
+
+        for ([_]Case{ .gas, .wrong_root, .valid }) |which| {
+            var block = good;
+            switch (which) {
+                // The first transaction fits exactly by its declared limit.
+                // The second has less than 500,000 gas remaining.
+                .gas => block.header.gas_limit = 500_000,
+                .wrong_root => block.header.state_root[0] ^= 0xff,
+                .valid => {},
+            }
+            if (which != .valid) {
+                const header = try primitives.BlockHeader.rlpEncode(&block.header, allocator);
+                defer allocator.free(header);
+                block.hash = primitives.Hash.keccak256(header);
+                try expect(!std.mem.eql(u8, &block.hash, &good.hash));
+            }
+
+            var denied = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+            const original_allocator = prep.allocator;
+            if (!with_prep) {
+                try equal(@as(usize, 0), prep.ring.len);
+                prep.allocator = denied.allocator();
+            }
+            defer prep.allocator = original_allocator;
+
+            var hints = prewarmer_mod.OwnedBlockHints{};
+            defer hints.deinit(allocator);
+            var target = PrewarmTarget{ .rt = &dst, .hints = &hints };
+            var captured = engine_pending.CapturedBlock{};
+            defer captured.deinit(allocator);
+            var probe = RootProbe{
+                .enabled = with_prep,
+                .preview = .{
+                    .host = host,
+                    .parent_hash = block.header.parent_hash,
+                    .prune_empty = true,
+                    .capture_layer = true,
+                    .block_number = block.header.number,
+                    .block_hash = block.hash,
+                },
+            };
+            defer probe.preview.deinit();
+
+            const result = materializeImportedBlock(
+                allocator,
+                &sm,
+                &dst.blockchain,
+                &dst.receipt_index,
+                &dst.log_index,
+                dst.chain_id,
+                dst.hardfork_config,
+                dst.blob_base_fee,
+                block,
+                .{
+                    .backend = dst.evm_backend,
+                    .validate_tx_chain_id = true,
+                    .reject_commitment_mismatch = true,
+                    .strict = which == .valid,
+                    .reusable_evm = &dst.reusable_evm,
+                    .prewarm_target = &target,
+                    .state_root_hook = .{ .ctx = @ptrCast(&probe), .compute = RootProbe.compute },
+                    .capture = .{ .staged = &captured.receipts },
+                },
+            );
+
+            // Check immediately on return, before any test-owned cleanup.
+            try expect(!prep.active_block);
+            try expect(!prep.worker_spawned);
+            try expect(!host.prep_join.active);
+            try expect(prep.db == null and prep.runner == null);
+            try expect(host.parallel_pool.evms.len >= 2);
+            const tail = prep.tail.load(.acquire);
+            if (with_prep) {
+                try expect(tail > 1 and tail <= prep.ring.len);
+                try expect(prep.worker_exited.load(.acquire));
+                try equal(to.bytes, prep.ring[0].address);
+                try equal(@as(usize, 0), prep.dropped_items);
+
+                // On the gas failure a fast-path second transaction would
+                // fail BEFORE streaming. Its sender hint proves the serial
+                // fallback streamed before discovering insufficient gas.
+                var hinted: usize = 0;
+                for (senders) |account| {
+                    var hits: usize = 0;
+                    for (prep.ring[0..tail]) |item| {
+                        if (std.mem.eql(u8, &item.address, &account.address.bytes)) hits += 1;
+                    }
+                    if (hits != 0) hinted += 1;
+                    if (std.mem.eql(u8, &prep.ring[1].address, &account.address.bytes)) {
+                        // First sender plus its accepted account write.
+                        try expect(hits >= 2);
+                    }
+                }
+                const expected_hints: usize = if (which == .gas) 2 else senders.len;
+                try equal(expected_hints, hinted);
+            } else {
+                try expect(denied.has_induced_failure);
+                try equal(@as(usize, 0), tail);
+            }
+
+            switch (which) {
+                .gas => {
+                    try std.testing.expectError(error.BlockGasLimitExceeded, result);
+                    try expect(probe.preview.staged_layer == null);
+                },
+                .wrong_root => try std.testing.expectError(error.ChainRlpStateRootMismatch, result),
+                .valid => {
+                    const stats = try result;
+                    try equal(senders.len, stats.transaction_count);
+                    try equal(senders.len, stats.receipt_count);
+                    try expect(!stats.state_root_mismatch);
+                    try expect(!stats.receipt_root_mismatch);
+                    try expect(!stats.logs_bloom_mismatch);
+                },
+            }
+            if (which != .gas) {
+                try expect(probe.preview.staged_layer != null);
+                try equal(good.header.state_root, probe.preview.staged_layer.?.state_root);
+            }
+
+            // The same overlay must survive both rejected siblings without
+            // a test-side revert or reset. Compare all funded dev accounts,
+            // including the beneficiary, against the independent producer
+            // on success and the untouched canonical parent on failure.
+            const reference = if (which == .valid) &producer.state else &dst.state;
+            for (genesis.DEV_ACCOUNTS) |account| {
+                try equal(try reference.getNonce(account.address), try sm.getNonce(account.address));
+                try equal(try reference.getBalance(account.address), try sm.getBalance(account.address));
+            }
+            try equal(good.header.parent_hash, host.node.head_hash);
+            try equal(@as(u64, 0), dst.head_block_number);
         }
     }
 }

@@ -20,6 +20,7 @@ const telemetry = @import("../telemetry.zig");
 const sender_recovery = @import("sender_recovery.zig");
 const executor_mod = @import("../platform/executor.zig");
 const flat_db = @import("../flat/flat_db.zig");
+const block_commit = @import("../fullnode/block_commit.zig");
 const parallel_state = @import("parallel_state.zig");
 
 pub const max_workers: usize = 16;
@@ -115,6 +116,7 @@ pub const ParallelConfig = struct {
     pq_precompiles: bool,
     record_touched: bool,
     force_parallel: bool = false,
+    state_root_prep: ?*block_commit.StateRootPrep = null,
 };
 
 pub const ParallelResult = struct {
@@ -622,6 +624,10 @@ fn commitOutcomes(
     var dirty_storage_addrs = std.AutoHashMapUnmanaged([20]u8, void).empty;
     defer dirty_storage_addrs.deinit(allocator);
 
+    if (cfg.state_root_prep) |prep| {
+        if (inputs.len > 0) prep.pushAccount(cfg.block_ctx.block_coinbase.bytes);
+    }
+
     for (inputs, outcomes, 0..) |inp, *out, tx_index| {
         const remaining_gas = std.math.sub(u64, cfg.block_gas_limit, cumulative_gas) catch
             return error.BlockGasLimitExceeded;
@@ -640,6 +646,9 @@ fn commitOutcomes(
                 if (out.blob_gas_used > rem_b) return error.TooManyBlobs;
             }
             try applyOutcomeWrites(allocator, sm, adapter, out, &dirty_accounts, &dirty_storage, &dirty_storage_addrs);
+            if (cfg.state_root_prep) |prep| {
+                streamAcceptedOutcome(prep, &inp, out);
+            }
             if (touched_accounts) |touched| {
                 try touched.put(inp.sender, {});
                 try touched.put(cfg.block_ctx.block_coinbase, {});
@@ -669,6 +678,9 @@ fn commitOutcomes(
         }
 
         try flushPendingCoinbase(sm, adapter, cfg.block_ctx.block_coinbase, &pending_coinbase_tip, &coinbase_touched);
+        if (cfg.state_root_prep) |prep| {
+            streamFallbackHints(prep, &inp, out);
+        }
         try executeSerialFallback(
             allocator,
             sm,
@@ -705,6 +717,34 @@ const DirtyStorageMap = std.HashMapUnmanaged(
     parallel_state.StorageKeyContext,
     std.hash_map.default_max_load_percentage,
 );
+
+fn streamAcceptedOutcome(
+    prep: *block_commit.StateRootPrep,
+    inp: *const TxInput,
+    out: *const TxOutcome,
+) void {
+    prep.pushAccount(inp.sender.bytes);
+    if (out.success) {
+        if (inp.tx.to) |to| prep.pushAccount(to.bytes);
+    }
+    for (out.write_accounts) |w| prep.pushAccount(w.address);
+    for (out.write_storage) |sw| prep.pushStorage(sw.address, sw.slot);
+    prep.wakeWorker();
+}
+
+fn streamFallbackHints(
+    prep: *block_commit.StateRootPrep,
+    inp: *const TxInput,
+    out: *const TxOutcome,
+) void {
+    prep.pushAccount(inp.sender.bytes);
+    if (inp.tx.to) |to| prep.pushAccount(to.bytes);
+    if (!out.force_serial) {
+        for (out.write_accounts) |w| prep.pushAccount(w.address);
+        for (out.write_storage) |sw| prep.pushStorage(sw.address, sw.slot);
+    }
+    prep.wakeWorker();
+}
 
 fn validateOutcome(
     sm: *state_manager.StateManager,

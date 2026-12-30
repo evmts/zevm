@@ -27,6 +27,504 @@ pub const CommitInput = struct {
     expected_state_root: ?[32]u8 = null,
     /// When true (Spurious Dragon+ / EIP-161), touched empty accounts are pruned.
     prune_empty: bool = true,
+    /// Optional pipelined state-root preparation built during execution.
+    prepared: ?*StateRootPrep = null,
+};
+
+/// OS-free single-task spawn/join seam used by `StateRootPrep`.
+/// Native hosts bind this to a private `NativeExecutor.Join` so preparation
+/// never interferes with shared `advisory_wg` drains (receipts/body/prewarm).
+pub const PrepRunner = struct {
+    ptr: *anyopaque,
+    spawn: *const fn (ptr: *anyopaque, task: executor_mod.Task) bool,
+    join: *const fn (ptr: *anyopaque) void,
+};
+
+/// Persistent bounded scratch for pipelining immutable state-root preparation
+/// (dirty address/slot hashing and immutable parent PathTrie path loading) with
+/// block execution. Pure OS-free: producer pushes are wait-free into a bounded
+/// SPSC ring, one background worker owns the scratch maps while active, and
+/// `block_commit` reads them lock-free after `stopAndJoin()`.
+pub const StateRootPrep = struct {
+    const Hash32Ctx = read_cache.FixedBytesContext(32);
+    const Hash64Ctx = read_cache.FixedBytesContext(64);
+    const hash_load_pct = std.hash_map.default_max_load_percentage;
+
+    pub const ring_cap: usize = 4096;
+    const ring_mask: usize = ring_cap - 1;
+    const spin_limit: usize = 2048;
+
+    pub const max_account_hashes: usize = 8192;
+    pub const max_slot_hashes: usize = 32768;
+    pub const max_trie_account_nodes: usize = 16384;
+    pub const max_trie_storage_nodes: usize = 65536;
+    pub const max_node_bytes: usize = 16 * 1024 * 1024;
+    const retain_arena_bytes: usize = 4 * 1024 * 1024;
+
+    const PrepItem = struct {
+        address: [20]u8,
+        is_storage: bool,
+        slot: u256 = 0,
+    };
+
+    // Producer-owned fields & SPSC tail.
+    allocator: std.mem.Allocator,
+    ring: []PrepItem = &.{},
+    db: ?*flat_db.FlatDb = null,
+    runner: ?PrepRunner = null,
+    parent_hash: [32]u8 = [_]u8{0} ** 32,
+    active_block: bool = false,
+    worker_spawned: bool = false,
+    cached_head: usize = 0,
+    dropped_items: usize = 0,
+    tail: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    // Single-worker-owned while running; immutable & lock-free after stopAndJoin().
+    account_hashes: std.AutoHashMapUnmanaged([20]u8, [32]u8) = .empty,
+    slot_hashes: std.AutoHashMapUnmanaged(u256, [32]u8) = .empty,
+    prepped_accounts: std.HashMapUnmanaged([32]u8, void, Hash32Ctx, hash_load_pct) = .empty,
+    prepped_slots: std.HashMapUnmanaged([64]u8, void, Hash64Ctx, hash_load_pct) = .empty,
+    trie_accounts: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    trie_storage: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    node_arena: std.heap.ArenaAllocator,
+    worker_scratch: std.ArrayList(u8) = .{},
+    node_bytes: usize = 0,
+    account_root_rlp: ?[]const u8 = null,
+    account_root_loaded: bool = false,
+
+    // Worker-written atomics.
+    head: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    processed_items: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    worker_exited: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn init(allocator: std.mem.Allocator) StateRootPrep {
+        return .{
+            .allocator = allocator,
+            .node_arena = std.heap.ArenaAllocator.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *StateRootPrep) void {
+        self.stopAndJoin();
+        self.trie_accounts.deinit(self.allocator);
+        self.trie_storage.deinit(self.allocator);
+        self.prepped_accounts.deinit(self.allocator);
+        self.prepped_slots.deinit(self.allocator);
+        self.account_hashes.deinit(self.allocator);
+        self.slot_hashes.deinit(self.allocator);
+        self.worker_scratch.deinit(self.allocator);
+        self.node_arena.deinit();
+        if (self.ring.len > 0) {
+            self.allocator.free(self.ring);
+            self.ring = &.{};
+        }
+        self.active_block = false;
+        self.db = null;
+        self.runner = null;
+    }
+
+    pub fn begin(
+        self: *StateRootPrep,
+        db: *flat_db.FlatDb,
+        runner: PrepRunner,
+        parent_hash: [32]u8,
+    ) !void {
+        self.stopAndJoin();
+        self.resetState();
+        if (self.ring.len == 0) {
+            self.ring = try self.allocator.alloc(PrepItem, ring_cap);
+        }
+        self.db = db;
+        self.runner = runner;
+        self.parent_hash = parent_hash;
+        self.cached_head = 0;
+        self.dropped_items = 0;
+        self.head.store(0, .monotonic);
+        self.tail.store(0, .monotonic);
+        self.processed_items.store(0, .monotonic);
+        self.stop.store(false, .monotonic);
+        self.worker_exited.store(false, .monotonic);
+        self.active_block = true;
+    }
+
+    fn resetState(self: *StateRootPrep) void {
+        self.trie_accounts.clearRetainingCapacity();
+        self.trie_storage.clearRetainingCapacity();
+        self.prepped_accounts.clearRetainingCapacity();
+        self.prepped_slots.clearRetainingCapacity();
+        self.account_hashes.clearRetainingCapacity();
+        self.slot_hashes.clearRetainingCapacity();
+        self.worker_scratch.clearRetainingCapacity();
+        _ = self.node_arena.reset(.{ .retain_with_limit = retain_arena_bytes });
+        self.node_bytes = 0;
+        self.account_root_rlp = null;
+        self.account_root_loaded = false;
+    }
+
+    pub fn stopAndJoin(self: *StateRootPrep) void {
+        self.stop.store(true, .release);
+        if (self.worker_spawned) {
+            if (self.runner) |r| r.join(r.ptr);
+            self.worker_spawned = false;
+        }
+    }
+
+    pub fn finish(self: *StateRootPrep) void {
+        self.stopAndJoin();
+        self.active_block = false;
+        self.db = null;
+        self.runner = null;
+    }
+
+    pub fn isValidFor(self: *const StateRootPrep, parent_hash: [32]u8) bool {
+        return self.active_block and
+            !self.worker_spawned and
+            std.mem.eql(u8, &self.parent_hash, &parent_hash);
+    }
+
+    pub fn pushAccount(self: *StateRootPrep, address: [20]u8) void {
+        if (!self.active_block) return;
+        self.pushItem(.{ .address = address, .is_storage = false });
+    }
+
+    pub fn pushStorage(self: *StateRootPrep, address: [20]u8, slot: u256) void {
+        if (!self.active_block) return;
+        self.pushItem(.{ .address = address, .is_storage = true, .slot = slot });
+    }
+
+    fn pushItem(self: *StateRootPrep, item: PrepItem) void {
+        const t = self.tail.load(.monotonic);
+        if (t -% self.cached_head >= ring_cap) {
+            self.cached_head = self.head.load(.acquire);
+            if (t -% self.cached_head >= ring_cap) {
+                self.dropped_items += 1;
+                return;
+            }
+        }
+        self.ring[t & ring_mask] = item;
+        self.tail.store(t +% 1, .release);
+    }
+
+    pub fn wakeWorker(self: *StateRootPrep) void {
+        if (!self.active_block) return;
+        if (self.stop.load(.monotonic)) return;
+        const r = self.runner orelse return;
+        if (self.worker_spawned) {
+            if (!self.worker_exited.load(.acquire)) return;
+            r.join(r.ptr);
+            self.worker_spawned = false;
+        }
+        if (self.head.load(.acquire) == self.tail.load(.monotonic)) return;
+        self.worker_exited.store(false, .monotonic);
+        if (r.spawn(r.ptr, .{ .ctx = @ptrCast(self), .run = workerEntry })) {
+            self.worker_spawned = true;
+        }
+    }
+
+    pub fn pendingCount(self: *const StateRootPrep) usize {
+        return self.tail.load(.acquire) -% self.head.load(.acquire);
+    }
+
+    pub fn processedCount(self: *const StateRootPrep) usize {
+        return self.processed_items.load(.acquire);
+    }
+
+    pub fn getAccountHash(self: *const StateRootPrep, address: [20]u8) ?[32]u8 {
+        if (self.account_hashes.count() == 0) return null;
+        return self.account_hashes.get(address);
+    }
+
+    pub fn getSlotHash(self: *const StateRootPrep, slot: u256) ?[32]u8 {
+        if (self.slot_hashes.count() == 0) return null;
+        return self.slot_hashes.get(slot);
+    }
+
+    pub fn isAccountPathPrepped(self: *const StateRootPrep, account_hash: [32]u8) bool {
+        if (self.prepped_accounts.count() == 0) return false;
+        return self.prepped_accounts.contains(account_hash);
+    }
+
+    pub fn getTrieAccount(self: *const StateRootPrep, path_encoded: []const u8) ??[]const u8 {
+        if (self.trie_accounts.count() == 0) return null;
+        return self.trie_accounts.get(path_encoded);
+    }
+
+    pub fn getTrieStorage(self: *const StateRootPrep, storage_path_encoded: []const u8) ??[]const u8 {
+        if (self.trie_storage.count() == 0) return null;
+        return self.trie_storage.get(storage_path_encoded);
+    }
+
+    fn workerEntry(raw: *anyopaque) void {
+        const self: *StateRootPrep = @ptrCast(@alignCast(raw));
+        defer self.worker_exited.store(true, .release);
+        self.drainLoop();
+    }
+
+    fn drainLoop(self: *StateRootPrep) void {
+        var h = self.head.load(.monotonic);
+        while (true) {
+            if (self.stop.load(.acquire)) return;
+            const t = self.tail.load(.acquire);
+            if (h == t) {
+                var spun: usize = 0;
+                var got_more = false;
+                while (spun < spin_limit) : (spun += 1) {
+                    if (self.stop.load(.acquire)) return;
+                    if (self.tail.load(.acquire) != h) {
+                        got_more = true;
+                        break;
+                    }
+                    std.atomic.spinLoopHint();
+                }
+                if (!got_more) return;
+                continue;
+            }
+            const item = self.ring[h & ring_mask];
+            h +%= 1;
+            self.head.store(h, .release);
+            self.processItem(item);
+            self.processed_items.store(self.processed_items.load(.monotonic) +% 1, .release);
+        }
+    }
+
+    fn processItem(self: *StateRootPrep, item: PrepItem) void {
+        const db = self.db orelse return;
+        const ah = self.ensureAccountHashAndPath(db, item.address);
+        if (!item.is_storage) return;
+        if (self.stop.load(.acquire)) return;
+        const sh = self.ensureSlotHash(item.slot);
+        self.walkStoragePath(db, ah, sh);
+    }
+
+    fn ensureAccountHashAndPath(self: *StateRootPrep, db: *flat_db.FlatDb, address: [20]u8) [32]u8 {
+        if (self.account_hashes.get(address)) |ah| {
+            if (!self.prepped_accounts.contains(ah) and !self.stop.load(.acquire)) {
+                self.walkAccountPath(db, ah);
+            }
+            return ah;
+        }
+        const ah = flat_keys.accountHash(address);
+        if (self.account_hashes.count() < max_account_hashes) {
+            self.account_hashes.put(self.allocator, address, ah) catch return ah;
+        }
+        if (self.stop.load(.acquire)) return ah;
+        self.walkAccountPath(db, ah);
+        return ah;
+    }
+
+    fn ensureSlotHash(self: *StateRootPrep, slot: u256) [32]u8 {
+        if (self.slot_hashes.get(slot)) |sh| return sh;
+        const sh = flat_keys.slotHash(slot);
+        if (self.slot_hashes.count() < max_slot_hashes) {
+            self.slot_hashes.put(self.allocator, slot, sh) catch return sh;
+        }
+        return sh;
+    }
+
+    fn storeTrieNode(
+        self: *StateRootPrep,
+        map: *std.StringHashMapUnmanaged(?[]const u8),
+        max_entries: usize,
+        key: []const u8,
+        value: ?[]const u8,
+    ) bool {
+        if (map.contains(key)) return true;
+        const val_len: usize = if (value) |v| v.len else 0;
+        const needed = std.math.add(usize, key.len, val_len) catch return false;
+        if (map.count() >= max_entries or needed > max_node_bytes -| self.node_bytes) return false;
+        map.ensureUnusedCapacity(self.allocator, 1) catch return false;
+        const arena = self.node_arena.allocator();
+        const dup_key = arena.dupe(u8, key) catch return false;
+        self.node_bytes += key.len;
+        const dup_val: ?[]const u8 = if (value) |v| (arena.dupe(u8, v) catch return false) else null;
+        map.putAssumeCapacityNoClobber(dup_key, dup_val);
+        self.node_bytes += val_len;
+        return true;
+    }
+
+    fn walkAccountPath(self: *StateRootPrep, db: *flat_db.FlatDb, account_hash: [32]u8) void {
+        if (self.prepped_accounts.contains(account_hash)) return;
+
+        if (!self.account_root_loaded) {
+            if (self.stop.load(.acquire)) return;
+            const root_pk = path_key.encodePath(&.{});
+            self.worker_scratch.clearRetainingCapacity();
+            const found = db.getTrieAccount(
+                self.parent_hash,
+                root_pk.slice(),
+                &self.worker_scratch,
+                self.allocator,
+            ) catch return;
+            if (!found) {
+                if (!self.storeTrieNode(&self.trie_accounts, max_trie_account_nodes, root_pk.slice(), null)) return;
+                self.account_root_rlp = null;
+                self.account_root_loaded = true;
+                if (self.prepped_accounts.count() < max_account_hashes) {
+                    self.prepped_accounts.put(self.allocator, account_hash, {}) catch return;
+                }
+                return;
+            }
+            if (!self.storeTrieNode(&self.trie_accounts, max_trie_account_nodes, root_pk.slice(), self.worker_scratch.items)) return;
+            if (self.trie_accounts.get(root_pk.slice())) |maybe_root| {
+                self.account_root_rlp = maybe_root;
+                self.account_root_loaded = true;
+            } else {
+                return;
+            }
+        }
+
+        const root_rlp = self.account_root_rlp orelse {
+            if (self.prepped_accounts.count() < max_account_hashes) {
+                self.prepped_accounts.put(self.allocator, account_hash, {}) catch return;
+            }
+            return;
+        };
+
+        const nibs = path_key.Nibbles.fromHash(account_hash);
+        const first_step = node_codec.nextChildOnPath(root_rlp, &nibs.buf, 0) catch return;
+        var depth: usize = switch (first_step) {
+            .done => {
+                if (self.prepped_accounts.count() < max_account_hashes) {
+                    self.prepped_accounts.put(self.allocator, account_hash, {}) catch return;
+                }
+                return;
+            },
+            .descend => |next_depth| next_depth,
+        };
+
+        while (depth < path_key.max_nibbles) {
+            if (self.stop.load(.acquire)) return;
+            const pk = path_key.encodePath(nibs.buf[0..depth]);
+            if (self.trie_accounts.get(pk.slice())) |maybe_cached| {
+                const cached_rlp = maybe_cached orelse break;
+                const step = node_codec.nextChildOnPath(cached_rlp, &nibs.buf, depth) catch return;
+                switch (step) {
+                    .done => break,
+                    .descend => |next_depth| depth = next_depth,
+                }
+                continue;
+            }
+            self.worker_scratch.clearRetainingCapacity();
+            const found = db.getTrieAccount(
+                self.parent_hash,
+                pk.slice(),
+                &self.worker_scratch,
+                self.allocator,
+            ) catch return;
+            if (!found) {
+                if (!self.storeTrieNode(&self.trie_accounts, max_trie_account_nodes, pk.slice(), null)) return;
+                break;
+            }
+            if (!self.storeTrieNode(&self.trie_accounts, max_trie_account_nodes, pk.slice(), self.worker_scratch.items)) return;
+            const step = node_codec.nextChildOnPath(self.worker_scratch.items, &nibs.buf, depth) catch return;
+            switch (step) {
+                .done => break,
+                .descend => |next_depth| depth = next_depth,
+            }
+        }
+
+        if (self.prepped_accounts.count() < max_account_hashes) {
+            self.prepped_accounts.put(self.allocator, account_hash, {}) catch return;
+        }
+    }
+
+    fn walkStoragePath(
+        self: *StateRootPrep,
+        db: *flat_db.FlatDb,
+        account_hash: [32]u8,
+        slot_hash: [32]u8,
+    ) void {
+        const pair = flat_keys.storageKey(account_hash, slot_hash);
+        if (self.prepped_slots.contains(pair)) return;
+        if (self.stop.load(.acquire)) return;
+
+        const nibs = path_key.Nibbles.fromHash(slot_hash);
+        const root_sk = path_key.encodeStoragePath(account_hash, &.{});
+        var depth: usize = 0;
+
+        if (self.trie_storage.get(root_sk.slice())) |maybe_root| {
+            const root_rlp = maybe_root orelse {
+                if (self.prepped_slots.count() < max_slot_hashes) {
+                    self.prepped_slots.put(self.allocator, pair, {}) catch return;
+                }
+                return;
+            };
+            const first_step = node_codec.nextChildOnPath(root_rlp, &nibs.buf, 0) catch return;
+            depth = switch (first_step) {
+                .done => {
+                    if (self.prepped_slots.count() < max_slot_hashes) {
+                        self.prepped_slots.put(self.allocator, pair, {}) catch return;
+                    }
+                    return;
+                },
+                .descend => |next_depth| next_depth,
+            };
+        } else {
+            self.worker_scratch.clearRetainingCapacity();
+            const found = db.getTrieStorage(
+                self.parent_hash,
+                account_hash,
+                root_sk.slice(),
+                &self.worker_scratch,
+                self.allocator,
+            ) catch return;
+            if (!found) {
+                if (!self.storeTrieNode(&self.trie_storage, max_trie_storage_nodes, root_sk.slice(), null)) return;
+                if (self.prepped_slots.count() < max_slot_hashes) {
+                    self.prepped_slots.put(self.allocator, pair, {}) catch return;
+                }
+                return;
+            }
+            if (!self.storeTrieNode(&self.trie_storage, max_trie_storage_nodes, root_sk.slice(), self.worker_scratch.items)) return;
+            const first_step = node_codec.nextChildOnPath(self.worker_scratch.items, &nibs.buf, 0) catch return;
+            depth = switch (first_step) {
+                .done => {
+                    if (self.prepped_slots.count() < max_slot_hashes) {
+                        self.prepped_slots.put(self.allocator, pair, {}) catch return;
+                    }
+                    return;
+                },
+                .descend => |next_depth| next_depth,
+            };
+        }
+
+        while (depth < path_key.max_nibbles) {
+            if (self.stop.load(.acquire)) return;
+            const sk = path_key.encodeStoragePath(account_hash, nibs.buf[0..depth]);
+            if (self.trie_storage.get(sk.slice())) |maybe_cached| {
+                const cached_rlp = maybe_cached orelse break;
+                const step = node_codec.nextChildOnPath(cached_rlp, &nibs.buf, depth) catch return;
+                switch (step) {
+                    .done => break,
+                    .descend => |next_depth| depth = next_depth,
+                }
+                continue;
+            }
+            self.worker_scratch.clearRetainingCapacity();
+            const found = db.getTrieStorage(
+                self.parent_hash,
+                account_hash,
+                sk.slice(),
+                &self.worker_scratch,
+                self.allocator,
+            ) catch return;
+            if (!found) {
+                if (!self.storeTrieNode(&self.trie_storage, max_trie_storage_nodes, sk.slice(), null)) return;
+                break;
+            }
+            if (!self.storeTrieNode(&self.trie_storage, max_trie_storage_nodes, sk.slice(), self.worker_scratch.items)) return;
+            const step = node_codec.nextChildOnPath(self.worker_scratch.items, &nibs.buf, depth) catch return;
+            switch (step) {
+                .done => break,
+                .descend => |next_depth| depth = next_depth,
+            }
+        }
+
+        if (self.prepped_slots.count() < max_slot_hashes) {
+            self.prepped_slots.put(self.allocator, pair, {}) catch return;
+        }
+    }
 };
 
 /// Computes the state root of `sm`'s current dirty overlay atop `db` at
@@ -48,7 +546,7 @@ pub fn computePreviewStateRoot(
         flat_codec.empty_trie_root,
     );
     defer scratch.deinit();
-    return buildLayerAndRoot(allocator, db, exec, sm, parent_hash, prune_empty, &scratch);
+    return buildLayerAndRoot(allocator, db, exec, sm, parent_hash, prune_empty, &scratch, null);
 }
 
 /// Builds a `BlockLayer` and canonical `PathTrie` root from the dirty overlay.
@@ -62,6 +560,7 @@ pub fn buildBlockLayer(
     sm: *state_manager.StateManager,
     input: CommitInput,
 ) !flat_layer.BlockLayer {
+    if (input.prepared) |prep| prep.stopAndJoin();
     try db.ensureKnownTip(input.parent_hash);
     var layer = flat_layer.BlockLayer.init(
         allocator,
@@ -80,6 +579,7 @@ pub fn buildBlockLayer(
         input.parent_hash,
         input.prune_empty,
         &layer,
+        input.prepared,
     );
     if (input.expected_state_root) |expected| {
         if (!std.mem.eql(u8, &state_root, &expected)) return error.InvalidStateRoot;
@@ -221,7 +721,7 @@ pub fn rewindPersistedBlock(
 
     var storage_roots = std.AutoHashMapUnmanaged([32]u8, [32]u8).empty;
     defer storage_roots.deinit(allocator);
-    try runParallelStorageTries(allocator, db, exec, persisted.hash, &scratch_layer, &slots_by_acct, &storage_roots, &.{});
+    try runParallelStorageTries(allocator, db, exec, persisted.hash, &scratch_layer, &slots_by_acct, &storage_roots, &.{}, null);
 
     // Every contract whose storage was rewound must match its pre-image storage_root.
     var sr_it = storage_roots.iterator();
@@ -333,6 +833,7 @@ const AccountTriePrefetchCtx = struct {
     parent_hash: [32]u8,
     root_rlp: []const u8,
     entries: []const DirtyAccount,
+    prepared: ?*const StateRootPrep = null,
 
     fn runItem(
         raw: *anyopaque,
@@ -342,7 +843,11 @@ const AccountTriePrefetchCtx = struct {
         remaining_work: *const std.atomic.Value(usize),
     ) void {
         const self: *const AccountTriePrefetchCtx = @ptrCast(@alignCast(raw));
-        const nibs = path_key.Nibbles.fromHash(self.entries[index].account_hash);
+        const ah = self.entries[index].account_hash;
+        if (self.prepared) |prep| {
+            if (prep.isAccountPathPrepped(ah)) return;
+        }
+        const nibs = path_key.Nibbles.fromHash(ah);
         const first_step = node_codec.nextChildOnPath(self.root_rlp, &nibs.buf, 0) catch return;
         var depth: usize = switch (first_step) {
             .done => return,
@@ -351,6 +856,17 @@ const AccountTriePrefetchCtx = struct {
         while (depth < path_key.max_nibbles) {
             if (remaining_work.load(.acquire) == 0) return;
             const pk = path_key.encodePath(nibs.buf[0..depth]);
+            if (self.prepared) |prep| {
+                if (prep.getTrieAccount(pk.slice())) |maybe_cached| {
+                    const bytes = maybe_cached orelse return;
+                    const step = node_codec.nextChildOnPath(bytes, &nibs.buf, depth) catch return;
+                    switch (step) {
+                        .done => return,
+                        .descend => |next_depth| depth = next_depth,
+                    }
+                    continue;
+                }
+            }
             scratch.clearRetainingCapacity();
             const found = self.db.getTrieAccount(self.parent_hash, pk.slice(), scratch, allocator) catch return;
             if (!found) return;
@@ -384,7 +900,13 @@ fn buildLayerAndRoot(
     parent_hash: [32]u8,
     prune_empty: bool,
     layer: *flat_layer.BlockLayer,
+    prepared: ?*StateRootPrep,
 ) ![32]u8 {
+    const active_prep: ?*const StateRootPrep = if (prepared) |prep| blk: {
+        prep.stopAndJoin();
+        break :blk if (prep.isValidFor(parent_hash)) prep else null;
+    } else null;
+
     var dirty_addrs = std.AutoHashMapUnmanaged(primitives.Address, void).empty;
     defer dirty_addrs.deinit(allocator);
     try collectDirtyAddresses(allocator, sm, &dirty_addrs);
@@ -396,15 +918,19 @@ fn buildLayerAndRoot(
         var addr_it = dirty_addrs.keyIterator();
         while (addr_it.next()) |addr_ptr| {
             const addr = addr_ptr.*;
+            const ah = if (active_prep) |prep|
+                prep.getAccountHash(addr.bytes) orelse db.cache.accountHash(addr.bytes)
+            else
+                db.cache.accountHash(addr.bytes);
             dirty_entries[di] = .{
                 .addr = addr,
-                .account_hash = db.cache.accountHash(addr.bytes),
+                .account_hash = ah,
             };
             di += 1;
         }
     }
 
-    try stageWipesAndCode(sm, layer, &db.cache);
+    try stageWipesAndCode(sm, layer, &db.cache, active_prep);
 
     var slots_by_acct = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
     defer {
@@ -412,7 +938,7 @@ fn buildLayerAndRoot(
         while (it.next()) |list| list.deinit(allocator);
         slots_by_acct.deinit(allocator);
     }
-    try stageDirtyStorage(allocator, exec, sm, layer, &db.cache, &slots_by_acct);
+    try stageDirtyStorage(allocator, exec, sm, layer, &db.cache, active_prep, &slots_by_acct);
 
     // Parallel per-contract (and 16-way split heavy-contract) storage trie
     // merkleization via `platform.Executor`, overlapping account-trie path
@@ -430,6 +956,7 @@ fn buildLayerAndRoot(
         &slots_by_acct,
         &storage_roots,
         dirty_entries,
+        active_prep,
     );
     if (prof) |p| p.storage_roots_ns +|= telemetry.elapsedNs(t_stor);
 
@@ -443,6 +970,7 @@ fn buildLayerAndRoot(
         layer,
         dirty_entries,
         &storage_roots,
+        active_prep,
     );
 }
 
@@ -450,11 +978,24 @@ fn stageWipesAndCode(
     sm: *state_manager.StateManager,
     layer: *flat_layer.BlockLayer,
     hashes: *read_cache.ReadCache,
+    prepared: ?*const StateRootPrep,
 ) !void {
     var cleared_it = sm.clearedStorageAccounts();
-    while (cleared_it.next()) |addr| try layer.markStorageWiped(hashes.accountHash(addr.bytes));
+    while (cleared_it.next()) |addr| {
+        const ah = if (prepared) |prep|
+            prep.getAccountHash(addr.bytes) orelse hashes.accountHash(addr.bytes)
+        else
+            hashes.accountHash(addr.bytes);
+        try layer.markStorageWiped(ah);
+    }
     var deleted_it = sm.deletedAccounts();
-    while (deleted_it.next()) |addr| try layer.markStorageWiped(hashes.accountHash(addr.bytes));
+    while (deleted_it.next()) |addr| {
+        const ah = if (prepared) |prep|
+            prep.getAccountHash(addr.bytes) orelse hashes.accountHash(addr.bytes)
+        else
+            hashes.accountHash(addr.bytes);
+        try layer.markStorageWiped(ah);
+    }
     var code_it = sm.dirtyCode();
     while (code_it.next()) |entry| {
         if (entry.value_ptr.*.len > 0) {
@@ -494,22 +1035,40 @@ fn stageDirtyStorage(
     sm: *state_manager.StateManager,
     layer: *flat_layer.BlockLayer,
     hashes: *read_cache.ReadCache,
+    prepared: ?*const StateRootPrep,
     slots_by_acct: *std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
 ) !void {
     // The dirty storage overlay is already grouped by account. Reserve once
     // per group, including zero-valued tombstones but excluding empty maps.
     // Only the destination layer changes while these overlay iterators are live.
+    const has_prepped_slots = if (prepared) |prep| prep.slot_hashes.count() > 0 else false;
     var accounts = sm.dirtyStorage().accounts;
     while (accounts.next()) |account| {
         const count = account.value_ptr.count();
         if (count == 0) continue;
-        const ah = hashes.accountHash(account.key_ptr.bytes);
+        const ah = if (prepared) |prep|
+            prep.getAccountHash(account.key_ptr.bytes) orelse hashes.accountHash(account.key_ptr.bytes)
+        else
+            hashes.accountHash(account.key_ptr.bytes);
         const gop = try slots_by_acct.getOrPut(allocator, ah);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.ensureUnusedCapacity(allocator, count);
         try layer.reserveStorage(count);
         var slots = account.value_ptr.iterator();
-        if (count >= 1024 and exec.parallelism() > 1) {
+        // Reuse the reserved baseline batch when misses can fill one.
+        // Smaller groups use the scalar loop without any temporary lists.
+        var batch = count >= 1024 and exec.parallelism() > 1;
+        if (batch and has_prepped_slots) {
+            var scan = account.value_ptr.iterator();
+            var misses: usize = 0;
+            while (scan.next()) |slot| {
+                if (prepared.?.getSlotHash(slot.key_ptr.*) != null) continue;
+                misses += 1;
+                if (misses == 1024) break;
+            }
+            batch = misses >= 1024;
+        }
+        if (batch) {
             // Temporarily hold the big-endian preimages in the reserved output.
             // Workers only replace disjoint slices. Publish after the join.
             const start = gop.value_ptr.items.len;
@@ -526,7 +1085,10 @@ fn stageDirtyStorage(
         while (slots.next()) |slot| {
             // Parent-state reads already computed many of these hashes.
             // Only the staging thread accesses the memo tables.
-            const sh = hashes.slotHash(slot.key_ptr.*);
+            const sh = if (has_prepped_slots)
+                prepared.?.getSlotHash(slot.key_ptr.*) orelse hashes.slotHash(slot.key_ptr.*)
+            else
+                hashes.slotHash(slot.key_ptr.*);
             const value = slot.value_ptr.*;
             try layer.putStorage(flat_keys.storageKey(ah, sh), value);
             gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = value });
@@ -544,6 +1106,7 @@ fn runParallelStorageTries(
     slots_by_acct: *const std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)),
     storage_roots: *std.AutoHashMapUnmanaged([32]u8, [32]u8),
     account_prefetch_entries: []const DirtyAccount,
+    prepared: ?*const StateRootPrep,
 ) !void {
     const count = slots_by_acct.count();
     if (count == 0) return;
@@ -578,6 +1141,7 @@ fn runParallelStorageTries(
                 parent_hash,
                 ah,
                 layer.wiped_storage.contains(ah),
+                prepared,
             ),
             .mutations = muts,
             .rlp_bufs = bufs,
@@ -602,12 +1166,25 @@ fn runParallelStorageTries(
     var prefetch: ?path_parallel.IdlePrefetch = null;
     if (exec.parallelism() > 1 and account_prefetch_entries.len > 0) {
         const root_pk = path_key.encodePath(&.{});
-        if (db.getTrieAccount(parent_hash, root_pk.slice(), &acct_root_buf, allocator) catch false) {
+        const root_rlp: ?[]const u8 = if (prepared) |prep| blk: {
+            if (prep.getTrieAccount(root_pk.slice())) |maybe_root| {
+                break :blk maybe_root;
+            }
+            break :blk if (db.getTrieAccount(parent_hash, root_pk.slice(), &acct_root_buf, allocator) catch false)
+                acct_root_buf.items
+            else
+                null;
+        } else if (db.getTrieAccount(parent_hash, root_pk.slice(), &acct_root_buf, allocator) catch false)
+            acct_root_buf.items
+        else
+            null;
+        if (root_rlp) |rlp| {
             prefetch_ctx = .{
                 .db = db,
                 .parent_hash = parent_hash,
-                .root_rlp = acct_root_buf.items,
+                .root_rlp = rlp,
                 .entries = account_prefetch_entries,
+                .prepared = prepared,
             };
             prefetch = .{
                 .ctx = @ptrCast(&prefetch_ctx),
@@ -640,6 +1217,7 @@ fn stageAccountsAndComputeRoot(
     layer: *flat_layer.BlockLayer,
     dirty_entries: []const DirtyAccount,
     storage_roots: *const std.AutoHashMapUnmanaged([32]u8, [32]u8),
+    prepared: ?*const StateRootPrep,
 ) ![32]u8 {
     var acct_muts = try std.ArrayListUnmanaged(path_trie.Mutation).initCapacity(allocator, dirty_entries.len);
     defer acct_muts.deinit(allocator);
@@ -670,6 +1248,7 @@ fn stageAccountsAndComputeRoot(
         .db = db,
         .parent_hash = parent_hash,
         .layer = layer,
+        .prepared = prepared,
     };
     return path_parallel.applyMutationsParallel(allocator, exec, acct_trie_store.store(), acct_muts.items);
 }
@@ -744,6 +1323,7 @@ const LayerAccountTrieStore = struct {
     db: *flat_db.FlatDb,
     parent_hash: [32]u8,
     layer: *flat_layer.BlockLayer,
+    prepared: ?*const StateRootPrep = null,
 
     const vtable = path_trie.Store.VTable{ .get = getVTable, .put = putVTable };
 
@@ -767,6 +1347,16 @@ const LayerAccountTrieStore = struct {
             }
             return false;
         }
+        if (self.prepared) |prep| {
+            if (prep.getTrieAccount(pk.slice())) |maybe| {
+                out.clearRetainingCapacity();
+                if (maybe) |bytes| {
+                    try out.appendSlice(allocator, bytes);
+                    return true;
+                }
+                return false;
+            }
+        }
         return self.db.getTrieAccount(self.parent_hash, pk.slice(), out, allocator);
     }
 
@@ -784,6 +1374,7 @@ const ScratchStorageTrieStore = struct {
     parent_hash: [32]u8,
     account_hash: [32]u8,
     wiped: bool,
+    prepared: ?*const StateRootPrep = null,
     destination: ?*flat_layer.BlockLayer = null,
     merged: bool = false,
     staged: std.StringHashMapUnmanaged(?[]u8) = .empty,
@@ -805,6 +1396,7 @@ const ScratchStorageTrieStore = struct {
         parent_hash: [32]u8,
         account_hash: [32]u8,
         wiped: bool,
+        prepared: ?*const StateRootPrep,
     ) ScratchStorageTrieStore {
         return .{
             .arena_state = std.heap.ArenaAllocator.init(allocator),
@@ -812,6 +1404,7 @@ const ScratchStorageTrieStore = struct {
             .parent_hash = parent_hash,
             .account_hash = account_hash,
             .wiped = wiped,
+            .prepared = prepared,
         };
     }
 
@@ -841,6 +1434,16 @@ const ScratchStorageTrieStore = struct {
             return false;
         }
         if (self.wiped) return false;
+        if (self.prepared) |prep| {
+            if (prep.getTrieStorage(sk.slice())) |maybe| {
+                out.clearRetainingCapacity();
+                if (maybe) |bytes| {
+                    try out.appendSlice(allocator, bytes);
+                    return true;
+                }
+                return false;
+            }
+        }
         return self.db.getTrieStorage(self.parent_hash, self.account_hash, sk.slice(), out, allocator);
     }
 
@@ -1008,7 +1611,7 @@ test "grouped storage staging preserves final writes and tombstones and skips em
     defer hashes.deinit();
     _ = hashes.accountHash(a.bytes);
     _ = hashes.slotHash(7);
-    try stageDirtyStorage(allocator, executor_mod.InlineExecutor.executor(), &sm, &layer, &hashes, &groups);
+    try stageDirtyStorage(allocator, executor_mod.InlineExecutor.executor(), &sm, &layer, &hashes, null, &groups);
     try std.testing.expectEqual(3, groups.count());
     try std.testing.expect(!groups.contains(flat_keys.accountHash(c.bytes)));
     var reference = flat_layer.BlockLayer.init(allocator, 1, zero, zero, zero);
@@ -1089,7 +1692,7 @@ test "parallel slot hashing preserves scalar order across uneven partitions and 
         reverse.dispatched = 0;
         var hashes = read_cache.ReadCache.init(a, 0);
         defer hashes.deinit();
-        try stageDirtyStorage(a, exec, &sm, &layer, &hashes, &groups);
+        try stageDirtyStorage(a, exec, &sm, &layer, &hashes, null, &groups);
         try std.testing.expectEqual(if (count < 1024) @as(usize, 0) else @min(count / 256, 16), reverse.dispatched);
         const writes = groups.get(hash).?.items;
         try std.testing.expectEqual(count, writes.len);
@@ -1140,13 +1743,13 @@ test "serial split merge matches staged roots and every node for mixed contracts
     defer roots.deinit(a);
     var worker = ReverseStorageExecutor{};
     const exec = executor_mod.Executor{ .ptr = &worker, .vtable = &ReverseStorageExecutor.vtable };
-    try runParallelStorageTries(a, &db, exec, parent, &staged, &groups, &roots, &.{});
+    try runParallelStorageTries(a, &db, exec, parent, &staged, &groups, &roots, &.{}, null);
     const expected = roots.get(ah).?;
     const collapsed = roots.get(second).?;
     const small = roots.get(third).?;
     roots.clearRetainingCapacity();
     worker.dispatched = 0;
-    try runParallelStorageTries(a, &db, exec, parent, &direct, &groups, &roots, &.{});
+    try runParallelStorageTries(a, &db, exec, parent, &direct, &groups, &roots, &.{}, null);
     try std.testing.expect(worker.dispatched > 1);
     try std.testing.expectEqual(expected, roots.get(ah).?);
     try std.testing.expectEqual(collapsed, roots.get(second).?);
@@ -1178,6 +1781,7 @@ test "serial split merge matches staged roots and every node for mixed contracts
             &groups,
             &roots,
             &.{},
+            null,
         ));
         // Direct publication fails before any roots are copied back. The
         // staged path would already have published at least one root.
@@ -1224,4 +1828,321 @@ test "split merge reads the persisted sibling on collapse and respects storage w
     const actual = try computePreviewStateRoot(a, &db, exec, &sm, parent, true);
     try std.testing.expect(worker.dispatched > 1);
     try std.testing.expectEqual(expected, actual);
+}
+
+const InlinePrepRunner = struct {
+    spawns: usize = 0,
+    joins: usize = 0,
+    decline: bool = false,
+    pending_task: ?executor_mod.Task = null,
+    defer_run: bool = false,
+
+    fn runner(self: *@This()) PrepRunner {
+        return .{
+            .ptr = @ptrCast(self),
+            .spawn = spawnFn,
+            .join = joinFn,
+        };
+    }
+
+    fn spawnFn(raw: *anyopaque, task: executor_mod.Task) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.decline) return false;
+        self.spawns += 1;
+        if (self.defer_run) {
+            self.pending_task = task;
+            return true;
+        }
+        task.run(task.ctx);
+        return true;
+    }
+
+    fn joinFn(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.joins += 1;
+        if (self.pending_task) |task| {
+            self.pending_task = null;
+            task.run(task.ctx);
+        }
+    }
+};
+
+test "StateRootPrep reuse matches baseline root, wipes, pruning, and eliminates duplicate slot hashing" {
+    const a = std.testing.allocator;
+    const state_backend = @import("state_backend.zig");
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(a, mem.backend(), .{});
+    defer db.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+
+    const h0 = db.persistedMarker().hash;
+    const h1 = [_]u8{0x31} ** 32;
+    const h2 = [_]u8{0x32} ** 32;
+    const alice = primitives.Address{ .bytes = [_]u8{0xa1} ** 20 };
+    const heavy = primitives.Address{ .bytes = [_]u8{0xb2} ** 20 };
+    const wiped = primitives.Address{ .bytes = [_]u8{0xc3} ** 20 };
+    const pruned = primitives.Address{ .bytes = [_]u8{0xd4} ** 20 };
+    const unprepped = primitives.Address{ .bytes = [_]u8{0xe5} ** 20 };
+
+    // Block 1: seed multi-account state and deep storage tries, then flush.
+    var adapter = state_backend.FlatStateBackend.init(&db, h0);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(alice, 10_000);
+    try sm.setBalance(heavy, 500);
+    try sm.setBalance(wiped, 500);
+    try sm.setBalance(pruned, 100);
+    for (0..1200) |slot| try sm.setStorage(heavy, slot, slot + 10);
+    for (0..32) |slot| try sm.setStorage(wiped, slot, slot + 50);
+    _ = try commitBlock(a, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+    });
+    try db.flushTo(h1, true);
+
+    // Block 2: mutate accounts, overwrite/tombstone 1200 slots, wipe a contract,
+    // prune an emptied account, and add an un-prepped late account.
+    adapter = state_backend.FlatStateBackend.init(&db, h1);
+    sm.attachBackend(adapter.backend());
+    var runner = InlinePrepRunner{};
+    var prep = StateRootPrep.init(a);
+    defer prep.deinit();
+    try prep.begin(&db, runner.runner(), h1);
+
+    try sm.setBalance(alice, 9_500);
+    prep.pushAccount(alice.bytes);
+    for (0..1200) |slot| {
+        try sm.setStorage(heavy, slot, if (slot % 19 == 0) 0 else slot + 1000);
+        prep.pushStorage(heavy.bytes, slot);
+    }
+    // Stream wiped contract slots BEFORE the wipe happens to verify wiped=true
+    // ignores cached parent storage trie nodes.
+    for (0..16) |slot| prep.pushStorage(wiped.bytes, slot);
+    prep.wakeWorker();
+    try sm.markStorageCleared(wiped);
+    for (0..8) |slot| try sm.setStorage(wiped, slot + 500, slot + 1);
+    // Empty `pruned` so EIP-161 deletes it in block 2.
+    try sm.setBalance(pruned, 0);
+    prep.pushAccount(pruned.bytes);
+    prep.wakeWorker();
+    // Leave `unprepped` out of `prep` to verify mixed hit + fallback path.
+    try sm.setBalance(unprepped, 333);
+
+    try std.testing.expect(prep.processedCount() >= 1218);
+    try std.testing.expectEqual(flat_keys.accountHash(alice.bytes), prep.getAccountHash(alice.bytes).?);
+    try std.testing.expectEqual(flat_keys.slotHash(1199), prep.getSlotHash(1199).?);
+    const root_pk = path_key.encodePath(&.{});
+    try std.testing.expect(prep.getTrieAccount(root_pk.slice()) != null);
+    const heavy_root = path_key.encodeStoragePath(flat_keys.accountHash(heavy.bytes), &.{});
+    try std.testing.expect(prep.getTrieStorage(heavy_root.slice()) != null);
+    const wiped_root = path_key.encodeStoragePath(flat_keys.accountHash(wiped.bytes), &.{});
+    try std.testing.expect(prep.getTrieStorage(wiped_root.slice()) != null);
+
+    // Verify `stageDirtyStorage` reuses all 1200 pre-hashed slots and skips
+    // parallel SlotHashBatch re-hashing, while baseline dispatches 4 batches.
+    var rev = ReverseStorageExecutor{};
+    const rev_exec = executor_mod.Executor{ .ptr = &rev, .vtable = &ReverseStorageExecutor.vtable };
+    {
+        var hashes = read_cache.ReadCache.init(a, 0);
+        defer hashes.deinit();
+        var tmp_layer = flat_layer.BlockLayer.init(a, 2, h2, h1, h1);
+        defer tmp_layer.deinit();
+        var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+        defer {
+            var it = groups.valueIterator();
+            while (it.next()) |l| l.deinit(a);
+            groups.deinit(a);
+        }
+        prep.stopAndJoin();
+        try stageDirtyStorage(a, rev_exec, &sm, &tmp_layer, &hashes, &prep, &groups);
+        try std.testing.expectEqual(@as(usize, 0), rev.dispatched);
+    }
+    {
+        var hashes = read_cache.ReadCache.init(a, 0);
+        defer hashes.deinit();
+        var tmp_layer = flat_layer.BlockLayer.init(a, 2, h2, h1, h1);
+        defer tmp_layer.deinit();
+        var groups = std.AutoHashMapUnmanaged([32]u8, std.ArrayListUnmanaged(SlotWrite)).empty;
+        defer {
+            var it = groups.valueIterator();
+            while (it.next()) |l| l.deinit(a);
+            groups.deinit(a);
+        }
+        try stageDirtyStorage(a, rev_exec, &sm, &tmp_layer, &hashes, null, &groups);
+        try std.testing.expectEqual(@as(usize, 4), rev.dispatched);
+    }
+
+    for ([_]usize{ 0, 1, 1023, 1024, 1200 }) |misses| {
+        for (0..misses) |slot| _ = prep.slot_hashes.remove(slot);
+        var prepared_layer = try buildBlockLayer(a, &db, rev_exec, &sm, .{
+            .block_number = 2,
+            .block_hash = h2,
+            .parent_hash = h1,
+            .prepared = &prep,
+        });
+        defer prepared_layer.deinit();
+
+        var baseline_layer = try buildBlockLayer(a, &db, rev_exec, &sm, .{
+            .block_number = 2,
+            .block_hash = h2,
+            .parent_hash = h1,
+        });
+        defer baseline_layer.deinit();
+
+        try std.testing.expectEqualSlices(u8, &baseline_layer.state_root, &prepared_layer.state_root);
+        try std.testing.expectEqual(baseline_layer.approx_bytes, prepared_layer.approx_bytes);
+        try std.testing.expectEqual(baseline_layer.accounts.count(), prepared_layer.accounts.count());
+        try std.testing.expectEqual(baseline_layer.storage.count(), prepared_layer.storage.count());
+        try std.testing.expectEqual(baseline_layer.trie_accounts.count(), prepared_layer.trie_accounts.count());
+        try std.testing.expectEqual(baseline_layer.trie_storage.count(), prepared_layer.trie_storage.count());
+        var accounts_it = baseline_layer.accounts.iterator();
+        while (accounts_it.next()) |e| {
+            try std.testing.expectEqualDeep(e.value_ptr.*, prepared_layer.accounts.get(e.key_ptr.*).?);
+        }
+        var storage_it = baseline_layer.storage.iterator();
+        while (storage_it.next()) |e| {
+            try std.testing.expectEqual(e.value_ptr.*, prepared_layer.storage.get(e.key_ptr.*).?);
+        }
+        var ta_it = baseline_layer.trie_accounts.iterator();
+        while (ta_it.next()) |e| {
+            const got = prepared_layer.trie_accounts.get(e.key_ptr.*).?;
+            if (e.value_ptr.*) |val| {
+                try std.testing.expectEqualSlices(u8, val, got.?);
+            } else try std.testing.expect(got == null);
+        }
+        var ts_it = baseline_layer.trie_storage.iterator();
+        while (ts_it.next()) |e| {
+            const got = prepared_layer.trie_storage.get(e.key_ptr.*).?;
+            if (e.value_ptr.*) |val| {
+                try std.testing.expectEqualSlices(u8, val, got.?);
+            } else try std.testing.expect(got == null);
+        }
+    }
+}
+
+test "StateRootPrep rejects stale parent_hash, bounds ring overflow, and resets across blocks" {
+    const a = std.testing.allocator;
+    const state_backend = @import("state_backend.zig");
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(a, mem.backend(), .{});
+    defer db.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+
+    const h0 = db.persistedMarker().hash;
+    const h1 = [_]u8{0x41} ** 32;
+    const h2 = [_]u8{0x42} ** 32;
+    const acct = primitives.Address{ .bytes = [_]u8{0x77} ** 20 };
+
+    // Block 1
+    var adapter = state_backend.FlatStateBackend.init(&db, h0);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(acct, 100);
+    try sm.setStorage(acct, 1, 11);
+
+    var runner = InlinePrepRunner{};
+    var prep = StateRootPrep.init(a);
+    defer prep.deinit();
+    try prep.begin(&db, runner.runner(), h0);
+    prep.pushAccount(acct.bytes);
+    prep.pushStorage(acct.bytes, 1);
+    prep.wakeWorker();
+    _ = try commitBlock(a, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+        .prepared = &prep,
+    });
+
+    // Block 2 with STALE prep still targeting h0: must be rejected and produce exact root.
+    adapter = state_backend.FlatStateBackend.init(&db, h1);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(acct, 200);
+    try sm.setStorage(acct, 2, 22);
+    try std.testing.expect(!prep.isValidFor(h1));
+    var stale_layer = try buildBlockLayer(a, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 2,
+        .block_hash = h2,
+        .parent_hash = h1,
+        .prepared = &prep,
+    });
+    defer stale_layer.deinit();
+
+    // Bounded ring overflow test + reset for block 2 on h1.
+    runner.decline = true;
+    try prep.begin(&db, runner.runner(), h1);
+    for (0..StateRootPrep.ring_cap + 64) |i| {
+        prep.pushStorage(acct.bytes, i);
+    }
+    try std.testing.expectEqual(@as(usize, 64), prep.dropped_items);
+    try std.testing.expectEqual(StateRootPrep.ring_cap, prep.pendingCount());
+    // Re-enable worker, drain bounded ring, verify root matches stale/baseline exactly.
+    runner.decline = false;
+    prep.wakeWorker();
+    try std.testing.expectEqual(StateRootPrep.ring_cap, prep.processedCount());
+    try std.testing.expect(prep.getSlotHash(2) != null);
+    var fresh_layer = try buildBlockLayer(a, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 2,
+        .block_hash = h2,
+        .parent_hash = h1,
+        .prepared = &prep,
+    });
+    defer fresh_layer.deinit();
+    try std.testing.expectEqualSlices(u8, &stale_layer.state_root, &fresh_layer.state_root);
+
+    // Finish and verify invalidation.
+    prep.finish();
+    try std.testing.expect(!prep.isValidFor(h1));
+}
+
+test "StateRootPrep early stopAndJoin preemption leaves partial prep sound" {
+    const a = std.testing.allocator;
+    const state_backend = @import("state_backend.zig");
+    var mem = kv_mod.MemKv.init(a);
+    defer mem.deinit();
+    var db = try flat_db.FlatDb.open(a, mem.backend(), .{});
+    defer db.deinit();
+    var sm = try state_manager.StateManager.init(a, null);
+    defer sm.deinit();
+
+    const h0 = db.persistedMarker().hash;
+    const h1 = [_]u8{0x61} ** 32;
+    const acct = primitives.Address{ .bytes = [_]u8{0x88} ** 20 };
+
+    var adapter = state_backend.FlatStateBackend.init(&db, h0);
+    sm.attachBackend(adapter.backend());
+    try sm.setBalance(acct, 50);
+    for (0..8) |i| try sm.setStorage(acct, i, i + 1);
+
+    // Deferred runner does not run worker until join; stopAndJoin sets stop=true
+    // first so worker exits immediately with 0 items processed.
+    var runner = InlinePrepRunner{ .defer_run = true };
+    var prep = StateRootPrep.init(a);
+    defer prep.deinit();
+    try prep.begin(&db, runner.runner(), h0);
+    for (0..8) |i| prep.pushStorage(acct.bytes, i);
+    prep.wakeWorker();
+    try std.testing.expect(prep.worker_spawned);
+
+    var pre_layer = try buildBlockLayer(a, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+        .prepared = &prep,
+    });
+    defer pre_layer.deinit();
+    try std.testing.expect(!prep.worker_spawned);
+    try std.testing.expectEqual(@as(usize, 1), runner.joins);
+    try std.testing.expectEqual(@as(usize, 0), prep.processedCount());
+
+    var base_layer = try buildBlockLayer(a, &db, executor_mod.InlineExecutor.executor(), &sm, .{
+        .block_number = 1,
+        .block_hash = h1,
+        .parent_hash = h0,
+    });
+    defer base_layer.deinit();
+    try std.testing.expectEqualSlices(u8, &base_layer.state_root, &pre_layer.state_root);
 }
