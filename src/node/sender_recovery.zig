@@ -16,6 +16,7 @@ const primitives = @import("primitives");
 const crypto = @import("crypto");
 const precompiles = @import("precompiles");
 const tx_encoding = @import("../transaction_encoding.zig");
+const fast_keccak = @import("../fast_keccak.zig");
 const executor_mod = @import("../platform/executor.zig");
 const kv_mod = @import("../platform/kv.zig");
 
@@ -83,6 +84,7 @@ pub fn workerCount(count: usize) usize {
 /// Inputs that one call of the signature library handles at the best rate.
 fn groupSize() usize {
     const secp256k1_c = precompiles.secp256k1_c;
+    if (comptime !builtin.cpu.arch.isWasm()) return secp256k1_c.batch_lanes;
     return if (secp256k1_c.hasBatchRecovery()) secp256k1_c.batch_lanes else 4;
 }
 
@@ -187,7 +189,7 @@ fn recoverOnExecutor(
         return single.failure;
     }
     const small_batch = groupSize();
-    if (inputs.len >= 4 * small_batch * capped) {
+    if (inputs.len >= 2 * small_batch * capped) {
         const batch: usize = if (inputs.len >= 4 * RecoveryWorker.large_batch * capped)
             RecoveryWorker.large_batch
         else
@@ -432,8 +434,24 @@ pub const StreamingRecovery = struct {
         std.debug.assert(batch_idx < self.num_batches);
         const start_idx = batch_idx * self.batch_size;
         const end_idx = @min(self.inputs.len, start_idx + self.batch_size);
-        for (self.tx_hashes[start_idx..end_idx], self.raw_txs[start_idx..end_idx]) |*tx_hash, tx| {
-            tx_hash.* = tx_encoding.transactionHash(tx.raw);
+        if (comptime fast_keccak.simd4_beneficial) {
+            var i = start_idx;
+            while (i + 4 <= end_idx) : (i += 4) {
+                const digests = fast_keccak.hashSlices4(.{
+                    self.raw_txs[i].raw,
+                    self.raw_txs[i + 1].raw,
+                    self.raw_txs[i + 2].raw,
+                    self.raw_txs[i + 3].raw,
+                });
+                inline for (0..4) |lane| self.tx_hashes[i + lane] = digests[lane];
+            }
+            while (i < end_idx) : (i += 1) {
+                self.tx_hashes[i] = tx_encoding.transactionHash(self.raw_txs[i].raw);
+            }
+        } else {
+            for (self.tx_hashes[start_idx..end_idx], self.raw_txs[start_idx..end_idx]) |*tx_hash, tx| {
+                tx_hash.* = tx_encoding.transactionHash(tx.raw);
+            }
         }
         self.batch_failure[batch_idx] = recoverRange(
             self.inputs[start_idx..end_idx],

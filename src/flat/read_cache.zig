@@ -315,6 +315,19 @@ fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
             entry.* = .{ .key = key, .hash = hash, .valid = true };
             return hash;
         }
+
+        fn put(self: *@This(), allocator: std.mem.Allocator, key: K, hash: [32]u8) void {
+            if (self.capacity == 0) return;
+            if (self.entries.len == 0) {
+                self.entries = allocator.alloc(Entry, self.capacity) catch {
+                    self.capacity = 0;
+                    return;
+                };
+                @memset(self.entries, .{});
+            }
+            const index = std.hash.Wyhash.hash(0, std.mem.asBytes(&key)) & (self.capacity - 1);
+            self.entries[@intCast(index)] = .{ .key = key, .hash = hash, .valid = true };
+        }
     };
 }
 
@@ -366,6 +379,50 @@ pub const ReadCache = struct {
 
     pub fn accountHash(self: *ReadCache, address: [20]u8) [32]u8 {
         return self.addresses.get(self.storage.allocator, address);
+    }
+
+    pub fn peekAccountHash(self: *const ReadCache, address: [20]u8) ?[32]u8 {
+        return self.addresses.peek(address);
+    }
+
+    pub fn putAccountHash(self: *ReadCache, address: [20]u8, hash: [32]u8) void {
+        self.addresses.put(self.storage.allocator, address, hash);
+    }
+
+    pub fn peekSlotHash(self: *const ReadCache, slot: u256) ?[32]u8 {
+        if (slot < self.dense_limit) {
+            const index: usize = @intCast(slot);
+            if (self.pages[index / 1024]) |page| {
+                const entry = &page.hashes[index % 1024];
+                if (!std.mem.eql(u8, entry, &empty)) return entry.*;
+            }
+            return null;
+        }
+        return self.slots.peek(slot);
+    }
+
+    pub fn putSlotHash(self: *ReadCache, slot: u256, hash: [32]u8) void {
+        if (slot < self.dense_limit) {
+            const index: usize = @intCast(slot);
+            const page = &self.pages[index / 1024];
+            if (page.* == null) {
+                if (self.pages_exhausted) return;
+                if (self.storage.max_entries - self.storage.count() < entries_per_page) {
+                    self.slots.put(self.storage.allocator, slot, hash);
+                    return;
+                }
+                const fresh = self.storage.allocator.create(Page) catch {
+                    self.pages_exhausted = true;
+                    return;
+                };
+                @memset(&fresh.hashes, empty);
+                self.storage.max_entries -= entries_per_page;
+                page.* = fresh;
+            }
+            page.*.?.hashes[index % 1024] = hash;
+            return;
+        }
+        self.slots.put(self.storage.allocator, slot, hash);
     }
 
     /// Thread-safe, non-mutating account hash lookup (peeks memo, falls back to Keccak).

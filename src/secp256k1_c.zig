@@ -87,6 +87,22 @@ extern fn zevm_secp256k1_recover8(
     lanes: c_uint,
 ) c_uint;
 
+extern fn zevm_secp256k1_recover_batch_scalar(
+    pubkeys: *[batch_lanes][64]u8,
+    hashes: *const [batch_lanes][32]u8,
+    signatures: *const [batch_lanes][64]u8,
+    recovery_ids: *const [batch_lanes]u8,
+    lanes: c_uint,
+) c_uint;
+
+extern fn zevm_secp256k1_recover_single_fast(
+    pubkey64: *[64]u8,
+    hash32: *const [32]u8,
+    r32: *const [32]u8,
+    s32: *const [32]u8,
+    recovery_id: u8,
+) c_int;
+
 /// Recover the 64-byte uncompressed public key (`x || y`, no `0x04` prefix)
 /// that signed `hash`. `recovery_id` is the raw id in `0..3`, not Ethereum's
 /// `v`. Both `r` and `s` must lie in `[1, n - 1]`; when `allow_high_s` is
@@ -104,6 +120,13 @@ pub fn recoverPubkey64(
     if (r_value == 0 or r_value >= SECP256K1_N) return error.InvalidSignature;
     if (s_value == 0 or s_value >= SECP256K1_N) return error.InvalidSignature;
     if (!allow_high_s and s_value > SECP256K1_HALF_N) return error.InvalidSignature;
+
+    if (recovery_id <= 1) {
+        var fast_pub: [64]u8 = undefined;
+        if (zevm_secp256k1_recover_single_fast(&fast_pub, hash, r, s, recovery_id) == 1) {
+            return fast_pub;
+        }
+    }
 
     var compact: [64]u8 = undefined;
     @memcpy(compact[0..32], r);
@@ -169,21 +192,152 @@ pub fn hasBatchRecovery() bool {
 }
 
 /// Sets every `out[i]` to exactly what `recoverAddress` returns for `signatures[i]`.
+const simd4_keccak: bool = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+
+fn hashPubkeys4x(pubs: [4][64]u8) [4][32]u8 {
+    @setEvalBranchQuota(20000);
+    const V4 = @Vector(4, u64);
+    const RC: [24]u64 = .{
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    };
+    const RHO: [25]u6 = comptime blk: {
+        var r = [_]u6{0} ** 25;
+        var x: usize = 1;
+        var y: usize = 0;
+        for (0..24) |t| {
+            r[x + 5 * y] = @intCast(((t + 1) * (t + 2) / 2) % 64);
+            const nx = y;
+            const ny = (2 * x + 3 * y) % 5;
+            x = nx;
+            y = ny;
+        }
+        break :blk r;
+    };
+    const PI_SRC: [25]usize = comptime blk: {
+        var p_src: [25]usize = undefined;
+        for (0..5) |y| {
+            for (0..5) |x| {
+                const dx = y;
+                const dy = (2 * x + 3 * y) % 5;
+                p_src[dx + 5 * dy] = x + 5 * y;
+            }
+        }
+        break :blk p_src;
+    };
+    var a = [_]V4{@splat(0)} ** 25;
+    inline for (0..8) |w| {
+        a[w] = .{
+            std.mem.readInt(u64, pubs[0][w * 8 ..][0..8], .little),
+            std.mem.readInt(u64, pubs[1][w * 8 ..][0..8], .little),
+            std.mem.readInt(u64, pubs[2][w * 8 ..][0..8], .little),
+            std.mem.readInt(u64, pubs[3][w * 8 ..][0..8], .little),
+        };
+    }
+    a[8] = @splat(0x01);
+    a[16] = @splat(0x8000000000000000);
+    inline for (0..24) |r| {
+        var c: [5]V4 = undefined;
+        inline for (0..5) |x| c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        var d: [5]V4 = undefined;
+        inline for (0..5) |x| {
+            const rot = (c[(x + 1) % 5] << @splat(1)) | (c[(x + 1) % 5] >> @splat(63));
+            d[x] = c[(x + 4) % 5] ^ rot;
+        }
+        var b: [25]V4 = undefined;
+        inline for (0..25) |i| {
+            const src = PI_SRC[i];
+            const v = a[src] ^ d[src % 5];
+            const sh = RHO[src];
+            b[i] = if (sh == 0) v else (v << @splat(sh)) | (v >> @splat(@as(u6, @intCast(64 - @as(u7, sh)))));
+        }
+        inline for (0..5) |y| {
+            const row = 5 * y;
+            inline for (0..5) |x| {
+                a[row + x] = b[row + x] ^ ((~b[row + ((x + 1) % 5)]) & b[row + ((x + 2) % 5)]);
+            }
+        }
+        a[0] ^= @splat(RC[r]);
+    }
+    var out: [4][32]u8 = undefined;
+    inline for (0..4) |lane| {
+        inline for (0..4) |w| {
+            std.mem.writeInt(u64, out[lane][w * 8 ..][0..8], a[w][lane], .little);
+        }
+    }
+    return out;
+}
+
+fn recoverLanesScalarBatch(group: []const Signature, pubkeys: *[batch_lanes][64]u8) c_uint {
+    var hashes: [batch_lanes][32]u8 = undefined;
+    var signatures: [batch_lanes][64]u8 = undefined;
+    var recovery_ids: [batch_lanes]u8 = undefined;
+    var lanes: c_uint = 0;
+    for (group, 0..) |*sig, lane| {
+        if (!sig.allow_high_s and std.mem.readInt(u256, &sig.s, .big) > SECP256K1_HALF_N) continue;
+        hashes[lane] = sig.hash;
+        signatures[lane] = sig.r ++ sig.s;
+        recovery_ids[lane] = sig.recovery_id;
+        lanes |= @as(c_uint, 1) << @intCast(lane);
+    }
+    return zevm_secp256k1_recover_batch_scalar(pubkeys, &hashes, &signatures, &recovery_ids, lanes);
+}
+
 pub fn recoverAddresses(signatures: []const Signature, out: []RecoverError!primitives.Address) void {
     std.debug.assert(signatures.len == out.len);
-    const batched = hasBatchRecovery();
+    const avx512_batched = hasBatchRecovery();
     var start: usize = 0;
     while (start < signatures.len) : (start += batch_lanes) {
         const end = @min(signatures.len, start + batch_lanes);
         const group = signatures[start..end];
         const results = out[start..end];
         var pubkeys: [batch_lanes][64]u8 = undefined;
-        const recovered = if (batched and group.len >= min_batch) recoverLanes(group, &pubkeys) else 0;
-        for (group, results, 0..) |*sig, *result, lane| {
-            result.* = if (recovered >> @intCast(lane) & 1 != 0)
-                addressFromPubkey(&pubkeys[lane])
-            else
-                recoverAddress(&sig.hash, &sig.r, &sig.s, sig.recovery_id, sig.allow_high_s);
+        const recovered: c_uint = if (avx512_batched and group.len >= min_batch)
+            recoverLanes(group, &pubkeys)
+        else if (!builtin.cpu.arch.isWasm() and group.len >= 2)
+            recoverLanesScalarBatch(group, &pubkeys)
+        else
+            0;
+
+        if (comptime simd4_keccak) {
+            var ok_lanes: [batch_lanes]usize = undefined;
+            var ok_count: usize = 0;
+            for (group, results, 0..) |*sig, *result, lane| {
+                if (recovered >> @intCast(lane) & 1 != 0) {
+                    ok_lanes[ok_count] = lane;
+                    ok_count += 1;
+                } else {
+                    result.* = recoverAddress(&sig.hash, &sig.r, &sig.s, sig.recovery_id, sig.allow_high_s);
+                }
+            }
+            var k: usize = 0;
+            while (k + 4 <= ok_count) : (k += 4) {
+                const digests = hashPubkeys4x(.{
+                    pubkeys[ok_lanes[k]],
+                    pubkeys[ok_lanes[k + 1]],
+                    pubkeys[ok_lanes[k + 2]],
+                    pubkeys[ok_lanes[k + 3]],
+                });
+                inline for (0..4) |j| {
+                    var addr: primitives.Address = undefined;
+                    @memcpy(&addr.bytes, digests[j][12..32]);
+                    results[ok_lanes[k + j]] = addr;
+                }
+            }
+            while (k < ok_count) : (k += 1) {
+                results[ok_lanes[k]] = addressFromPubkey(&pubkeys[ok_lanes[k]]);
+            }
+        } else {
+            for (group, results, 0..) |*sig, *result, lane| {
+                result.* = if (recovered >> @intCast(lane) & 1 != 0)
+                    addressFromPubkey(&pubkeys[lane])
+                else
+                    recoverAddress(&sig.hash, &sig.r, &sig.s, sig.recovery_id, sig.allow_high_s);
+            }
         }
     }
 }

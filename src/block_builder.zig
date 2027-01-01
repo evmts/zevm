@@ -7,6 +7,7 @@ const state_diff = @import("state_diff.zig");
 const guillotine_mini = @import("guillotine_mini");
 const tx_processor = @import("tx_processor.zig");
 const tx_encoding = @import("transaction_encoding.zig");
+const fast_keccak = @import("fast_keccak.zig");
 const dev_runtime = @import("rpc/dev_runtime.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const blob_fee = @import("blob_fee.zig");
@@ -1415,6 +1416,39 @@ fn writeOrderedHpRlpInto(key: []const u8, start_nib: usize, nib_len: usize, is_l
     return off + written;
 }
 
+const EncodedLeafRlp = struct {
+    slice: []const u8,
+    heap: ?[]u8,
+
+    fn deinit(self: EncodedLeafRlp, allocator: std.mem.Allocator) void {
+        if (self.heap) |b| allocator.free(b);
+    }
+};
+
+fn encodeOrderedLeafRlp(
+    allocator: std.mem.Allocator,
+    key: []const u8,
+    start_nib: usize,
+    value: []const u8,
+    stack_buf: *[1024]u8,
+) !EncodedLeafRlp {
+    if (value.len == 0) return error.EmptyInput;
+    const nib_len = key.len * 2 - start_nib;
+    const hp_len = (nib_len >> 1) + 1;
+    const hp_rlp_len = if (hp_len == 1) 1 else rlpLengthPrefixBytes(hp_len) + hp_len;
+    const payload_len = hp_rlp_len + rlpBytesEncodedLen(value);
+    const total_len = rlpListEncodedLen(payload_len);
+
+    const heap_buf: ?[]u8 = if (total_len > stack_buf.len) try allocator.alloc(u8, total_len) else null;
+    const buf = if (heap_buf) |b| b else stack_buf[0..total_len];
+
+    var pos = writeRlpListHeader(buf, 0, payload_len);
+    pos += writeOrderedHpRlpInto(key, start_nib, nib_len, true, hp_len, buf[pos..]);
+    pos = writeRlpBytes(buf, pos, value);
+    std.debug.assert(pos == total_len);
+    return .{ .slice = buf, .heap = heap_buf };
+}
+
 fn encodeOrderedLeafNode(
     allocator: std.mem.Allocator,
     key: []const u8,
@@ -1539,6 +1573,57 @@ fn computeOrderedTrieRoot(
     count: usize,
 ) ![32]u8 {
     if (count == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
+    if (comptime fast_keccak.simd4_beneficial and @hasDecl(Source, "encodeLeafRlp")) {
+        if (count >= 16) {
+            const leaves = try allocator.alloc(OrderedTrieNode, count);
+            defer allocator.free(leaves);
+            var stacks: [4][1024]u8 = undefined;
+            var pos: usize = 0;
+            while (pos + 4 <= count) : (pos += 4) {
+                var rlps = [_]EncodedLeafRlp{.{ .slice = &.{}, .heap = null }} ** 4;
+                defer for (rlps) |r| r.deinit(allocator);
+                var hash_lanes: [4]usize = undefined;
+                var hash_slices: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                var hash_n: usize = 0;
+                inline for (0..4) |lane| {
+                    const p_i = pos + lane;
+                    const idx = orderedIndexAtPos(p_i, count);
+                    const key = RlpIndexKey.init(idx);
+                    const level = orderedLeafStartNib(p_i, count);
+                    rlps[lane] = try source.encodeLeafRlp(allocator, idx, key.slice(), level, &stacks[lane]);
+                    if (rlps[lane].slice.len < 32) {
+                        leaves[p_i] = OrderedTrieNode.fromRawRlp(rlps[lane].slice);
+                    } else {
+                        hash_lanes[hash_n] = p_i;
+                        hash_slices[hash_n] = rlps[lane].slice;
+                        hash_n += 1;
+                    }
+                }
+                if (hash_n == 4) {
+                    const digests = fast_keccak.hashSlices4(hash_slices);
+                    inline for (0..4) |lane| {
+                        var node: OrderedTrieNode = undefined;
+                        node.buf[0] = 0xa0;
+                        @memcpy(node.buf[1..33], &digests[lane]);
+                        node.len = 33;
+                        node.is_hash = true;
+                        leaves[hash_lanes[lane]] = node;
+                    }
+                } else {
+                    for (0..hash_n) |k| leaves[hash_lanes[k]] = OrderedTrieNode.fromRawRlp(hash_slices[k]);
+                }
+            }
+            while (pos < count) : (pos += 1) {
+                const idx = orderedIndexAtPos(pos, count);
+                const key = RlpIndexKey.init(idx);
+                const level = orderedLeafStartNib(pos, count);
+                leaves[pos] = try source.encodeLeaf(allocator, idx, key.slice(), level);
+            }
+            const root = patricializePrehashedRange(leaves, count, 0, count, 0);
+            if (root.is_hash) return root.buf[1..33].*;
+            return primitives.Hash.keccak256(root.slice());
+        }
+    }
     const root = try patricializeOrderedRange(Source, allocator, source, count, 0, count, 0);
     if (root.is_hash) return root.buf[1..33].*;
     return primitives.Hash.keccak256(root.slice());
@@ -1645,6 +1730,48 @@ fn computeOrderedTrieRootParallel(
         fn run(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             var pos = self.start;
+            if (comptime fast_keccak.simd4_beneficial and @hasDecl(Source, "encodeLeafRlp")) {
+                var stacks: [4][1024]u8 = undefined;
+                while (pos + 4 <= self.end) : (pos += 4) {
+                    var rlps = [_]EncodedLeafRlp{.{ .slice = &.{}, .heap = null }} ** 4;
+                    defer for (rlps) |r| r.deinit(self.alloc);
+                    var hash_lanes: [4]usize = undefined;
+                    var hash_slices: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                    var hash_n: usize = 0;
+                    inline for (0..4) |lane| {
+                        const p = pos + lane;
+                        const idx = orderedIndexAtPos(p, self.count);
+                        const key = RlpIndexKey.init(idx);
+                        const level = orderedLeafStartNib(p, self.count);
+                        rlps[lane] = self.source.encodeLeafRlp(self.alloc, idx, key.slice(), level, &stacks[lane]) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                        if (rlps[lane].slice.len < 32) {
+                            self.leaves[p] = OrderedTrieNode.fromRawRlp(rlps[lane].slice);
+                        } else {
+                            hash_lanes[hash_n] = p;
+                            hash_slices[hash_n] = rlps[lane].slice;
+                            hash_n += 1;
+                        }
+                    }
+                    if (hash_n == 4) {
+                        const digests = fast_keccak.hashSlices4(hash_slices);
+                        inline for (0..4) |lane| {
+                            var node: OrderedTrieNode = undefined;
+                            node.buf[0] = 0xa0;
+                            @memcpy(node.buf[1..33], &digests[lane]);
+                            node.len = 33;
+                            node.is_hash = true;
+                            self.leaves[hash_lanes[lane]] = node;
+                        }
+                    } else {
+                        for (0..hash_n) |k| {
+                            self.leaves[hash_lanes[k]] = OrderedTrieNode.fromRawRlp(hash_slices[k]);
+                        }
+                    }
+                }
+            }
             while (pos < self.end) : (pos += 1) {
                 const idx = orderedIndexAtPos(pos, self.count);
                 const key = RlpIndexKey.init(idx);
@@ -1702,6 +1829,9 @@ pub fn computeRawTransactionsRootParallel(
         pub fn encodeLeaf(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize) !OrderedTrieNode {
             return encodeOrderedLeafNode(alloc, key, level, self.txs[idx].raw);
         }
+        pub fn encodeLeafRlp(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize, stack_buf: *[1024]u8) !EncodedLeafRlp {
+            return encodeOrderedLeafRlp(alloc, key, level, self.txs[idx].raw, stack_buf);
+        }
     };
     return computeOrderedTrieRootParallel(RawTxSource, allocator, exec, .{ .txs = transactions }, transactions.len);
 }
@@ -1730,6 +1860,16 @@ pub fn computeReceiptsRootParallel(
             const rcpt_buf = if (rcpt_heap) |b| b else rcpt_stack[0..layout.total_len];
             try writeReceiptEnvelopeWithLayout(rcpt_buf, receipt, layout);
             return encodeOrderedLeafNode(alloc, key, level, rcpt_buf);
+        }
+        pub fn encodeLeafRlp(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize, stack_buf: *[1024]u8) !EncodedLeafRlp {
+            const receipt = &self.items[idx];
+            const layout = try computeReceiptEnvelopeLayout(receipt);
+            var rcpt_stack: [1024]u8 = undefined;
+            const rcpt_heap: ?[]u8 = if (layout.total_len > rcpt_stack.len) try alloc.alloc(u8, layout.total_len) else null;
+            defer if (rcpt_heap) |b| alloc.free(b);
+            const rcpt_buf = if (rcpt_heap) |b| b else rcpt_stack[0..layout.total_len];
+            try writeReceiptEnvelopeWithLayout(rcpt_buf, receipt, layout);
+            return encodeOrderedLeafRlp(alloc, key, level, rcpt_buf, stack_buf);
         }
     };
     return computeOrderedTrieRootParallel(ReceiptSource, allocator, exec, .{ .items = receipts }, receipts.len);

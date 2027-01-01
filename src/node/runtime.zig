@@ -6943,6 +6943,8 @@ fn materializeImportedBlock(
                 }
             }
         }
+        var serial_pending_coinbase: u256 = 0;
+        var serial_coinbase_touched = false;
         for (block.body.transactions, 0..) |transaction_data, tx_index| {
             const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
             if (prepared.decodeErrorAt(tx_index)) |err| return err;
@@ -6990,6 +6992,14 @@ fn materializeImportedBlock(
                 false;
             var output: []u8 = &.{};
             defer allocator.free(output);
+            const may_observe_coinbase = trace_this or
+                tx.to == null or
+                tx.data.len > 0 or
+                sender.equals(block_ctx.block_coinbase) or
+                (if (tx.to) |to| to.equals(block_ctx.block_coinbase) else true);
+            if (serial_coinbase_touched and may_observe_coinbase) {
+                try flushSerialCoinbase(sm, &adapter, block_ctx.block_coinbase, hardfork, &serial_pending_coinbase, &serial_coinbase_touched);
+            }
             if (trace_this) if (options.trace.?.prepare) |prepare| try prepare(options.trace.?.context, sm);
             const inspector = if (trace_this) options.trace.?.begin(options.trace.?.context) else null;
             var receipt = try tx_processor.processTransactionWithOptions(
@@ -7019,6 +7029,9 @@ fn materializeImportedBlock(
                     .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
                     .reusable_evm = options.reusable_evm,
                     .pq_precompiles = options.pq_precompiles,
+                    .skip_outer_checkpoint = !trace_this,
+                    .pending_coinbase_tip = if (!trace_this and hardfork.isAtLeast(.SPURIOUS_DRAGON)) &serial_pending_coinbase else null,
+                    .coinbase_touched = if (!trace_this and hardfork.isAtLeast(.SPURIOUS_DRAGON)) &serial_coinbase_touched else null,
                 },
             );
             var receipt_owned = true;
@@ -7072,6 +7085,9 @@ fn materializeImportedBlock(
 
             try receipts.append(allocator, receipt);
             receipt_owned = false;
+        }
+        if (serial_coinbase_touched) {
+            try flushSerialCoinbase(sm, &adapter, block_ctx.block_coinbase, hardfork, &serial_pending_coinbase, &serial_coinbase_touched);
         }
         if (streaming_opt) |*sr| sr.cancelAndDrain();
     }
@@ -7166,7 +7182,7 @@ fn materializeImportedBlock(
             // Compute receiptsRoot with full multi-core leaf parallelism (~0.1ms for 1,000 receipts)
             // when the block has >= 128 receipts so thin-stateRoot blocks (e.g. 1,000 EOA transfers)
             // never stall waiting for a single-threaded receipts trie worker.
-            const run_rcpt_root_upfront = receipts.items.len >= 128;
+            const run_rcpt_root_upfront = receipts.items.len >= 320;
             if (run_rcpt_root_upfront) {
                 const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
                 receipts_root = try block_builder.computeReceiptsRootParallel(allocator, exec, receipts.items);
@@ -7564,10 +7580,40 @@ fn importedBlockContext(
     };
 }
 
+fn flushSerialCoinbase(
+    sm: *state_manager.StateManager,
+    adapter: *host_adapter.HostAdapter,
+    coinbase: primitives.Address,
+    hardfork: primitives.Hardfork,
+    pending_tip: *u256,
+    coinbase_touched: *bool,
+) !void {
+    if (!coinbase_touched.*) return;
+    if (pending_tip.* > 0) {
+        var cb_acct = try sm.getAccountReadOnly(coinbase);
+        cb_acct.balance = std.math.add(u256, cb_acct.balance, pending_tip.*) catch return error.StateError;
+        try sm.journaled_state.putAccount(coinbase, cb_acct);
+    } else if (hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
+        const journal = &sm.journaled_state;
+        const present = journal.account_cache.has(coinbase) or
+            journal.contract_cache.cache.contains(coinbase) or
+            journal.storage_cache.cache.contains(coinbase);
+        if (present) {
+            const cb_acct = try sm.getAccountReadOnly(coinbase);
+            if (cb_acct.nonce == 0 and cb_acct.balance == 0 and (try sm.getCode(coinbase)).len == 0) {
+                try adapter.deleteAccount(coinbase);
+            }
+        }
+    }
+    pending_tip.* = 0;
+    coinbase_touched.* = false;
+}
+
 fn processorAccessListFromEnvelope(
     allocator: std.mem.Allocator,
     access_list: []const primitives.Transaction.AccessListItem,
 ) ![]primitives.AccessList.AccessListEntry {
+    if (access_list.len == 0) return &.{};
     const entries = try allocator.alloc(primitives.AccessList.AccessListEntry, access_list.len);
     for (access_list, 0..) |entry, i| {
         entries[i] = .{

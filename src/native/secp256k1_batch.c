@@ -586,3 +586,1045 @@ unsigned int zevm_secp256k1_recover8(unsigned char *pubkeys64, const unsigned ch
 }
 
 #endif
+
+
+/* ============================================================================
+ * 4x64 BMI2 (mulx) + ADX (adcx/adox) ECDSA recovery kernel for x86-64 CPUs
+ * without AVX-512 IFMA (Broadwell+, Skylake/Kaby Lake+, AMD Zen 1+).
+ *
+ * Uses runtime CPUID detection (BMI2 + ADX) and target("bmi2,adx") so generic
+ * baseline x86-64 builds also automatically dispatch to this kernel.
+ *
+ * Any exceptional or edge-case signature (recovery_id >= 2, non-residue x^3+7,
+ * invalid r/s, point at infinity, or exceptional table build) leaves the lane
+ * unrecovered (or returns 0 for single), falling back cleanly to libsecp256k1.
+ * ============================================================================ */
+
+#if defined(__x86_64__) && defined(SECP256K1_WIDEMUL_INT128) && !defined(VERIFY) && WINDOW_G == 15
+#define ZEVM_RECOVER_BMI2 1
+#endif
+
+#ifdef ZEVM_RECOVER_BMI2
+
+#define BMI2_TARGET target("bmi2,adx")
+#define BMI2_NOINLINE static __attribute__((noinline, BMI2_TARGET))
+#define BMI2_INLINE static __inline__ __attribute__((always_inline, BMI2_TARGET))
+#define BMI2_FN static __attribute__((BMI2_TARGET))
+
+typedef struct { uint64_t d[4]; } zevm_fe4;
+typedef struct { zevm_fe4 x, y; } zevm_ge4;
+typedef struct { zevm_fe4 x, y, z; int inf; } zevm_gej4;
+
+static const zevm_fe4 ZEVM_FE4_ONE = {{ 1ULL, 0ULL, 0ULL, 0ULL }};
+static const zevm_fe4 ZEVM_FE4_ZERO = {{ 0ULL, 0ULL, 0ULL, 0ULL }};
+static const zevm_fe4 ZEVM_FE4_SEVEN = {{ 7ULL, 0ULL, 0ULL, 0ULL }};
+static const zevm_fe4 ZEVM_FE4_BETA = {{
+    0xc1396c28719501eeULL, 0x9cf0497512f58995ULL,
+    0x6e64479eac3434e9ULL, 0x7ae96a2b657c0710ULL
+}};
+
+static int zevm_bmi2_adx_state = -1;
+
+static int zevm_bmi2_adx_supported(void) {
+    int st = __atomic_load_n(&zevm_bmi2_adx_state, __ATOMIC_RELAXED);
+    unsigned int a, b, c, d;
+    const unsigned int need = (1u << 8) | (1u << 19); /* BMI2 | ADX */
+    if (st >= 0) return st;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+        st = 0;
+    } else {
+        st = ((b & need) == need) ? 1 : 0;
+    }
+    __atomic_store_n(&zevm_bmi2_adx_state, st, __ATOMIC_RELAXED);
+    return st;
+}
+
+#define ZEVM_FE4_MUL_ASM(r_ptr, a_ptr, b_ptr) do { \
+    const uint64_t *_a = (a_ptr)->d; \
+    const uint64_t *_b = (b_ptr)->d; \
+    uint64_t *_r = (r_ptr)->d; \
+    __asm__ __volatile__( \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%r8, %%r9\n\t" \
+        "mulx 8(%[b]), %%rcx, %%r10\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "mulx 16(%[b]), %%rcx, %%r11\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 8(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx 8(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx 16(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r13\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rax, %%r13\n\t" \
+        "adcx %%rax, %%r13\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 16(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx 8(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 16(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rbx, %%r13\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r14\n\t" \
+        "adcx %%rcx, %%r13\n\t" \
+        "adox %%rax, %%r14\n\t" \
+        "adcx %%rax, %%r14\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 24(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 8(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rbx, %%r13\n\t" \
+        "mulx 16(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r13\n\t" \
+        "adox %%rbx, %%r14\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r15\n\t" \
+        "adcx %%rcx, %%r14\n\t" \
+        "adox %%rax, %%r15\n\t" \
+        "adcx %%rax, %%r15\n\t" \
+        "movabsq $0x1000003d1, %%rdx\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r8\n\t" \
+        "adox %%rbx, %%r9\n\t" \
+        "mulx %%r13, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx %%r14, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx %%r15, %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rax, %%r12\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq %%rbx, %%r9\n\t" \
+        "adcq $0, %%r10\n\t" \
+        "adcq $0, %%r11\n\t" \
+        "sbbq %%rcx, %%rcx\n\t" \
+        "andq %%rdx, %%rcx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "movq %%r8, 0(%[r])\n\t" \
+        "movq %%r9, 8(%[r])\n\t" \
+        "movq %%r10, 16(%[r])\n\t" \
+        "movq %%r11, 24(%[r])\n\t" \
+        : \
+        : [r] "r" (_r), [a] "r" (_a), [b] "r" (_b) \
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc", "memory" \
+    ); \
+} while (0)
+
+#define ZEVM_FE4_SQR_ASM(r_ptr, a_ptr) do { \
+    const uint64_t *_a = (a_ptr)->d; \
+    uint64_t *_r = (r_ptr)->d; \
+    __asm__ __volatile__( \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[a]), %%rdx\n\t" \
+        "mulx 8(%[a]), %%r9, %%r10\n\t" \
+        "mulx 16(%[a]), %%rcx, %%r11\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "mulx 24(%[a]), %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 8(%[a]), %%rdx\n\t" \
+        "mulx 16(%[a]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 24(%[a]), %%rcx, %%r13\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rax, %%r13\n\t" \
+        "adcx %%rax, %%r13\n\t" \
+        "movq 16(%[a]), %%rdx\n\t" \
+        "mulx 24(%[a]), %%rcx, %%r14\n\t" \
+        "addq %%rcx, %%r13\n\t" \
+        "adcq $0, %%r14\n\t" \
+        "xorl %%r15d, %%r15d\n\t" \
+        "addq %%r9, %%r9\n\t" \
+        "adcq %%r10, %%r10\n\t" \
+        "adcq %%r11, %%r11\n\t" \
+        "adcq %%r12, %%r12\n\t" \
+        "adcq %%r13, %%r13\n\t" \
+        "adcq %%r14, %%r14\n\t" \
+        "adcq $0, %%r15\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%r8, %%rbx\n\t" \
+        "adcx %%rbx, %%r9\n\t" \
+        "movq 8(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adcx %%rbx, %%r11\n\t" \
+        "movq 16(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adcx %%rbx, %%r13\n\t" \
+        "movq 24(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r14\n\t" \
+        "adcx %%rbx, %%r15\n\t" \
+        "movabsq $0x1000003d1, %%rdx\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r8\n\t" \
+        "adox %%rbx, %%r9\n\t" \
+        "mulx %%r13, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx %%r14, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx %%r15, %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rax, %%r12\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq %%rbx, %%r9\n\t" \
+        "adcq $0, %%r10\n\t" \
+        "adcq $0, %%r11\n\t" \
+        "sbbq %%rcx, %%rcx\n\t" \
+        "andq %%rdx, %%rcx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "movq %%r8, 0(%[r])\n\t" \
+        "movq %%r9, 8(%[r])\n\t" \
+        "movq %%r10, 16(%[r])\n\t" \
+        "movq %%r11, 24(%[r])\n\t" \
+        : \
+        : [r] "r" (_r), [a] "r" (_a) \
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc", "memory" \
+    ); \
+} while (0)
+
+BMI2_NOINLINE void zevm_fe4_mul(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b) {
+    ZEVM_FE4_MUL_ASM(r, a, b);
+}
+
+BMI2_NOINLINE void zevm_fe4_sqr(zevm_fe4 *r, const zevm_fe4 *a) {
+    ZEVM_FE4_SQR_ASM(r, a);
+}
+
+BMI2_NOINLINE void zevm_fe4_sqr_n(zevm_fe4 *r, int n) {
+    for (; n > 0; n--) {
+        ZEVM_FE4_SQR_ASM(r, r);
+    }
+}
+
+BMI2_NOINLINE void zevm_fe4_sqr_n_x2(zevm_fe4 *r0, zevm_fe4 *r1, int n) {
+    for (; n > 0; n--) {
+        ZEVM_FE4_SQR_ASM(r0, r0);
+        ZEVM_FE4_SQR_ASM(r1, r1);
+    }
+}
+
+BMI2_INLINE void zevm_fe4_add(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b) {
+    __asm__ __volatile__(
+        "movq 0(%[a]), %%r8\n\t"
+        "movq 8(%[a]), %%r9\n\t"
+        "movq 16(%[a]), %%r10\n\t"
+        "movq 24(%[a]), %%r11\n\t"
+        "addq 0(%[b]), %%r8\n\t"
+        "adcq 8(%[b]), %%r9\n\t"
+        "adcq 16(%[b]), %%r10\n\t"
+        "adcq 24(%[b]), %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "movabsq $0x1000003d1, %%rdx\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "adcq $0, %%r9\n\t"
+        "adcq $0, %%r10\n\t"
+        "adcq $0, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "movq %%r8, 0(%[r])\n\t"
+        "movq %%r9, 8(%[r])\n\t"
+        "movq %%r10, 16(%[r])\n\t"
+        "movq %%r11, 24(%[r])\n\t"
+        :
+        : [r] "r" (r->d), [a] "r" (a->d), [b] "r" (b->d)
+        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+    );
+}
+
+BMI2_INLINE void zevm_fe4_sub(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b) {
+    __asm__ __volatile__(
+        "movq 0(%[a]), %%r8\n\t"
+        "movq 8(%[a]), %%r9\n\t"
+        "movq 16(%[a]), %%r10\n\t"
+        "movq 24(%[a]), %%r11\n\t"
+        "subq 0(%[b]), %%r8\n\t"
+        "sbbq 8(%[b]), %%r9\n\t"
+        "sbbq 16(%[b]), %%r10\n\t"
+        "sbbq 24(%[b]), %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "movabsq $0x1000003d1, %%rdx\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "subq %%rax, %%r8\n\t"
+        "sbbq $0, %%r9\n\t"
+        "sbbq $0, %%r10\n\t"
+        "sbbq $0, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "subq %%rax, %%r8\n\t"
+        "movq %%r8, 0(%[r])\n\t"
+        "movq %%r9, 8(%[r])\n\t"
+        "movq %%r10, 16(%[r])\n\t"
+        "movq %%r11, 24(%[r])\n\t"
+        :
+        : [r] "r" (r->d), [a] "r" (a->d), [b] "r" (b->d)
+        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+    );
+}
+
+BMI2_INLINE void zevm_fe4_dbl(zevm_fe4 *r, const zevm_fe4 *a) {
+    __asm__ __volatile__(
+        "movq 0(%[a]), %%r8\n\t"
+        "movq 8(%[a]), %%r9\n\t"
+        "movq 16(%[a]), %%r10\n\t"
+        "movq 24(%[a]), %%r11\n\t"
+        "addq %%r8, %%r8\n\t"
+        "adcq %%r9, %%r9\n\t"
+        "adcq %%r10, %%r10\n\t"
+        "adcq %%r11, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "movabsq $0x1000003d1, %%rdx\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "adcq $0, %%r9\n\t"
+        "adcq $0, %%r10\n\t"
+        "adcq $0, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "movq %%r8, 0(%[r])\n\t"
+        "movq %%r9, 8(%[r])\n\t"
+        "movq %%r10, 16(%[r])\n\t"
+        "movq %%r11, 24(%[r])\n\t"
+        :
+        : [r] "r" (r->d), [a] "r" (a->d)
+        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+    );
+}
+
+BMI2_INLINE void zevm_fe4_mul3(zevm_fe4 *r, const zevm_fe4 *a) {
+    zevm_fe4 t;
+    zevm_fe4_dbl(&t, a);
+    zevm_fe4_add(r, &t, a);
+}
+
+BMI2_INLINE void zevm_fe4_mul8(zevm_fe4 *r, const zevm_fe4 *a) {
+    __asm__ __volatile__(
+        "movq 0(%[a]), %%r8\n\t"
+        "movq 8(%[a]), %%r9\n\t"
+        "movq 16(%[a]), %%r10\n\t"
+        "movq 24(%[a]), %%r11\n\t"
+        "movq %%r11, %%rax\n\t"
+        "shrq $61, %%rax\n\t"
+        "shldq $3, %%r10, %%r11\n\t"
+        "shldq $3, %%r9, %%r10\n\t"
+        "shldq $3, %%r8, %%r9\n\t"
+        "shlq $3, %%r8\n\t"
+        "movabsq $0x1000003d1, %%rdx\n\t"
+        "imulq %%rdx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "adcq $0, %%r9\n\t"
+        "adcq $0, %%r10\n\t"
+        "adcq $0, %%r11\n\t"
+        "sbbq %%rax, %%rax\n\t"
+        "andq %%rdx, %%rax\n\t"
+        "addq %%rax, %%r8\n\t"
+        "movq %%r8, 0(%[r])\n\t"
+        "movq %%r9, 8(%[r])\n\t"
+        "movq %%r10, 16(%[r])\n\t"
+        "movq %%r11, 24(%[r])\n\t"
+        :
+        : [r] "r" (r->d), [a] "r" (a->d)
+        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+    );
+}
+
+BMI2_INLINE void zevm_fe4_neg(zevm_fe4 *r, const zevm_fe4 *a) {
+    zevm_fe4_sub(r, &ZEVM_FE4_ZERO, a);
+}
+
+static __inline__ void zevm_fe4_normalize(zevm_fe4 *r) {
+    uint64_t t0 = r->d[0], t1 = r->d[1], t2 = r->d[2], t3 = r->d[3];
+    if (t3 == ~0ULL && t2 == ~0ULL && t1 == ~0ULL && t0 >= 0xfffffffefffffc2fULL) {
+        r->d[0] = t0 - 0xfffffffefffffc2fULL;
+        r->d[1] = 0;
+        r->d[2] = 0;
+        r->d[3] = 0;
+    }
+}
+
+static __inline__ int zevm_fe4_is_zero(const zevm_fe4 *a) {
+    zevm_fe4 t = *a;
+    zevm_fe4_normalize(&t);
+    return (t.d[0] | t.d[1] | t.d[2] | t.d[3]) == 0;
+}
+
+static __inline__ void zevm_fe4_from_b32(zevm_fe4 *r, const unsigned char b[32]) {
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w3, b + 0, 8);
+    memcpy(&w2, b + 8, 8);
+    memcpy(&w1, b + 16, 8);
+    memcpy(&w0, b + 24, 8);
+    r->d[3] = __builtin_bswap64(w3);
+    r->d[2] = __builtin_bswap64(w2);
+    r->d[1] = __builtin_bswap64(w1);
+    r->d[0] = __builtin_bswap64(w0);
+}
+
+static __inline__ void zevm_fe4_to_b32(unsigned char b[32], const zevm_fe4 *a) {
+    zevm_fe4 t = *a;
+    uint64_t w0, w1, w2, w3;
+    zevm_fe4_normalize(&t);
+    w3 = __builtin_bswap64(t.d[3]);
+    w2 = __builtin_bswap64(t.d[2]);
+    w1 = __builtin_bswap64(t.d[1]);
+    w0 = __builtin_bswap64(t.d[0]);
+    memcpy(b + 0, &w3, 8);
+    memcpy(b + 8, &w2, 8);
+    memcpy(b + 16, &w1, 8);
+    memcpy(b + 24, &w0, 8);
+}
+
+BMI2_FN int zevm_fe4_sqrt(zevm_fe4 *r, const zevm_fe4 *a) {
+    zevm_fe4 x2, x3, x6, x9, x11, x22, x44, x88, x176, x220, x223, t1;
+    zevm_fe4 check, diff;
+    zevm_fe4_sqr(&x2, a); zevm_fe4_mul(&x2, &x2, a);
+    zevm_fe4_sqr(&x3, &x2); zevm_fe4_mul(&x3, &x3, a);
+    x6 = x3; zevm_fe4_sqr_n(&x6, 3); zevm_fe4_mul(&x6, &x6, &x3);
+    x9 = x6; zevm_fe4_sqr_n(&x9, 3); zevm_fe4_mul(&x9, &x9, &x3);
+    x11 = x9; zevm_fe4_sqr_n(&x11, 2); zevm_fe4_mul(&x11, &x11, &x2);
+    x22 = x11; zevm_fe4_sqr_n(&x22, 11); zevm_fe4_mul(&x22, &x22, &x11);
+    x44 = x22; zevm_fe4_sqr_n(&x44, 22); zevm_fe4_mul(&x44, &x44, &x22);
+    x88 = x44; zevm_fe4_sqr_n(&x88, 44); zevm_fe4_mul(&x88, &x88, &x44);
+    x176 = x88; zevm_fe4_sqr_n(&x176, 88); zevm_fe4_mul(&x176, &x176, &x88);
+    x220 = x176; zevm_fe4_sqr_n(&x220, 44); zevm_fe4_mul(&x220, &x220, &x44);
+    x223 = x220; zevm_fe4_sqr_n(&x223, 3); zevm_fe4_mul(&x223, &x223, &x3);
+    t1 = x223; zevm_fe4_sqr_n(&t1, 23); zevm_fe4_mul(&t1, &t1, &x22);
+    zevm_fe4_sqr_n(&t1, 6); zevm_fe4_mul(&t1, &t1, &x2);
+    zevm_fe4_sqr_n(&t1, 2);
+    *r = t1;
+    zevm_fe4_sqr(&check, r);
+    zevm_fe4_sub(&diff, &check, a);
+    return zevm_fe4_is_zero(&diff);
+}
+
+BMI2_FN void zevm_fe4_sqrt_x2(
+    zevm_fe4 *r0, zevm_fe4 *r1,
+    int *ok0, int *ok1,
+    const zevm_fe4 *a0, const zevm_fe4 *a1
+) {
+    zevm_fe4 x2_0, x3_0, x6_0, x9_0, x11_0, x22_0, x44_0, x88_0, x176_0, x220_0, x223_0, t1_0;
+    zevm_fe4 x2_1, x3_1, x6_1, x9_1, x11_1, x22_1, x44_1, x88_1, x176_1, x220_1, x223_1, t1_1;
+    zevm_fe4 c0, c1, d0, d1;
+    x2_0 = *a0; x2_1 = *a1; zevm_fe4_sqr_n_x2(&x2_0, &x2_1, 1); zevm_fe4_mul(&x2_0, &x2_0, a0); zevm_fe4_mul(&x2_1, &x2_1, a1);
+    x3_0 = x2_0; x3_1 = x2_1; zevm_fe4_sqr_n_x2(&x3_0, &x3_1, 1); zevm_fe4_mul(&x3_0, &x3_0, a0); zevm_fe4_mul(&x3_1, &x3_1, a1);
+    x6_0 = x3_0; x6_1 = x3_1; zevm_fe4_sqr_n_x2(&x6_0, &x6_1, 3); zevm_fe4_mul(&x6_0, &x6_0, &x3_0); zevm_fe4_mul(&x6_1, &x6_1, &x3_1);
+    x9_0 = x6_0; x9_1 = x6_1; zevm_fe4_sqr_n_x2(&x9_0, &x9_1, 3); zevm_fe4_mul(&x9_0, &x9_0, &x3_0); zevm_fe4_mul(&x9_1, &x9_1, &x3_1);
+    x11_0 = x9_0; x11_1 = x9_1; zevm_fe4_sqr_n_x2(&x11_0, &x11_1, 2); zevm_fe4_mul(&x11_0, &x11_0, &x2_0); zevm_fe4_mul(&x11_1, &x11_1, &x2_1);
+    x22_0 = x11_0; x22_1 = x11_1; zevm_fe4_sqr_n_x2(&x22_0, &x22_1, 11); zevm_fe4_mul(&x22_0, &x22_0, &x11_0); zevm_fe4_mul(&x22_1, &x22_1, &x11_1);
+    x44_0 = x22_0; x44_1 = x22_1; zevm_fe4_sqr_n_x2(&x44_0, &x44_1, 22); zevm_fe4_mul(&x44_0, &x44_0, &x22_0); zevm_fe4_mul(&x44_1, &x44_1, &x22_1);
+    x88_0 = x44_0; x88_1 = x44_1; zevm_fe4_sqr_n_x2(&x88_0, &x88_1, 44); zevm_fe4_mul(&x88_0, &x88_0, &x44_0); zevm_fe4_mul(&x88_1, &x88_1, &x44_1);
+    x176_0 = x88_0; x176_1 = x88_1; zevm_fe4_sqr_n_x2(&x176_0, &x176_1, 88); zevm_fe4_mul(&x176_0, &x176_0, &x88_0); zevm_fe4_mul(&x176_1, &x176_1, &x88_1);
+    x220_0 = x176_0; x220_1 = x176_1; zevm_fe4_sqr_n_x2(&x220_0, &x220_1, 44); zevm_fe4_mul(&x220_0, &x220_0, &x44_0); zevm_fe4_mul(&x220_1, &x220_1, &x44_1);
+    x223_0 = x220_0; x223_1 = x220_1; zevm_fe4_sqr_n_x2(&x223_0, &x223_1, 3); zevm_fe4_mul(&x223_0, &x223_0, &x3_0); zevm_fe4_mul(&x223_1, &x223_1, &x3_1);
+    t1_0 = x223_0; t1_1 = x223_1; zevm_fe4_sqr_n_x2(&t1_0, &t1_1, 23); zevm_fe4_mul(&t1_0, &t1_0, &x22_0); zevm_fe4_mul(&t1_1, &t1_1, &x22_1);
+    zevm_fe4_sqr_n_x2(&t1_0, &t1_1, 6); zevm_fe4_mul(&t1_0, &t1_0, &x2_0); zevm_fe4_mul(&t1_1, &t1_1, &x2_1);
+    zevm_fe4_sqr_n_x2(&t1_0, &t1_1, 2);
+    *r0 = t1_0; *r1 = t1_1;
+    c0 = t1_0; c1 = t1_1;
+    zevm_fe4_sqr_n_x2(&c0, &c1, 1);
+    zevm_fe4_sub(&d0, &c0, a0);
+    zevm_fe4_sub(&d1, &c1, a1);
+    *ok0 = zevm_fe4_is_zero(&d0);
+    *ok1 = zevm_fe4_is_zero(&d1);
+}
+
+BMI2_NOINLINE void zevm_gej4_double(zevm_gej4 *r, const zevm_gej4 *a) {
+    zevm_fe4 A, B, C, D, M, S, T, X3, Y3, Z3;
+    if (a->inf) { r->inf = 1; return; }
+    ZEVM_FE4_SQR_ASM(&A, &a->x);
+    ZEVM_FE4_SQR_ASM(&B, &a->y);
+    ZEVM_FE4_SQR_ASM(&C, &B);
+    ZEVM_FE4_MUL_ASM(&D, &a->x, &B);
+    zevm_fe4_dbl(&D, &D);
+    zevm_fe4_dbl(&D, &D);
+    zevm_fe4_mul3(&M, &A);
+    ZEVM_FE4_SQR_ASM(&X3, &M);
+    zevm_fe4_dbl(&S, &D);
+    zevm_fe4_sub(&X3, &X3, &S);
+    zevm_fe4_mul8(&T, &C);
+    zevm_fe4_sub(&S, &D, &X3);
+    ZEVM_FE4_MUL_ASM(&Y3, &M, &S);
+    zevm_fe4_sub(&Y3, &Y3, &T);
+    ZEVM_FE4_MUL_ASM(&Z3, &a->y, &a->z);
+    zevm_fe4_dbl(&Z3, &Z3);
+    r->x = X3; r->y = Y3; r->z = Z3; r->inf = 0;
+}
+
+BMI2_NOINLINE void zevm_gej4_add_ge_var(zevm_gej4 *r, const zevm_gej4 *a, const zevm_ge4 *b) {
+    zevm_fe4 z12, u2, s2, h, R, hh, hhh, v, X3, Y3, Z3, t;
+    if (a->inf) {
+        r->x = b->x; r->y = b->y; r->z = ZEVM_FE4_ONE; r->inf = 0;
+        return;
+    }
+    ZEVM_FE4_SQR_ASM(&z12, &a->z);
+    ZEVM_FE4_MUL_ASM(&u2, &b->x, &z12);
+    ZEVM_FE4_MUL_ASM(&s2, &b->y, &z12);
+    ZEVM_FE4_MUL_ASM(&s2, &s2, &a->z);
+    zevm_fe4_sub(&h, &u2, &a->x);
+    zevm_fe4_sub(&R, &s2, &a->y);
+    if (zevm_fe4_is_zero(&h)) {
+        if (zevm_fe4_is_zero(&R)) { zevm_gej4_double(r, a); return; }
+        r->inf = 1;
+        return;
+    }
+    ZEVM_FE4_SQR_ASM(&hh, &h);
+    ZEVM_FE4_MUL_ASM(&hhh, &h, &hh);
+    ZEVM_FE4_MUL_ASM(&v, &a->x, &hh);
+    ZEVM_FE4_SQR_ASM(&X3, &R);
+    zevm_fe4_sub(&X3, &X3, &hhh);
+    zevm_fe4_dbl(&t, &v);
+    zevm_fe4_sub(&X3, &X3, &t);
+    zevm_fe4_sub(&t, &v, &X3);
+    ZEVM_FE4_MUL_ASM(&Y3, &R, &t);
+    ZEVM_FE4_MUL_ASM(&t, &a->y, &hhh);
+    zevm_fe4_sub(&Y3, &Y3, &t);
+    ZEVM_FE4_MUL_ASM(&Z3, &a->z, &h);
+    r->x = X3; r->y = Y3; r->z = Z3; r->inf = 0;
+}
+
+BMI2_NOINLINE void zevm_gej4_add_zinv_var(
+    zevm_gej4 *r, const zevm_gej4 *a, const zevm_ge4 *b, const zevm_fe4 *bzinv
+) {
+    zevm_fe4 az, z12, u2, s2, h, R, hh, hhh, v, X3, Y3, Z3, t;
+    if (a->inf) {
+        zevm_fe4 bzinv2, bzinv3;
+        ZEVM_FE4_SQR_ASM(&bzinv2, bzinv);
+        ZEVM_FE4_MUL_ASM(&bzinv3, &bzinv2, bzinv);
+        ZEVM_FE4_MUL_ASM(&r->x, &b->x, &bzinv2);
+        ZEVM_FE4_MUL_ASM(&r->y, &b->y, &bzinv3);
+        r->z = ZEVM_FE4_ONE; r->inf = 0;
+        return;
+    }
+    ZEVM_FE4_MUL_ASM(&az, &a->z, bzinv);
+    ZEVM_FE4_SQR_ASM(&z12, &az);
+    ZEVM_FE4_MUL_ASM(&u2, &b->x, &z12);
+    ZEVM_FE4_MUL_ASM(&s2, &b->y, &z12);
+    ZEVM_FE4_MUL_ASM(&s2, &s2, &az);
+    zevm_fe4_sub(&h, &u2, &a->x);
+    zevm_fe4_sub(&R, &s2, &a->y);
+    if (zevm_fe4_is_zero(&h)) {
+        if (zevm_fe4_is_zero(&R)) { zevm_gej4_double(r, a); return; }
+        r->inf = 1;
+        return;
+    }
+    ZEVM_FE4_SQR_ASM(&hh, &h);
+    ZEVM_FE4_MUL_ASM(&hhh, &h, &hh);
+    ZEVM_FE4_MUL_ASM(&v, &a->x, &hh);
+    ZEVM_FE4_SQR_ASM(&X3, &R);
+    zevm_fe4_sub(&X3, &X3, &hhh);
+    zevm_fe4_dbl(&t, &v);
+    zevm_fe4_sub(&X3, &X3, &t);
+    zevm_fe4_sub(&t, &v, &X3);
+    ZEVM_FE4_MUL_ASM(&Y3, &R, &t);
+    ZEVM_FE4_MUL_ASM(&t, &a->y, &hhh);
+    zevm_fe4_sub(&Y3, &Y3, &t);
+    ZEVM_FE4_MUL_ASM(&Z3, &a->z, &h);
+    r->x = X3; r->y = Y3; r->z = Z3; r->inf = 0;
+}
+
+#define ZEVM_TBL_G_SIZE ECMULT_TABLE_SIZE(WINDOW_G)
+static zevm_ge4 zevm_pre_g4[ZEVM_TBL_G_SIZE];
+static zevm_ge4 zevm_pre_g4_128[ZEVM_TBL_G_SIZE];
+static int zevm_pre_g4_init_state = 0; /* 0=uninit, 1=building, 2=ready */
+
+static void zevm_ensure_pre_g4(void) {
+    int expected = 0;
+    if (__atomic_load_n(&zevm_pre_g4_init_state, __ATOMIC_ACQUIRE) == 2) return;
+    if (__atomic_compare_exchange_n(&zevm_pre_g4_init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        int i;
+        unsigned char buf[32];
+        for (i = 0; i < ZEVM_TBL_G_SIZE; i++) {
+            secp256k1_ge p;
+            secp256k1_ge_from_storage(&p, &secp256k1_pre_g[i]);
+            secp256k1_fe_normalize_var(&p.x);
+            secp256k1_fe_normalize_var(&p.y);
+            secp256k1_fe_get_b32(buf, &p.x);
+            zevm_fe4_from_b32(&zevm_pre_g4[i].x, buf);
+            secp256k1_fe_get_b32(buf, &p.y);
+            zevm_fe4_from_b32(&zevm_pre_g4[i].y, buf);
+
+            secp256k1_ge_from_storage(&p, &secp256k1_pre_g_128[i]);
+            secp256k1_fe_normalize_var(&p.x);
+            secp256k1_fe_normalize_var(&p.y);
+            secp256k1_fe_get_b32(buf, &p.x);
+            zevm_fe4_from_b32(&zevm_pre_g4_128[i].x, buf);
+            secp256k1_fe_get_b32(buf, &p.y);
+            zevm_fe4_from_b32(&zevm_pre_g4_128[i].y, buf);
+        }
+        __atomic_store_n(&zevm_pre_g4_init_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&zevm_pre_g4_init_state, __ATOMIC_ACQUIRE) != 2) {
+            __asm__ __volatile__("pause");
+        }
+    }
+}
+
+#define ZEVM_WIN_A 5
+#define ZEVM_TBL_A (1 << (ZEVM_WIN_A - 2))
+
+BMI2_NOINLINE int zevm_build_odd_table_a(
+    zevm_ge4 pre[ZEVM_TBL_A], zevm_ge4 pre_lam[ZEVM_TBL_A], zevm_fe4 *globalz, const zevm_ge4 *a
+) {
+    zevm_gej4 d, aj;
+    zevm_fe4 dz2, dz3, gz, zs;
+    zevm_ge4 cur, step;
+    zevm_fe4 zr[ZEVM_TBL_A];
+    int i;
+
+    aj.x = a->x; aj.y = a->y; aj.z = ZEVM_FE4_ONE; aj.inf = 0;
+    zevm_gej4_double(&d, &aj);
+    if (d.inf || zevm_fe4_is_zero(&d.z)) return 0;
+
+    ZEVM_FE4_SQR_ASM(&dz2, &d.z);
+    ZEVM_FE4_MUL_ASM(&dz3, &dz2, &d.z);
+    ZEVM_FE4_MUL_ASM(&cur.x, &a->x, &dz2);
+    ZEVM_FE4_MUL_ASM(&cur.y, &a->y, &dz3);
+    step.x = d.x; step.y = d.y;
+    pre[0] = cur;
+    gz = d.z;
+    for (i = 1; i < ZEVM_TBL_A; i++) {
+        zevm_fe4 h, hh, w1, w2, h3, R, X3, A1, Y3, t;
+        zevm_fe4_sub(&h, &step.x, &cur.x);
+        if (zevm_fe4_is_zero(&h)) return 0;
+        ZEVM_FE4_SQR_ASM(&hh, &h);
+        ZEVM_FE4_MUL_ASM(&w1, &cur.x, &hh);
+        ZEVM_FE4_MUL_ASM(&w2, &step.x, &hh);
+        zevm_fe4_sub(&h3, &w2, &w1);
+        zevm_fe4_sub(&R, &step.y, &cur.y);
+        ZEVM_FE4_SQR_ASM(&X3, &R);
+        zevm_fe4_sub(&X3, &X3, &w1);
+        zevm_fe4_sub(&X3, &X3, &w2);
+        ZEVM_FE4_MUL_ASM(&A1, &cur.y, &h3);
+        zevm_fe4_sub(&t, &w1, &X3);
+        ZEVM_FE4_MUL_ASM(&Y3, &R, &t);
+        zevm_fe4_sub(&Y3, &Y3, &A1);
+        step.x = w2;
+        ZEVM_FE4_MUL_ASM(&step.y, &step.y, &h3);
+        cur.x = X3; cur.y = Y3;
+        pre[i] = cur;
+        zr[i] = h;
+        ZEVM_FE4_MUL_ASM(&gz, &gz, &h);
+    }
+    zs = ZEVM_FE4_ONE;
+    for (i = ZEVM_TBL_A - 2; i >= 0; i--) {
+        zevm_fe4 zs2, zs3;
+        ZEVM_FE4_MUL_ASM(&zs, &zs, &zr[i + 1]);
+        ZEVM_FE4_SQR_ASM(&zs2, &zs);
+        ZEVM_FE4_MUL_ASM(&zs3, &zs2, &zs);
+        ZEVM_FE4_MUL_ASM(&pre[i].x, &pre[i].x, &zs2);
+        ZEVM_FE4_MUL_ASM(&pre[i].y, &pre[i].y, &zs3);
+    }
+    for (i = 0; i < ZEVM_TBL_A; i++) {
+        ZEVM_FE4_MUL_ASM(&pre_lam[i].x, &pre[i].x, &ZEVM_FE4_BETA);
+        pre_lam[i].y = pre[i].y;
+    }
+    *globalz = gz;
+    return 1;
+}
+
+BMI2_FN int zevm_ecmult4(
+    zevm_gej4 *r, const zevm_ge4 *a, const secp256k1_scalar *na, const secp256k1_scalar *ng
+) {
+    secp256k1_scalar na_1, na_lam, ng_1, ng_128;
+    int wnaf_na_1[129], wnaf_na_lam[129], wnaf_ng_1[129], wnaf_ng_128[129];
+    int bits_na_1, bits_na_lam, bits_ng_1, bits_ng_128, bits, i;
+    zevm_ge4 pre_a[ZEVM_TBL_A], pre_a_lam[ZEVM_TBL_A];
+    zevm_fe4 Z;
+
+    secp256k1_scalar_split_lambda(&na_1, &na_lam, na);
+    bits_na_1 = secp256k1_ecmult_wnaf(wnaf_na_1, 129, &na_1, ZEVM_WIN_A);
+    bits_na_lam = secp256k1_ecmult_wnaf(wnaf_na_lam, 129, &na_lam, ZEVM_WIN_A);
+    bits = bits_na_1 > bits_na_lam ? bits_na_1 : bits_na_lam;
+
+    secp256k1_scalar_split_128(&ng_1, &ng_128, ng);
+    bits_ng_1 = secp256k1_ecmult_wnaf(wnaf_ng_1, 129, &ng_1, WINDOW_G);
+    bits_ng_128 = secp256k1_ecmult_wnaf(wnaf_ng_128, 129, &ng_128, WINDOW_G);
+    if (bits_ng_1 > bits) bits = bits_ng_1;
+    if (bits_ng_128 > bits) bits = bits_ng_128;
+
+    if (!zevm_build_odd_table_a(pre_a, pre_a_lam, &Z, a)) return 0;
+
+    r->inf = 1;
+    for (i = bits - 1; i >= 0; i--) {
+        int n;
+        if (!r->inf) zevm_gej4_double(r, r);
+        if (i < bits_na_1 && (n = wnaf_na_1[i]) != 0) {
+            zevm_ge4 tmp = pre_a[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
+            if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
+            zevm_gej4_add_ge_var(r, r, &tmp);
+        }
+        if (i < bits_na_lam && (n = wnaf_na_lam[i]) != 0) {
+            zevm_ge4 tmp = pre_a_lam[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
+            if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
+            zevm_gej4_add_ge_var(r, r, &tmp);
+        }
+        if (i < bits_ng_1 && (n = wnaf_ng_1[i]) != 0) {
+            zevm_ge4 tmp = zevm_pre_g4[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
+            if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
+            zevm_gej4_add_zinv_var(r, r, &tmp, &Z);
+        }
+        if (i < bits_ng_128 && (n = wnaf_ng_128[i]) != 0) {
+            zevm_ge4 tmp = zevm_pre_g4_128[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
+            if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
+            zevm_gej4_add_zinv_var(r, r, &tmp, &Z);
+        }
+    }
+    if (r->inf) return 0;
+    zevm_fe4_mul(&r->z, &r->z, &Z);
+    if (zevm_fe4_is_zero(&r->z)) return 0;
+    return 1;
+}
+
+BMI2_FN void zevm_fe4_inv_batch(zevm_fe4 *out, const zevm_fe4 *in, int n) {
+    zevm_fe4 pref[LANES];
+    zevm_fe4 inv;
+    unsigned char buf[32];
+    secp256k1_fe sfe;
+    int i;
+
+    pref[0] = in[0];
+    for (i = 1; i < n; i++) {
+        zevm_fe4_mul(&pref[i], &pref[i - 1], &in[i]);
+    }
+    zevm_fe4_to_b32(buf, &pref[n - 1]);
+    secp256k1_fe_set_b32_limit(&sfe, buf);
+    secp256k1_fe_inv_var(&sfe, &sfe);
+    secp256k1_fe_normalize_var(&sfe);
+    secp256k1_fe_get_b32(buf, &sfe);
+    zevm_fe4_from_b32(&inv, buf);
+    for (i = n - 1; i > 0; i--) {
+        zevm_fe4_mul(&out[i], &inv, &pref[i - 1]);
+        zevm_fe4_mul(&inv, &inv, &in[i]);
+    }
+    out[0] = inv;
+}
+
+BMI2_FN unsigned int zevm_recover_batch_bmi2(
+    unsigned char *pubkeys64,
+    const unsigned char *hashes32,
+    const unsigned char *signatures64,
+    const unsigned char *recovery_ids,
+    unsigned int lanes
+) {
+    secp256k1_scalar r[LANES], prefix[LANES], inv;
+    secp256k1_scalar u1s[LANES], u2s[LANES];
+    zevm_ge4 rxs[LANES];
+    zevm_fe4 rhs[LANES];
+    zevm_gej4 qj[LANES];
+    zevm_fe4 zs[LANES], zinvs[LANES];
+    int sqrt_idx[LANES], active_idx[LANES];
+    int n_sqrt = 0, n_active = 0;
+    int i, k;
+
+    zevm_ensure_pre_g4();
+
+    for (i = 0; i < LANES; i++) {
+        int ov = 1;
+        if (((lanes >> i) & 1u) && recovery_ids[i] <= 1) {
+            secp256k1_scalar_set_b32(&r[i], signatures64 + 64 * i, &ov);
+        }
+        if (ov || secp256k1_scalar_is_zero(&r[i])) {
+            lanes &= ~(1u << i);
+            r[i] = secp256k1_scalar_one;
+        }
+        if (i == 0) {
+            prefix[0] = r[0];
+        } else {
+            secp256k1_scalar_mul(&prefix[i], &prefix[i - 1], &r[i]);
+        }
+    }
+    lanes &= 0xffu;
+    if (lanes == 0) return 0;
+
+    secp256k1_scalar_inverse_var(&inv, &prefix[LANES - 1]);
+    for (i = LANES - 1; i >= 0; i--) {
+        secp256k1_scalar rinv = inv, sv, mv;
+        int ov = 0;
+        if (i > 0) {
+            secp256k1_scalar_mul(&rinv, &inv, &prefix[i - 1]);
+            secp256k1_scalar_mul(&inv, &inv, &r[i]);
+        }
+        if (!((lanes >> i) & 1u)) continue;
+        secp256k1_scalar_set_b32(&sv, signatures64 + 64 * i + 32, &ov);
+        if (ov || secp256k1_scalar_is_zero(&sv)) {
+            lanes &= ~(1u << i);
+            continue;
+        }
+        secp256k1_scalar_set_b32(&mv, hashes32 + 32 * i, NULL);
+        secp256k1_scalar_mul(&u1s[n_sqrt], &rinv, &mv);
+        secp256k1_scalar_negate(&u1s[n_sqrt], &u1s[n_sqrt]);
+        secp256k1_scalar_mul(&u2s[n_sqrt], &rinv, &sv);
+        /* r in [1, n-1] strictly implies r < p since n < p. */
+        zevm_fe4_from_b32(&rxs[n_sqrt].x, signatures64 + 64 * i);
+        {
+            zevm_fe4 x2, x3;
+            zevm_fe4_sqr(&x2, &rxs[n_sqrt].x);
+            zevm_fe4_mul(&x3, &x2, &rxs[n_sqrt].x);
+            zevm_fe4_add(&rhs[n_sqrt], &x3, &ZEVM_FE4_SEVEN);
+        }
+        sqrt_idx[n_sqrt++] = i;
+    }
+    if (n_sqrt == 0) return 0;
+
+    /* 2-way lockstep sqrt across pairs */
+    for (k = 0; k + 1 < n_sqrt; k += 2) {
+        int ok0 = 0, ok1 = 0;
+        int idx0 = sqrt_idx[k], idx1 = sqrt_idx[k + 1];
+        zevm_fe4_sqrt_x2(&rxs[k].y, &rxs[k + 1].y, &ok0, &ok1, &rhs[k], &rhs[k + 1]);
+        if (!ok0) {
+            lanes &= ~(1u << idx0);
+        } else {
+            zevm_fe4_normalize(&rxs[k].y);
+            if ((int)(rxs[k].y.d[0] & 1ULL) != (int)(recovery_ids[idx0] & 1u)) {
+                zevm_fe4_neg(&rxs[k].y, &rxs[k].y);
+            }
+        }
+        if (!ok1) {
+            lanes &= ~(1u << idx1);
+        } else {
+            zevm_fe4_normalize(&rxs[k + 1].y);
+            if ((int)(rxs[k + 1].y.d[0] & 1ULL) != (int)(recovery_ids[idx1] & 1u)) {
+                zevm_fe4_neg(&rxs[k + 1].y, &rxs[k + 1].y);
+            }
+        }
+    }
+    if (n_sqrt & 1) {
+        int last = n_sqrt - 1;
+        int idx = sqrt_idx[last];
+        if (!zevm_fe4_sqrt(&rxs[last].y, &rhs[last])) {
+            lanes &= ~(1u << idx);
+        } else {
+            zevm_fe4_normalize(&rxs[last].y);
+            if ((int)(rxs[last].y.d[0] & 1ULL) != (int)(recovery_ids[idx] & 1u)) {
+                zevm_fe4_neg(&rxs[last].y, &rxs[last].y);
+            }
+        }
+    }
+
+    for (k = 0; k < n_sqrt; k++) {
+        int idx = sqrt_idx[k];
+        if (!((lanes >> idx) & 1u)) continue;
+        if (!zevm_ecmult4(&qj[n_active], &rxs[k], &u2s[k], &u1s[k])) {
+            lanes &= ~(1u << idx);
+            continue;
+        }
+        zs[n_active] = qj[n_active].z;
+        active_idx[n_active++] = idx;
+    }
+    if (n_active == 0) return 0;
+
+    zevm_fe4_inv_batch(zinvs, zs, n_active);
+    for (k = 0; k < n_active; k++) {
+        int idx = active_idx[k];
+        zevm_fe4 z2, z3, ax, ay;
+        zevm_fe4_sqr(&z2, &zinvs[k]);
+        zevm_fe4_mul(&z3, &z2, &zinvs[k]);
+        zevm_fe4_mul(&ax, &qj[k].x, &z2);
+        zevm_fe4_mul(&ay, &qj[k].y, &z3);
+        zevm_fe4_to_b32(pubkeys64 + 64 * idx, &ax);
+        zevm_fe4_to_b32(pubkeys64 + 64 * idx + 32, &ay);
+    }
+    return lanes;
+}
+
+BMI2_FN int zevm_recover_single_bmi2(
+    unsigned char *pubkey64,
+    const unsigned char *hash32,
+    const unsigned char *r32,
+    const unsigned char *s32,
+    unsigned char recovery_id
+) {
+    secp256k1_scalar r, rinv, sv, mv, u1, u2;
+    zevm_ge4 rx;
+    zevm_fe4 x2, x3, rhs, zinv, z2, z3, ax, ay;
+    zevm_gej4 qj;
+    int ov = 0;
+
+    if (recovery_id > 1) return 0;
+    secp256k1_scalar_set_b32(&r, r32, &ov);
+    if (ov || secp256k1_scalar_is_zero(&r)) return 0;
+    secp256k1_scalar_set_b32(&sv, s32, &ov);
+    if (ov || secp256k1_scalar_is_zero(&sv)) return 0;
+
+    zevm_ensure_pre_g4();
+
+    secp256k1_scalar_inverse_var(&rinv, &r);
+    secp256k1_scalar_set_b32(&mv, hash32, NULL);
+    secp256k1_scalar_mul(&u1, &rinv, &mv);
+    secp256k1_scalar_negate(&u1, &u1);
+    secp256k1_scalar_mul(&u2, &rinv, &sv);
+
+    zevm_fe4_from_b32(&rx.x, r32);
+    zevm_fe4_sqr(&x2, &rx.x);
+    zevm_fe4_mul(&x3, &x2, &rx.x);
+    zevm_fe4_add(&rhs, &x3, &ZEVM_FE4_SEVEN);
+    if (!zevm_fe4_sqrt(&rx.y, &rhs)) return 0;
+    zevm_fe4_normalize(&rx.y);
+    if ((int)(rx.y.d[0] & 1ULL) != (int)(recovery_id & 1u)) {
+        zevm_fe4_neg(&rx.y, &rx.y);
+    }
+
+    if (!zevm_ecmult4(&qj, &rx, &u2, &u1)) return 0;
+
+    zevm_fe4_inv_batch(&zinv, &qj.z, 1);
+    zevm_fe4_sqr(&z2, &zinv);
+    zevm_fe4_mul(&z3, &z2, &zinv);
+    zevm_fe4_mul(&ax, &qj.x, &z2);
+    zevm_fe4_mul(&ay, &qj.y, &z3);
+    zevm_fe4_to_b32(pubkey64, &ax);
+    zevm_fe4_to_b32(pubkey64 + 32, &ay);
+    return 1;
+}
+
+#endif /* ZEVM_RECOVER_BMI2 */
+
+int zevm_secp256k1_recover_single_fast(
+    unsigned char *pubkey64,
+    const unsigned char *hash32,
+    const unsigned char *r32,
+    const unsigned char *s32,
+    unsigned char recovery_id
+) {
+#ifdef ZEVM_RECOVER_BMI2
+    if (zevm_bmi2_adx_supported()) {
+        return zevm_recover_single_bmi2(pubkey64, hash32, r32, s32, recovery_id);
+    }
+#endif
+    (void)pubkey64;
+    (void)hash32;
+    (void)r32;
+    (void)s32;
+    (void)recovery_id;
+    return 0;
+}
+
+/* 8-lane batch recovery for CPUs without AVX-512 IFMA.
+ * On x86-64 with BMI2+ADX, dispatches to the 4x64 mulx/adcx/adox kernel (~1.67x faster).
+ * Elsewhere (AArch64, older x86-64, WASM), runs portable 8-lane Montgomery batch inversion
+ * using libsecp256k1's own secp256k1_ecmult and secp256k1_ge_set_all_gej_var. */
+unsigned int zevm_secp256k1_recover_batch_scalar(
+    unsigned char *pubkeys64,
+    const unsigned char *hashes32,
+    const unsigned char *signatures64,
+    const unsigned char *recovery_ids,
+    unsigned int lanes
+) {
+    secp256k1_scalar r[LANES];
+    secp256k1_scalar prefix[LANES];
+    secp256k1_scalar inv;
+    secp256k1_gej qj[LANES];
+    secp256k1_ge qa[LANES];
+    int active_idx[LANES];
+    int n_active = 0;
+    int i, k;
+
+#ifdef ZEVM_RECOVER_BMI2
+    if (zevm_bmi2_adx_supported()) {
+        return zevm_recover_batch_bmi2(pubkeys64, hashes32, signatures64, recovery_ids, lanes);
+    }
+#endif
+
+    for (i = 0; i < LANES; i++) {
+        int ov = 1;
+        if (((lanes >> i) & 1u) && recovery_ids[i] <= 1) {
+            secp256k1_scalar_set_b32(&r[i], signatures64 + 64 * i, &ov);
+        }
+        if (ov || secp256k1_scalar_is_zero(&r[i])) {
+            lanes &= ~(1u << i);
+            r[i] = secp256k1_scalar_one;
+        }
+        if (i == 0) {
+            prefix[0] = r[0];
+        } else {
+            secp256k1_scalar_mul(&prefix[i], &prefix[i - 1], &r[i]);
+        }
+    }
+    lanes &= 0xffu;
+    if (lanes == 0) return 0;
+
+    secp256k1_scalar_inverse_var(&inv, &prefix[LANES - 1]);
+    for (i = LANES - 1; i >= 0; i--) {
+        secp256k1_scalar rinv = inv;
+        secp256k1_scalar sv, mv, u1, u2;
+        secp256k1_fe fx;
+        secp256k1_ge rx;
+        secp256k1_gej rxj;
+        int ov = 0;
+        if (i > 0) {
+            secp256k1_scalar_mul(&rinv, &inv, &prefix[i - 1]);
+            secp256k1_scalar_mul(&inv, &inv, &r[i]);
+        }
+        if (!((lanes >> i) & 1u)) continue;
+        secp256k1_scalar_set_b32(&sv, signatures64 + 64 * i + 32, &ov);
+        if (ov || secp256k1_scalar_is_zero(&sv)) {
+            lanes &= ~(1u << i);
+            continue;
+        }
+        if (!secp256k1_fe_set_b32_limit(&fx, signatures64 + 64 * i)) {
+            lanes &= ~(1u << i);
+            continue;
+        }
+        if (!secp256k1_ge_set_xo_var(&rx, &fx, recovery_ids[i] & 1)) {
+            lanes &= ~(1u << i);
+            continue;
+        }
+        secp256k1_gej_set_ge(&rxj, &rx);
+        secp256k1_scalar_set_b32(&mv, hashes32 + 32 * i, NULL);
+        secp256k1_scalar_mul(&u1, &rinv, &mv);
+        secp256k1_scalar_negate(&u1, &u1);
+        secp256k1_scalar_mul(&u2, &rinv, &sv);
+        secp256k1_ecmult(&qj[n_active], &rxj, &u2, &u1);
+        if (secp256k1_gej_is_infinity(&qj[n_active])) {
+            lanes &= ~(1u << i);
+            continue;
+        }
+        active_idx[n_active++] = i;
+    }
+    if (n_active == 0) return 0;
+
+    secp256k1_ge_set_all_gej_var(qa, qj, (size_t)n_active);
+    for (k = 0; k < n_active; k++) {
+        int idx = active_idx[k];
+        secp256k1_fe_normalize_var(&qa[k].x);
+        secp256k1_fe_normalize_var(&qa[k].y);
+        secp256k1_fe_get_b32(pubkeys64 + 64 * idx, &qa[k].x);
+        secp256k1_fe_get_b32(pubkeys64 + 64 * idx + 32, &qa[k].y);
+    }
+    return lanes;
+}

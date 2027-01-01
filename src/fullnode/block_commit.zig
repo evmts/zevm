@@ -10,6 +10,7 @@ const state_manager = @import("state-manager");
 const kv_mod = @import("../platform/kv.zig");
 const executor_mod = @import("../platform/executor.zig");
 const flat_keys = @import("../flat/keys.zig");
+const fast_keccak = @import("../fast_keccak.zig");
 const flat_codec = @import("../flat/codec.zig");
 const flat_layer = @import("../flat/layer.zig");
 const flat_db = @import("../flat/flat_db.zig");
@@ -916,17 +917,51 @@ fn buildLayerAndRoot(
     {
         var di: usize = 0;
         var addr_it = dirty_addrs.keyIterator();
-        while (addr_it.next()) |addr_ptr| {
-            const addr = addr_ptr.*;
-            const ah = if (active_prep) |prep|
-                prep.getAccountHash(addr.bytes) orelse db.cache.accountHash(addr.bytes)
-            else
-                db.cache.accountHash(addr.bytes);
-            dirty_entries[di] = .{
-                .addr = addr,
-                .account_hash = ah,
-            };
-            di += 1;
+        if (comptime fast_keccak.simd4_beneficial) {
+            var miss_idx: [4]usize = undefined;
+            var miss_bytes: [4][20]u8 = undefined;
+            var miss_n: usize = 0;
+            while (addr_it.next()) |addr_ptr| {
+                const addr = addr_ptr.*;
+                const cached: ?[32]u8 = if (active_prep) |prep|
+                    prep.getAccountHash(addr.bytes) orelse db.cache.peekAccountHash(addr.bytes)
+                else
+                    db.cache.peekAccountHash(addr.bytes);
+                if (cached) |ah| {
+                    dirty_entries[di] = .{ .addr = addr, .account_hash = ah };
+                } else {
+                    dirty_entries[di] = .{ .addr = addr, .account_hash = undefined };
+                    miss_idx[miss_n] = di;
+                    miss_bytes[miss_n] = addr.bytes;
+                    miss_n += 1;
+                    if (miss_n == 4) {
+                        const digests = fast_keccak.hashFixed20x4(miss_bytes);
+                        inline for (0..4) |lane| {
+                            dirty_entries[miss_idx[lane]].account_hash = digests[lane];
+                            db.cache.putAccountHash(miss_bytes[lane], digests[lane]);
+                        }
+                        miss_n = 0;
+                    }
+                }
+                di += 1;
+            }
+            for (0..miss_n) |lane| {
+                const ah = db.cache.accountHash(miss_bytes[lane]);
+                dirty_entries[miss_idx[lane]].account_hash = ah;
+            }
+        } else {
+            while (addr_it.next()) |addr_ptr| {
+                const addr = addr_ptr.*;
+                const ah = if (active_prep) |prep|
+                    prep.getAccountHash(addr.bytes) orelse db.cache.accountHash(addr.bytes)
+                else
+                    db.cache.accountHash(addr.bytes);
+                dirty_entries[di] = .{
+                    .addr = addr,
+                    .account_hash = ah,
+                };
+                di += 1;
+            }
         }
     }
 
@@ -1009,7 +1044,23 @@ const SlotHashBatch = struct {
 
     fn run(raw: *anyopaque) void {
         const batch: *const SlotHashBatch = @ptrCast(@alignCast(raw));
-        for (batch.writes) |*write| write.slot_hash = flat_keys.keccak256(&write.slot_hash);
+        if (comptime fast_keccak.simd4_beneficial) {
+            var i: usize = 0;
+            while (i + 4 <= batch.writes.len) : (i += 4) {
+                const digests = fast_keccak.hashFixed32x4(.{
+                    batch.writes[i].slot_hash,
+                    batch.writes[i + 1].slot_hash,
+                    batch.writes[i + 2].slot_hash,
+                    batch.writes[i + 3].slot_hash,
+                });
+                inline for (0..4) |lane| batch.writes[i + lane].slot_hash = digests[lane];
+            }
+            while (i < batch.writes.len) : (i += 1) {
+                batch.writes[i].slot_hash = flat_keys.keccak256(&batch.writes[i].slot_hash);
+            }
+        } else {
+            for (batch.writes) |*write| write.slot_hash = flat_keys.keccak256(&write.slot_hash);
+        }
     }
 
     fn hashAll(exec: executor_mod.Executor, writes: []SlotWrite) void {
@@ -1082,16 +1133,54 @@ fn stageDirtyStorage(
             for (writes) |write| try layer.putStorage(flat_keys.storageKey(ah, write.slot_hash), write.value);
             continue;
         }
-        while (slots.next()) |slot| {
-            // Parent-state reads already computed many of these hashes.
-            // Only the staging thread accesses the memo tables.
-            const sh = if (has_prepped_slots)
-                prepared.?.getSlotHash(slot.key_ptr.*) orelse hashes.slotHash(slot.key_ptr.*)
-            else
-                hashes.slotHash(slot.key_ptr.*);
-            const value = slot.value_ptr.*;
-            try layer.putStorage(flat_keys.storageKey(ah, sh), value);
-            gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = value });
+        if (comptime fast_keccak.simd4_beneficial) {
+            var miss_slots: [4]u256 = undefined;
+            var miss_be: [4][32]u8 = undefined;
+            var miss_vals: [4]u256 = undefined;
+            var miss_n: usize = 0;
+            while (slots.next()) |slot| {
+                const key = slot.key_ptr.*;
+                const value = slot.value_ptr.*;
+                const cached: ?[32]u8 = if (has_prepped_slots)
+                    prepared.?.getSlotHash(key) orelse hashes.peekSlotHash(key)
+                else
+                    hashes.peekSlotHash(key);
+                if (cached) |sh| {
+                    try layer.putStorage(flat_keys.storageKey(ah, sh), value);
+                    gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = value });
+                } else {
+                    miss_slots[miss_n] = key;
+                    std.mem.writeInt(u256, &miss_be[miss_n], key, .big);
+                    miss_vals[miss_n] = value;
+                    miss_n += 1;
+                    if (miss_n == 4) {
+                        const digests = fast_keccak.hashFixed32x4(miss_be);
+                        inline for (0..4) |lane| {
+                            hashes.putSlotHash(miss_slots[lane], digests[lane]);
+                            try layer.putStorage(flat_keys.storageKey(ah, digests[lane]), miss_vals[lane]);
+                            gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = digests[lane], .value = miss_vals[lane] });
+                        }
+                        miss_n = 0;
+                    }
+                }
+            }
+            for (0..miss_n) |lane| {
+                const sh = hashes.slotHash(miss_slots[lane]);
+                try layer.putStorage(flat_keys.storageKey(ah, sh), miss_vals[lane]);
+                gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = miss_vals[lane] });
+            }
+        } else {
+            while (slots.next()) |slot| {
+                // Parent-state reads already computed many of these hashes.
+                // Only the staging thread accesses the memo tables.
+                const sh = if (has_prepped_slots)
+                    prepared.?.getSlotHash(slot.key_ptr.*) orelse hashes.slotHash(slot.key_ptr.*)
+                else
+                    hashes.slotHash(slot.key_ptr.*);
+                const value = slot.value_ptr.*;
+                try layer.putStorage(flat_keys.storageKey(ah, sh), value);
+                gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = value });
+            }
         }
     }
 }

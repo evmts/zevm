@@ -5,6 +5,7 @@ const guillotine_mini = @import("guillotine_mini");
 const host_adapter = @import("host_adapter.zig");
 const blob_fee = @import("blob_fee.zig");
 const tx_encoding = @import("transaction_encoding.zig");
+const fast_keccak = @import("fast_keccak.zig");
 const hardfork_schedule = @import("hardfork_schedule.zig");
 const evm_backend = @import("evm_backend.zig");
 const console_log = @import("console_log.zig");
@@ -118,6 +119,14 @@ pub const ProcessTransactionOptions = struct {
     /// Optional reusable guillotine-mini EVM instance (e.g. block-scoped) to
     /// amortize frame allocation and preserve compiled bytecode across txs.
     reusable_evm: ?*evm_backend.ReusableEvm = null,
+    /// Caller holds an outer block-level checkpoint that reverts on error, so
+    /// per-tx prepay/nonce updates need no second redundant outer checkpoint when
+    /// no EIP-7702 authorizations are present.
+    skip_outer_checkpoint: bool = false,
+    /// Optional block-level accumulator for deferred coinbase priority tips on
+    /// pure EOA transfers that never touch the coinbase address.
+    pending_coinbase_tip: ?*u256 = null,
+    coinbase_touched: ?*bool = null,
     /// EIP-161 touch set. When set, a transaction that completes adds every
     /// account it touched outside nested EVM calls: the sender, the block
     /// beneficiary (fee settlement touches it even when the tip is zero),
@@ -477,6 +486,31 @@ fn allocateEventLogs(
 
 pub fn computeLogsBloom(logs: []const primitives.EventLog.EventLog) [256]u8 {
     var bloom: [256]u8 = [_]u8{0} ** 256;
+    if (logs.len == 0) return bloom;
+    if (comptime fast_keccak.simd4_beneficial) {
+        var batch: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+        var count: usize = 0;
+        for (logs) |*event_log| {
+            batch[count] = event_log.address.bytes[0..];
+            count += 1;
+            if (count == 4) {
+                const digests = fast_keccak.hashShort4(batch);
+                inline for (0..4) |lane| addBloomDigest(&bloom, digests[lane]);
+                count = 0;
+            }
+            for (event_log.topics) |*topic| {
+                batch[count] = topic[0..];
+                count += 1;
+                if (count == 4) {
+                    const digests = fast_keccak.hashShort4(batch);
+                    inline for (0..4) |lane| addBloomDigest(&bloom, digests[lane]);
+                    count = 0;
+                }
+            }
+        }
+        for (0..count) |k| addBloomValue(&bloom, batch[k]);
+        return bloom;
+    }
     for (logs) |event_log| {
         addBloomValue(&bloom, event_log.address.bytes[0..]);
         for (event_log.topics) |topic| {
@@ -486,12 +520,21 @@ pub fn computeLogsBloom(logs: []const primitives.EventLog.EventLog) [256]u8 {
     return bloom;
 }
 
-fn addBloomValue(bloom: *[256]u8, value: []const u8) void {
-    const digest = primitives.Hash.keccak256(value);
+inline fn addBloomDigest(bloom: *[256]u8, digest: [32]u8) void {
     inline for (.{ 0, 2, 4 }) |offset| {
         const bit = std.mem.readInt(u16, digest[offset..][0..2], .big) & 0x07ff;
         bloom[255 - (bit / 8)] |= @as(u8, 1) << @intCast(bit & 0x07);
     }
+}
+
+fn addBloomValue(bloom: *[256]u8, value: []const u8) void {
+    addBloomDigest(bloom, primitives.Hash.keccak256(value));
+}
+
+inline fn accountHasEmptyCode(sm: *state_manager.StateManager, addr: primitives.Address, code_hash: [32]u8) bool {
+    if (sm.journaled_state.contract_cache.get(addr)) |c| return c.len == 0;
+    return std.mem.eql(u8, &code_hash, &primitives.State.EMPTY_CODE_HASH) or
+        std.mem.eql(u8, &code_hash, &primitives.Hash.ZERO);
 }
 
 fn computeLegacyTxHash(
@@ -607,14 +650,17 @@ pub fn processTransactionWithOptions(
         if (authorizations.len == 0) return TxError.EmptyAuthorizationList;
     }
 
+    var caller_acct = sm.getAccountReadOnly(caller) catch |err| return stateError(err);
     if (!options.skip_sender_eoa_check) {
-        const sender_code = sm.getCode(caller) catch |err| return stateError(err);
-        if (sender_code.len != 0 and !(hardfork.isAtLeast(.PRAGUE) and isValidDelegationCode(sender_code))) {
-            return TxError.SenderNotEOA;
+        if (!accountHasEmptyCode(sm, caller, caller_acct.code_hash)) {
+            const sender_code = sm.getCode(caller) catch |err| return stateError(err);
+            if (sender_code.len != 0 and !(hardfork.isAtLeast(.PRAGUE) and isValidDelegationCode(sender_code))) {
+                return TxError.SenderNotEOA;
+            }
         }
     }
 
-    const current_nonce = sm.getNonce(caller) catch |err| return stateError(err);
+    const current_nonce = caller_acct.nonce;
     if (!options.skip_nonce_validation and current_nonce != tx.nonce) return TxError.NonceMismatch;
 
     const access_list: primitives.AccessList.AccessList = options.access_list orelse &.{};
@@ -688,7 +734,7 @@ pub fn processTransactionWithOptions(
     const potential_max_blob_gas_cost = std.math.mul(u256, max_fee_per_blob_gas, blob_gas_used) catch return TxError.InsufficientBalance;
     const potential_max_fee_cost = std.math.add(u256, potential_max_gas_cost, potential_max_blob_gas_cost) catch return TxError.InsufficientBalance;
     const total_cost = std.math.add(u256, tx.value, potential_max_fee_cost) catch return TxError.InsufficientBalance;
-    const balance = sm.getBalance(caller) catch |err| return stateError(err);
+    const balance = caller_acct.balance;
     var charge_fees = true;
     if (balance < total_cost) {
         if (!options.skip_fee_balance_check or balance < tx.value) return TxError.InsufficientBalance;
@@ -696,6 +742,108 @@ pub fn processTransactionWithOptions(
     }
     const effective_gas_price: u256 = if (charge_fees) computed_effective_gas_price else 0;
     const effective_blob_gas_price: u256 = if (charge_fees) blob_gas_price else 0;
+    const next_nonce: u64 = if (options.skip_nonce_state_increment)
+        current_nonce
+    else if (options.skip_nonce_validation)
+        current_nonce +% 1
+    else
+        std.math.add(u64, tx.nonce, 1) catch return TxError.NonceMismatch;
+
+    // Ultra-fast zero-checkpoint path for plain EOA-to-EOA ETH transfers on Spurious Dragon+.
+    if (tx.to) |to| {
+        if (tx.data.len == 0 and
+            access_list.len == 0 and
+            authorizations.len == 0 and
+            options.receipt_type != .eip4844 and
+            options.inspector == null and
+            options.capture_output == null and
+            options.capture_execution == null and
+            adapter != null and
+            adapter.?.balance_changes == null and
+            options.backend != .external and
+            hardfork.isAtLeast(.SPURIOUS_DRAGON) and
+            !valueTransferEmitsLog(hardfork, tx.value) and
+            !guillotine_mini.evm.isPrecompileAddress(to, hardfork) and
+            findPrecompileOverride(effective_precompile_overrides, to) == null)
+        {
+            var to_acct = sm.getAccountReadOnly(to) catch |err| return stateError(err);
+            const to_is_eoa = if (accountHasEmptyCode(sm, to, to_acct.code_hash))
+                true
+            else
+                (sm.getCode(to) catch |err| return stateError(err)).len == 0;
+            if (to_is_eoa) {
+                const eoa_gas: u64 = @max(charges.intrinsic, charges.floor);
+                const eoa_gas_u256: u256 = @as(u256, eoa_gas);
+                const charged_wei = std.math.mul(u256, effective_gas_price, eoa_gas_u256) catch return TxError.StateError;
+                const debit = if (caller.equals(to))
+                    charged_wei
+                else
+                    std.math.add(u256, charged_wei, tx.value) catch return TxError.InsufficientBalance;
+                const new_caller_bal = std.math.sub(u256, balance, debit) catch return TxError.InsufficientBalance;
+                const new_to_bal = if (tx.value > 0 and !caller.equals(to))
+                    std.math.add(u256, to_acct.balance, tx.value) catch return TxError.StateError
+                else
+                    to_acct.balance;
+                const priority_per_gas: u256 = if (effective_gas_price > base_fee) effective_gas_price - base_fee else 0;
+                const coinbase_payment = std.math.mul(u256, priority_per_gas, eoa_gas_u256) catch return TxError.StateError;
+
+                caller_acct.balance = new_caller_bal;
+                caller_acct.nonce = next_nonce;
+                sm.journaled_state.putAccount(caller, caller_acct) catch |err| return stateError(err);
+                if (tx.value > 0) {
+                    if (!caller.equals(to)) {
+                        to_acct.balance = new_to_bal;
+                        sm.journaled_state.putAccount(to, to_acct) catch |err| return stateError(err);
+                    }
+                } else {
+                    try deleteTouchedEmptyAccount(sm, adapter, to);
+                }
+
+                const can_defer_cb = options.pending_coinbase_tip != null and
+                    options.coinbase_touched != null and
+                    !caller.equals(block_ctx.block_coinbase) and
+                    !to.equals(block_ctx.block_coinbase);
+                if (can_defer_cb) {
+                    options.pending_coinbase_tip.?.* = std.math.add(u256, options.pending_coinbase_tip.?.*, coinbase_payment) catch return TxError.StateError;
+                    options.coinbase_touched.?.* = true;
+                } else if (coinbase_payment > 0) {
+                    var cb_acct = sm.getAccountReadOnly(block_ctx.block_coinbase) catch |err| return stateError(err);
+                    cb_acct.balance = std.math.add(u256, cb_acct.balance, coinbase_payment) catch return TxError.StateError;
+                    sm.journaled_state.putAccount(block_ctx.block_coinbase, cb_acct) catch |err| return stateError(err);
+                } else {
+                    try deleteTouchedEmptyAccount(sm, adapter, block_ctx.block_coinbase);
+                }
+
+                if (options.touched_accounts) |touched| {
+                    touched.put(caller, {}) catch return TxError.OutOfMemory;
+                    touched.put(block_ctx.block_coinbase, {}) catch return TxError.OutOfMemory;
+                    touched.put(to, {}) catch return TxError.OutOfMemory;
+                }
+
+                const tx_hash: primitives.Hash.Hash = options.canonical_tx_hash orelse try computeLegacyTxHash(allocator, tx);
+                return primitives.Receipt.Receipt{
+                    .transaction_hash = tx_hash,
+                    .transaction_index = 0,
+                    .block_hash = primitives.Hash.ZERO,
+                    .block_number = block_ctx.block_number,
+                    .sender = caller,
+                    .to = to,
+                    .cumulative_gas_used = eoa_gas_u256,
+                    .gas_used = eoa_gas_u256,
+                    .contract_address = null,
+                    .logs = &.{},
+                    .logs_bloom = [_]u8{0} ** 256,
+                    .status = primitives.Receipt.TransactionStatus{ .success = true, .gas_used = eoa_gas_u256 },
+                    .root = null,
+                    .effective_gas_price = effective_gas_price,
+                    .type = options.receipt_type,
+                    .blob_gas_used = null,
+                    .blob_gas_price = null,
+                };
+            }
+        }
+    }
+
     const prepaid_gas_cost = if (charge_fees)
         std.math.mul(u256, effective_gas_price, @as(u256, tx.gas_limit)) catch return TxError.StateError
     else
@@ -706,19 +854,15 @@ pub fn processTransactionWithOptions(
         0;
     const prepaid_fee_cost = std.math.add(u256, prepaid_gas_cost, prepaid_blob_gas_cost) catch return TxError.StateError;
 
-    sm.checkpoint() catch |err| return stateError(err);
-    var transaction_checkpoint_open = true;
+    const use_outer_checkpoint = !(options.skip_outer_checkpoint and authorizations.len == 0);
+    if (use_outer_checkpoint) sm.checkpoint() catch |err| return stateError(err);
+    var transaction_checkpoint_open = use_outer_checkpoint;
     errdefer if (transaction_checkpoint_open) sm.revert();
 
     const balance_after_prepay = std.math.sub(u256, balance, prepaid_fee_cost) catch return TxError.InsufficientBalance;
-    sm.setBalance(caller, balance_after_prepay) catch |err| return stateError(err);
-    if (!options.skip_nonce_state_increment) {
-        const next_nonce = if (options.skip_nonce_validation)
-            current_nonce +% 1
-        else
-            std.math.add(u64, tx.nonce, 1) catch return TxError.NonceMismatch;
-        sm.setNonce(caller, next_nonce) catch |err| return stateError(err);
-    }
+    caller_acct.balance = balance_after_prepay;
+    caller_acct.nonce = next_nonce;
+    sm.journaled_state.putAccount(caller, caller_acct) catch |err| return stateError(err);
 
     // EIP-7702 step 4: every recovered authority joins `accessed_addresses`,
     // including the ones whose tuple is later skipped. Intrinsic access-list
@@ -941,8 +1085,11 @@ pub fn processTransactionWithOptions(
     const charged_blob_gas_wei = std.math.mul(u256, effective_blob_gas_price, blob_gas_used) catch return TxError.StateError;
     const blob_gas_refund_wei = std.math.sub(u256, prepaid_blob_gas_cost, charged_blob_gas_wei) catch return TxError.StateError;
     const total_refund_wei = std.math.add(u256, gas_refund_wei, blob_gas_refund_wei) catch return TxError.StateError;
-    const caller_balance = sm.getBalance(caller) catch |err| return stateError(err);
-    sm.setBalance(caller, std.math.add(u256, caller_balance, total_refund_wei) catch return TxError.StateError) catch |err| return stateError(err);
+    if (total_refund_wei > 0) {
+        var post_caller = sm.getAccountReadOnly(caller) catch |err| return stateError(err);
+        post_caller.balance = std.math.add(u256, post_caller.balance, total_refund_wei) catch return TxError.StateError;
+        sm.journaled_state.putAccount(caller, post_caller) catch |err| return stateError(err);
+    }
 
     // EIP-1559 settlement: coinbase only earns the priority tip
     // (effective_gas_price - base_fee). Base fee is burned (not credited to
@@ -951,8 +1098,9 @@ pub fn processTransactionWithOptions(
     const priority_per_gas: u256 = if (effective_gas_price > base_fee) effective_gas_price - base_fee else 0;
     const coinbase_payment = std.math.mul(u256, priority_per_gas, effective_gas_used_u256) catch return TxError.StateError;
     if (coinbase_payment > 0) {
-        const coinbase_balance = sm.getBalance(block_ctx.block_coinbase) catch |err| return stateError(err);
-        sm.setBalance(block_ctx.block_coinbase, std.math.add(u256, coinbase_balance, coinbase_payment) catch return TxError.StateError) catch |err| return stateError(err);
+        var cb_acct = sm.getAccountReadOnly(block_ctx.block_coinbase) catch |err| return stateError(err);
+        cb_acct.balance = std.math.add(u256, cb_acct.balance, coinbase_payment) catch return TxError.StateError;
+        sm.journaled_state.putAccount(block_ctx.block_coinbase, cb_acct) catch |err| return stateError(err);
     } else if (hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
         // EIP-161: fee settlement touches the beneficiary even when it earns
         // nothing. A beneficiary that exists and is empty is deleted here, so
@@ -1012,8 +1160,10 @@ pub fn processTransactionWithOptions(
         .blob_gas_price = if (options.receipt_type == .eip4844) blob_gas_price else null,
     };
 
-    sm.commit();
-    transaction_checkpoint_open = false;
+    if (transaction_checkpoint_open) {
+        sm.commit();
+        transaction_checkpoint_open = false;
+    }
 
     if (options.capture_output) |output| output.* = captured_output.?;
     if (options.capture_execution) |info| {

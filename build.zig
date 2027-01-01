@@ -1711,6 +1711,7 @@ fn addSecp256k1Library(
     else if (use_x86_64_asm)
         b.dupeStrings(&(common_flags ++ [_][]const u8{
             "-DUSE_ASM_X86_64=1",
+            "-fomit-frame-pointer",
         }))
     else
         b.dupeStrings(&common_flags);

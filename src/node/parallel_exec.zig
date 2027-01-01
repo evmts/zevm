@@ -208,20 +208,43 @@ fn buildSenderChains(
     heads: []u32,
     next: []?u32,
 ) !usize {
-    var last_by_sender = std.AutoHashMapUnmanaged([20]u8, u32).empty;
+    const ChainInfo = struct { tail: u32, slot: u32 };
+    var last_by_sender = std.AutoHashMapUnmanaged([20]u8, ChainInfo).empty;
     defer last_by_sender.deinit(allocator);
     try last_by_sender.ensureTotalCapacity(allocator, @intCast(@min(inputs.len, 2048)));
+    const chain_gas = try allocator.alloc(u64, inputs.len);
+    defer allocator.free(chain_gas);
     var count: usize = 0;
     for (inputs, 0..) |inp, i| {
         const gop = try last_by_sender.getOrPut(allocator, inp.sender.bytes);
+        const weight: u64 = if (inp.tx.to == null or inp.tx.data.len > 0) inp.tx.gas_limit else 21_000;
         if (gop.found_existing) {
-            next[gop.value_ptr.*] = @intCast(i);
+            next[gop.value_ptr.tail] = @intCast(i);
+            gop.value_ptr.tail = @intCast(i);
+            chain_gas[gop.value_ptr.slot] +|= weight;
         } else {
             heads[count] = @intCast(i);
+            chain_gas[count] = weight;
+            gop.value_ptr.* = .{ .tail = @intCast(i), .slot = @intCast(count) };
             count += 1;
         }
-        gop.value_ptr.* = @intCast(i);
         next[i] = null;
+    }
+    if (count > 1) {
+        const order = try allocator.alloc(u32, count);
+        defer allocator.free(order);
+        for (0..count) |k| order[k] = @intCast(k);
+        const SortCtx = struct {
+            weights: []const u64,
+            pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                return ctx.weights[a] > ctx.weights[b];
+            }
+        };
+        std.mem.sortUnstable(u32, order, SortCtx{ .weights = chain_gas[0..count] }, SortCtx.lessThan);
+        const sorted_heads = try allocator.alloc(u32, count);
+        defer allocator.free(sorted_heads);
+        for (order, 0..) |slot, k| sorted_heads[k] = heads[slot];
+        @memcpy(heads[0..count], sorted_heads);
     }
     return count;
 }
@@ -1028,8 +1051,16 @@ fn applyOutcomeWrites(
             try adapter.deleteAccount(addr);
             continue;
         }
-        if (w.balance_changed) try sm.setBalance(addr, w.balance);
-        if (w.nonce_changed) try sm.setNonce(addr, w.nonce);
+        if (w.balance_changed and w.nonce_changed) {
+            var acct = try sm.getAccountReadOnly(addr);
+            acct.balance = w.balance;
+            acct.nonce = w.nonce;
+            try sm.journaled_state.putAccount(addr, acct);
+        } else if (w.balance_changed) {
+            try sm.setBalance(addr, w.balance);
+        } else if (w.nonce_changed) {
+            try sm.setNonce(addr, w.nonce);
+        }
         if (w.code_changed) try sm.setCode(addr, w.code);
     }
     for (out.write_storage) |sw| {
