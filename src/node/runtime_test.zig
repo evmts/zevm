@@ -766,6 +766,108 @@ test "forked runtime reads remote account code and storage" {
     try std.testing.expectEqual(@as(u8, 0x01), code[1]);
 }
 
+// The keys of dev accounts are public, so every live network has state for
+// them. Only the balance is local. A CREATE address needs the real nonce.
+test "forked dev accounts keep the upstream nonce and the configured balance" {
+    var resolver = FixtureForkResolver{
+        .url_a = "https://rpc-a.example",
+        .url_b = "https://rpc-b.example",
+        .balance_a = 1,
+        .balance_b = 2,
+        .nonce_a = 7,
+        .nonce_b = 9,
+        .storage_slot = 1,
+        .storage_a = 0,
+        .storage_b = 0,
+        .code_a = &[_]u8{},
+        .code_b = &[_]u8{},
+    };
+
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
+        .fork_url = resolver.url_a,
+        .fork_rpc_resolver = resolver.asResolver(),
+        .initial_balance = 5_000,
+    });
+    defer rt.deinit();
+    // Startup must not wait for ten account reads.
+    try std.testing.expectEqual(@as(usize, 0), resolver.request_count);
+
+    const dev = rt.managed_accounts[0].address;
+    // Read the balance first, so the nonce comes from the same account entry.
+    try std.testing.expectEqual(@as(u256, 5_000), try rt.getBalance(dev));
+    try std.testing.expectEqual(@as(u64, 7), try rt.getNonce(dev));
+    try std.testing.expectEqual(@as(u64, 7), try rt.getNonce(rt.managed_accounts[9].address));
+    try std.testing.expectEqual(@as(u256, 1), try rt.getBalance(testAddress()));
+
+    // A local balance wins over both.
+    try rt.setBalance(dev, 3);
+    try std.testing.expectEqual(@as(u256, 3), try rt.getBalance(dev));
+    try std.testing.expectEqual(@as(u64, 7), try rt.getNonce(dev));
+
+    try rt.reset(.{ .replace = .{ .url = resolver.url_b } });
+    try std.testing.expectEqual(@as(u64, 9), try rt.getNonce(dev));
+    try std.testing.expectEqual(@as(u256, 5_000), try rt.getBalance(dev));
+}
+
+test "forked dev accounts are funded when the upstream has never seen them or storage is read first" {
+    var resolver = FixtureForkResolver{
+        .url_a = "https://rpc-a.example",
+        .url_b = "https://rpc-b.example",
+        .balance_a = 0,
+        .balance_b = 0,
+        .nonce_a = 0,
+        .nonce_b = 0,
+        .storage_slot = 5,
+        .storage_a = 0x55,
+        .storage_b = 0,
+        .code_a = &[_]u8{},
+        .code_b = &[_]u8{},
+    };
+
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
+        .fork_url = resolver.url_a,
+        .fork_rpc_resolver = resolver.asResolver(),
+        .initial_balance = 5_000,
+    });
+    defer rt.deinit();
+
+    try std.testing.expectEqual(@as(u256, 5_000), try rt.getBalance(rt.managed_accounts[0].address));
+    const second = rt.managed_accounts[1].address;
+    try std.testing.expectEqual(@as(u256, 0x55), try rt.getStorage(second, 5));
+    try std.testing.expectEqual(@as(u256, 5_000), try rt.getBalance(second));
+}
+
+test "a forked chain keeps its upstream after forkchoice moves back" {
+    var resolver = FixtureForkResolver{
+        .url_a = "https://rpc-a.example",
+        .url_b = "https://rpc-b.example",
+        .balance_a = 1,
+        .balance_b = 1,
+        .nonce_a = 7,
+        .nonce_b = 7,
+        .storage_slot = 1,
+        .storage_a = 0,
+        .storage_b = 0,
+        .code_a = &[_]u8{},
+        .code_b = &[_]u8{},
+    };
+
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
+        .fork_url = resolver.url_a,
+        .fork_rpc_resolver = resolver.asResolver(),
+        .initial_balance = 5_000,
+    });
+    defer rt.deinit();
+
+    try rt.mineBlocks(2, 1);
+    const first = rt.blockchain.getCanonicalHash(rt.head_block_number - 1).?;
+    _ = try rt.setEngineCanonicalHeadDirect(first);
+
+    try std.testing.expectEqual(@as(u64, 7), try rt.getNonce(testAddress()));
+    try std.testing.expectEqual(@as(u64, 7), try rt.getNonce(rt.managed_accounts[0].address));
+    try std.testing.expectEqual(@as(u256, 5_000), try rt.getBalance(rt.managed_accounts[0].address));
+}
+
 test "local overlay writes override fork-backed reads" {
     var resolver = FixtureForkResolver{
         .url_a = "https://rpc-a.example",

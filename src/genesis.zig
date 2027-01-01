@@ -395,19 +395,19 @@ pub fn fillDevnetPremine(allocation: *[DEVNET_PREMINE_LEN]PremineAccount) void {
 
 /// Seeds a state manager with the node-owned dev genesis: `accounts` funded
 /// with `balance`, plus the canonical system contracts. A forked state reads
-/// the system contracts from the remote chain instead, so `forked` skips them.
+/// both from the remote chain instead. The runtime overrides the balance of the
+/// dev accounts when they arrive, so their nonces and code stay the real ones.
 pub fn seedDevGenesisState(
     sm: *state_manager.StateManager,
     accounts: []const DevAccount,
     balance: u256,
     forked: bool,
 ) !void {
-    // initAccount bypasses fork backend reads: dev accounts are unconditional
-    // local overrides regardless of remote state.
+    if (forked) return;
     for (accounts) |account| {
         try sm.initAccount(account.address, balance);
     }
-    if (!forked) try system_contracts.installGenesis(sm);
+    try system_contracts.installGenesis(sm);
 }
 
 fn encodeUintRlp(out: []u8, pos: usize, value: anytype) usize {

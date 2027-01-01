@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Give dev accounts their upstream nonce and code on a fork, with the configured balance. They previously started at nonce 0, so a deployment could target an address that already holds a contract. The first read of a dev account now asks the upstream.
+- Keep reading from the upstream after an Engine API forkchoice moves a forked node back to an earlier local block.
 - Keep locally mined blocks after a crash with the `flat_lsm` engine. A killed node previously reopened at the last flushed block, up to 128 blocks behind and usually at genesis, without the later blocks, receipts or state.
 - Keep dev state overrides such as `anvil_setBalance` when a `flat_lsm` data directory is reopened.
 - Trace blocks that ran on dev state overrides correctly. `flat_lsm` returned `NonceMismatch`. `legacy_disk` lost the overrides after a restart.
