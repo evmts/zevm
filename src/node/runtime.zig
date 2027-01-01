@@ -5217,9 +5217,12 @@ pub const NodeRuntime = struct {
         var captured_owned = true;
         defer if (captured_owned) captured.deinit(self.allocator);
 
-        var full_sm: if (light_only_build) void else ?state_manager.StateManager = if (light_only_build) {} else null;
+        var full_sm_ptr: if (light_only_build) void else ?*state_manager.StateManager = if (light_only_build) {} else null;
         defer if (comptime !light_only_build) {
-            if (full_sm) |*s| s.deinit();
+            if (full_sm_ptr) |s| {
+                s.resetOverlay();
+                s.detachBackend();
+            }
         };
         var full_hook_ctx: if (full_node_enabled) runtime_full.PreviewRootHookCtx else void = undefined;
         var full_hook_initialized = false;
@@ -5236,8 +5239,9 @@ pub const NodeRuntime = struct {
         const sm = blk: {
             if (comptime full_node_enabled) {
                 if (self.full) |host| {
-                    full_sm = try state_manager.StateManager.init(self.allocator, null);
-                    host.node.attachStateManager(&full_sm.?, parent.hash);
+                    const reused_sm = try host.acquireImportStateManager();
+                    full_sm_ptr = reused_sm;
+                    host.node.attachStateManager(reused_sm, parent.hash);
                     const fork_at_block = hardfork_schedule.resolveHardforkWithConfig(
                         self.hardfork_config,
                         block.header.number,
@@ -5252,7 +5256,7 @@ pub const NodeRuntime = struct {
                         .block_hash = block.hash,
                     };
                     full_hook_initialized = true;
-                    break :blk &full_sm.?;
+                    break :blk reused_sm;
                 }
             }
             if (self.engine_import_state_hash) |cached_hash| {
@@ -5316,6 +5320,7 @@ pub const NodeRuntime = struct {
                 .pq_precompiles = self.post_quantum.enable_pq_precompiles,
                 .state_root_caches = state_root_caches,
                 .continuous_account_trie = checkpointed_import_state,
+                .skip_block_checkpoint = using_full,
                 .capture = if (using_full)
                     .{ .staged = &captured.receipts }
                 else
@@ -5361,7 +5366,7 @@ pub const NodeRuntime = struct {
             if (using_full) {
                 try runtime_full.stageEngineBlock(
                     self,
-                    &full_sm.?,
+                    full_sm_ptr.?,
                     block,
                     parent.hash,
                     captured.receipts,
@@ -6555,6 +6560,8 @@ const MaterializeImportedBlockOptions = struct {
     capture: ?engine_pending.CaptureTarget = null,
     /// Optional pre-encoded stage bundle populated concurrently with state-root merkleization.
     pre_encoded_stage: if (zevm_build_options.light_only_wasm or !NodeRuntime.full_node_enabled) void else ?*runtime_full.PreEncodedStageBytes = if (zevm_build_options.light_only_wasm or !NodeRuntime.full_node_enabled) {} else null,
+    /// Skip block-level StateManager checkpoint/undo-log when caller owns a scratch SM and does not capture a state diff.
+    skip_block_checkpoint: bool = false,
     /// Optional precomputed transactions root (from Engine payload reconstruction).
     precomputed_transactions_root: ?[32]u8 = null,
     /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
@@ -6680,9 +6687,10 @@ fn materializeImportedBlock(
     defer local_scope.cancel();
     const active_prof = telemetry.currentBlockProfile();
 
-    try sm.checkpoint();
+    const use_block_checkpoint = !options.skip_block_checkpoint or options.trace != null or (if (options.capture) |c| c == .pending else false);
+    if (use_block_checkpoint) try sm.checkpoint();
     var committed = false;
-    errdefer if (!committed) sm.revert();
+    errdefer if (use_block_checkpoint and !committed) sm.revert();
     const journal_marks = state_diff.JournalMarks.current(sm);
 
     var adapter = host_adapter.HostAdapter{ .state = sm };
@@ -7044,7 +7052,7 @@ fn materializeImportedBlock(
                 if (tx_index == trace.last) {
                     const used = std.math.cast(u64, receipt.gas_used) orelse return error.GasOverflow;
                     receipt.deinit(allocator);
-                    sm.commit();
+                    if (use_block_checkpoint) sm.commit();
                     committed = true;
                     local_scope.end(tx_index + 1, cumulative_gas_used +| used);
                     return .{ .transaction_count = tx_index + 1 };
@@ -7148,7 +7156,7 @@ fn materializeImportedBlock(
     };
 
     if (options.replay_only) {
-        sm.commit();
+        if (use_block_checkpoint) sm.commit();
         committed = true;
         local_scope.end(block.body.transactions.len, cumulative_gas_used);
         return .{ .transaction_count = block.body.transactions.len };
@@ -7406,7 +7414,7 @@ fn materializeImportedBlock(
         try log_index.appendBlockLogs(allocator, block.header.number, block.hash, receipts.items);
     }
 
-    sm.commit();
+    if (use_block_checkpoint) sm.commit();
     committed = true;
     if (active_prof) |p| p.persist_ns +|= telemetry.elapsedNs(t_idx);
     local_scope.end(block.body.transactions.len, cumulative_gas_used);

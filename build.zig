@@ -213,6 +213,7 @@ pub fn build(b: *std.Build) void {
     const wasm_light_deps = voltaireDependencyWithOptions(b, wasm_target, .ReleaseSmall, false);
     const wasm_rust_crypto = configureRustCrypto(b, wasm_target, "wasm32-unknown-unknown", .ReleaseSmall, wasm_deps, true);
     const wasm_strip = b.option(bool, "wasm-strip", "Strip the browser reactor name section (default: true)") orelse true;
+    const keep_symbols = b.option(bool, "keep-symbols", "Preserve symbols in ReleaseFast builds for profiling (default: false)") orelse false;
     // Binaryen is a host tool, not a Zig dependency. Default: optimize the
     // installed reactors when a `wasm-opt` that accepts `--skip-pass` is on
     // PATH (tested: Binaryen version_116 and version_123); -Dwasm-opt=true requires one.
@@ -299,7 +300,7 @@ pub fn build(b: *std.Build) void {
     const modules = createModuleSet(b, target, optimize, "zevm", voltaire, rust_crypto, default_use_guillotine, guillotine_root, false, link_metal);
     const mod = modules.zevm_mod;
 
-    const exe = addZevmCli(b, target, optimize, modules, want_lto);
+    const exe = addZevmCli(b, target, optimize, modules, want_lto, keep_symbols);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
@@ -994,7 +995,7 @@ pub fn build(b: *std.Build) void {
             configureRustCrypto(b, target, rust_target, release_optimize, release_voltaire, skip_rust_build);
         const release_modules = createModuleSet(b, target, release_optimize, "zevm_release", release_voltaire, release_rust_crypto, default_use_guillotine, guillotine_root, false, link_metal);
         if (release_name) |name| {
-            const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto);
+            const release_exe = addZevmCli(b, target, release_optimize, release_modules, release_want_lto, false);
             release_exe.root_module.strip = true;
             const install_release_exe = b.addInstallArtifact(release_exe, .{
                 .dest_dir = .{ .override = .{ .custom = b.fmt("dist/{s}/bin", .{name}) } },
@@ -1719,6 +1720,7 @@ fn addSecp256k1Library(
     const source = voltaire.path("packages/voltaire-zig/lib/libwally-core/src/secp256k1/src");
     lib.root_module.addIncludePath(source);
     lib.root_module.addCSourceFile(.{ .file = b.path("src/native/secp256k1_batch.c"), .flags = flags });
+    lib.root_module.addCSourceFile(.{ .file = b.path("src/native/field_bmi2.c"), .flags = flags });
     lib.root_module.addCSourceFiles(.{
         .root = source,
         .files = &.{ "precomputed_ecmult.c", "precomputed_ecmult_gen.c" },
@@ -1886,6 +1888,7 @@ fn addZevmCli(
     optimize: std.builtin.OptimizeMode,
     modules: ModuleSet,
     want_lto: bool,
+    keep_symbols: bool,
 ) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = "zevm",
@@ -1893,7 +1896,7 @@ fn addZevmCli(
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = if (optimize == .ReleaseFast or optimize == .ReleaseSmall) true else null,
+            .strip = if (!keep_symbols and (optimize == .ReleaseFast or optimize == .ReleaseSmall)) true else false,
             .imports = &.{
                 .{ .name = "zevm", .module = modules.zevm_mod },
             },

@@ -7,6 +7,17 @@
 //! callers fall back to Voltaire's arbitrary-precision `modexp` for even or
 //! multi-word (> 32 byte) operands.
 const std = @import("std");
+const builtin = @import("builtin");
+
+extern fn zevm_modexp256_pow_fast(
+    out: *[4]u64,
+    base_mod: *const [4]u64,
+    r1: *const [4]u64,
+    r2: *const [4]u64,
+    exp: *const [4]u64,
+    mod: *const [4]u64,
+    n0_inv: u64,
+) c_int;
 
 const Limbs = [4]u64;
 
@@ -169,6 +180,15 @@ pub fn powModOdd(base: u256, exp: u256, modulus: u256) u256 {
     var r2 = r1;
     inline for (0..4) |_| r2 = doubleMod(r2, m);
     inline for (0..6) |_| r2 = montSquare(r2, m, n0_inv);
+
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const bm_limbs = fromU256(base_mod);
+        const exp_limbs = fromU256(exp);
+        var fast_out: [4]u64 = undefined;
+        if (zevm_modexp256_pow_fast(&fast_out, &bm_limbs, &r1, &r2, &exp_limbs, &m, n0_inv) == 1) {
+            return toU256(fast_out);
+        }
+    }
 
     const base_mont = montMul(fromU256(base_mod), r2, m, n0_inv);
 

@@ -9,6 +9,45 @@
 //! Voltaire's GLV wNAF path after fast affine on-curve validation.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+extern fn zevm_bn254_comb_fast(
+    out_jac: *[12]u64,
+    t0: *const anyopaque,
+    t1: *const anyopaque,
+    q0: *const anyopaque,
+    q1: *const anyopaque,
+    k1_lo: u64,
+    k1_hi: u64,
+    k2_lo: u64,
+    k2_hi: u64,
+) c_int;
+
+extern fn zevm_bn254_any_fast(
+    out_jac: *[12]u64,
+    x_mont: *const [4]u64,
+    y_mont: *const [4]u64,
+    k1_lo: u64,
+    k1_hi: u64,
+    k2_lo: u64,
+    k2_hi: u64,
+) c_int;
+
+inline fn u256ToLimbs(v: u256) [4]u64 {
+    return .{
+        @truncate(v),
+        @truncate(v >> 64),
+        @truncate(v >> 128),
+        @truncate(v >> 192),
+    };
+}
+
+inline fn limbsToU256(a: [4]u64) u256 {
+    return @as(u256, a[0]) |
+        (@as(u256, a[1]) << 64) |
+        (@as(u256, a[2]) << 128) |
+        (@as(u256, a[3]) << 192);
+}
 const crypto = @import("crypto");
 
 const FP_MOD: u256 = crypto.bn254.FP_MOD;
@@ -150,6 +189,26 @@ inline fn combMask(k: u128, bit: u7) u8 {
 pub fn mulGenerator(s: u256) crypto.bn254.G1 {
     comb_once.call();
     const d = decomposeScalarFast(s);
+    if (comptime builtin.cpu.arch == .x86_64 and @sizeOf(AffinePoint) == 64 and @sizeOf(crypto.bn254.FpMont) == 32) {
+        var out_jac: [12]u64 = undefined;
+        if (zevm_bn254_comb_fast(
+            &out_jac,
+            @ptrCast(&comb_tables.t0),
+            @ptrCast(&comb_tables.t1),
+            @ptrCast(&comb_tables.q0),
+            @ptrCast(&comb_tables.q1),
+            @truncate(d.k1),
+            @truncate(d.k1 >> 64),
+            @truncate(d.k2),
+            @truncate(d.k2 >> 64),
+        ) == 1) {
+            return .{
+                .x = .{ .value = limbsToU256(out_jac[0..4].*) },
+                .y = .{ .value = limbsToU256(out_jac[4..8].*) },
+                .z = .{ .value = limbsToU256(out_jac[8..12].*) },
+            };
+        }
+    }
     var acc = crypto.bn254.G1.INFINITY;
     var step: u7 = 8;
     while (step > 0) {
@@ -215,6 +274,29 @@ pub fn ecMulInto(input: []const u8, out: *[64]u8) error{InvalidPoint}!void {
     if (s == 1) {
         @memcpy(out[0..64], buf[0..64]);
         return;
+    }
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const d = decomposeScalarFast(s);
+        const xm_l = u256ToLimbs(xm.value);
+        const ym_l = u256ToLimbs(ym.value);
+        var out_jac: [12]u64 = undefined;
+        if (zevm_bn254_any_fast(
+            &out_jac,
+            &xm_l,
+            &ym_l,
+            @truncate(d.k1),
+            @truncate(d.k1 >> 64),
+            @truncate(d.k2),
+            @truncate(d.k2 >> 64),
+        ) == 1) {
+            const res = crypto.bn254.G1{
+                .x = .{ .value = limbsToU256(out_jac[0..4].*) },
+                .y = .{ .value = limbsToU256(out_jac[4..8].*) },
+                .z = .{ .value = limbsToU256(out_jac[8..12].*) },
+            };
+            writeAffineResult(&res, out);
+            return;
+        }
     }
     const pt = crypto.bn254.G1.initUnchecked(&xm, &ym, &crypto.bn254.FpMont.ONE);
     // The pinned Voltaire split cannot represent a negative second half, so

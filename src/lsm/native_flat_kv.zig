@@ -97,7 +97,7 @@ const PendingFlush = struct {
 /// holds write_mutex until all workers join. Each memtable, including its
 /// byte counter, has exactly one writer throughout this interval.
 const BatchOrder = struct {
-    const max_workers = 3;
+    const max_workers = 5;
     const min_nodes = 1024;
 
     comptime {
@@ -109,11 +109,17 @@ const BatchOrder = struct {
     assigned: [kv.Column.count]bool = @splat(false),
     wal_done: std.Thread.ResetEvent = .{},
     publish: bool = false,
+    seq_offset: u64 = 0,
 
     fn run(self: *BatchOrder, memory: *memtable.Memtable, nodes: []*memtable.Node) void {
         memtable.sortBatch(nodes);
         self.wal_done.wait();
-        if (self.publish) memory.linkSortedBatch(nodes);
+        if (self.publish) {
+            if (self.seq_offset != 0) {
+                for (nodes) |node| node.seq += self.seq_offset;
+            }
+            memory.linkSortedBatch(nodes);
+        }
     }
 
     fn start(
@@ -127,8 +133,9 @@ const BatchOrder = struct {
         if (@import("builtin").single_threaded or nodes.len < 2 * min_nodes) return;
         var count: usize = 0;
         var start_at: usize = 0;
-        for (ends) |end| {
-            if (end - start_at >= min_nodes) count += 1;
+        const meta_col = @intFromEnum(kv.Column.meta);
+        for (ends, 0..) |end, c| {
+            if (c != meta_col and end - start_at >= min_nodes) count += 1;
             start_at = end;
         }
         if (count < 2) return;
@@ -139,7 +146,7 @@ const BatchOrder = struct {
             var largest: usize = min_nodes - 1;
             var offset: usize = 0;
             for (ends, 0..) |end, c| {
-                if (!self.assigned[c] and end - offset > largest) {
+                if (c != meta_col and !self.assigned[c] and end - offset > largest) {
                     best = c;
                     largest = end - offset;
                 }
@@ -197,6 +204,18 @@ pub const NativeFlatKv = struct {
     columns: [kv.Column.count]ColumnState = undefined,
     /// Compacted tables the manifest on disk may still list.
     retired: std.ArrayList(*sstable.Table) = .{},
+    /// Shared by concurrent disjoint-column `commitConcurrent` calls; exclusive for
+    /// memtable rotation (`scheduleAsyncFlush`/`maintain`), `deleteRange`, bulk ops, and `deinit`.
+    flush_rwlock: std.Thread.RwLock = .{},
+    /// Per-column writer locks (acquired in ascending column index; `.meta` is always last).
+    col_mutex: [kv.Column.count]std.Thread.Mutex = @splat(.{}),
+    /// Per-column visible sequence numbers so disjoint columns publish independently.
+    col_visible_seq: [kv.Column.count]portable_atomic.Value(u64) = @splat(.init(0)),
+    /// Serializes `prefix_generation` + `col_visible_seq`/`visible_seq` publication (~50ns).
+    publish_mutex: std.Thread.Mutex = .{},
+    /// Highest WAL sequence allocated under `write_mutex`.
+    allocated_seq: u64 = 0,
+    /// Serializes WAL appends, sequence allocation, and exclusive operations.
     write_mutex: std.Thread.Mutex = .{},
     /// Serializes `columns[*].version` updates, `retired`, and `MANIFEST` writes.
     /// Lock order: `write_mutex` -> `version_mutex` -> `read_stripes[0..N]` -> `cache`.
@@ -369,7 +388,7 @@ pub const NativeFlatKv = struct {
             if (seg_ids.items.len == 0) {
                 self.stats.recovered_torn_bytes = total_torn;
                 try self.log_file.truncate(reader.offset, applied);
-                self.visible_seq.store(applied, .release);
+                self.setAllVisibleSeq(applied);
                 return;
             }
         }
@@ -405,7 +424,7 @@ pub const NativeFlatKv = struct {
         }
 
         self.stats.recovered_torn_bytes = total_torn;
-        self.visible_seq.store(applied, .release);
+        self.setAllVisibleSeq(applied);
         if (self.memtableBytes() > 0) {
             try self.flushTogether();
             self.flushed_seq.store(applied, .release);
@@ -417,6 +436,19 @@ pub const NativeFlatKv = struct {
 
     pub fn isCompactorStopping(self: *const Self) bool {
         return self.compactor_stop_atomic.load(.acquire);
+    }
+
+    fn setAllVisibleSeq(self: *Self, seq: u64) void {
+        self.allocated_seq = seq;
+        self.visible_seq.store(seq, .release);
+        for (&self.col_visible_seq) |*cs| cs.store(seq, .release);
+    }
+
+    fn bumpAtomicMax(slot: *portable_atomic.Value(u64), val: u64) void {
+        var cur = slot.load(.monotonic);
+        while (val > cur) {
+            cur = slot.cmpxchgWeak(cur, val, .release, .monotonic) orelse break;
+        }
     }
 
     fn activeWal(self: *Self) *wal.Wal {
@@ -437,6 +469,8 @@ pub const NativeFlatKv = struct {
             thread.join();
             self.compactor_thread = null;
         }
+        self.flush_rwlock.lock();
+        defer self.flush_rwlock.unlock();
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         self.lockAllStripes();
@@ -514,7 +548,7 @@ pub const NativeFlatKv = struct {
         defer stripe.mutex.unlock();
         if (self.closed) return error.Closed;
         const state = self.columns[@intFromEnum(column)];
-        const seq = self.visible_seq.load(.acquire);
+        const seq = self.col_visible_seq[@intFromEnum(column)].load(.acquire);
         const entry = state.memory.get(key, seq) orelse
             (if (state.immutable) |imm| imm.get(key, seq) else null) orelse
             return state.version.get(&self.cache, key, out);
@@ -533,7 +567,7 @@ pub const NativeFlatKv = struct {
         state.memory.refs.retain();
         if (state.immutable) |imm| imm.refs.retain();
         state.version.refs.retain();
-        return .{ state, self.visible_seq.load(.acquire) };
+        return .{ state, self.col_visible_seq[@intFromEnum(column)].load(.acquire) };
     }
 
     fn mayContainPrefix(ptr: *anyopaque, allocator: std.mem.Allocator, column: kv.Column, prefix: []const u8) kv.Error!bool {
@@ -568,14 +602,188 @@ pub const NativeFlatKv = struct {
     }
 
     fn writeVTable(ptr: *anyopaque, ops: []const kv.Op, sync: bool) kv.Error!void {
-        return from(ptr).exclusively("write", commit, .{ ops, sync });
+        const self = from(ptr);
+        self.commitConcurrent(ops, sync) catch |err| return mapError("write", err);
     }
 
     fn exclusively(self: *Self, name: []const u8, comptime operation: anytype, args: anytype) kv.Error!void {
+        self.flush_rwlock.lock();
+        defer self.flush_rwlock.unlock();
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         if (self.closed) return error.Closed;
         @call(.auto, operation, .{self} ++ args) catch |err| return mapError(name, err);
+    }
+
+    /// Per-column concurrent commit: disjoint column batches (e.g. background FlatDb
+    /// state flushes vs foreground chain/header/tx_index writes) prepare, sort, and
+    /// link in parallel without blocking each other. `write_mutex` is held ONLY for
+    /// sequence allocation and the WAL append; `.meta` is linked last under its own lock.
+    fn commitConcurrent(self: *Self, ops: []const kv.Op, sync: bool) !void {
+        if (ops.len == 0) {
+            self.write_mutex.lock();
+            defer self.write_mutex.unlock();
+            if (self.closed) return error.Closed;
+            try self.checkFlushError();
+            return if (sync) self.syncLog();
+        }
+        _ = try wal.payloadLen(ops);
+
+        // Step 1: Acquire shared flush lock; if memtable is full, upgrade to exclusive
+        // to rotate memtables cleanly with zero concurrent commits in flight.
+        while (true) {
+            self.flush_rwlock.lockShared();
+            if (self.closed) {
+                self.flush_rwlock.unlockShared();
+                return error.Closed;
+            }
+            if (self.memtableBytes() >= self.options.memtable_bytes) {
+                self.flush_rwlock.unlockShared();
+                self.flush_rwlock.lock();
+                defer self.flush_rwlock.unlock();
+                self.write_mutex.lock();
+                defer self.write_mutex.unlock();
+                if (self.closed) return error.Closed;
+                try self.checkFlushError();
+                if (self.memtableBytes() >= self.options.memtable_bytes) {
+                    if (self.options.background_compaction) {
+                        try self.scheduleAsyncFlush();
+                    } else {
+                        try self.maintain();
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        defer self.flush_rwlock.unlockShared();
+        try self.checkFlushError();
+
+        const meta_col = @intFromEnum(kv.Column.meta);
+        var col_counts = [_]usize{0} ** kv.Column.count;
+        for (ops) |op| col_counts[@intFromEnum(op.column)] += 1;
+
+        var non_meta_mask: u16 = 0;
+        for (0..meta_col) |c| {
+            if (col_counts[c] > 0) non_meta_mask |= (@as(u16, 1) << @intCast(c));
+        }
+        const has_meta = col_counts[meta_col] > 0;
+
+        // Acquire per-column locks for non-meta columns in strict ascending order.
+        for (0..meta_col) |c| {
+            if ((non_meta_mask & (@as(u16, 1) << @intCast(c))) != 0) self.col_mutex[c].lock();
+        }
+        defer {
+            var c: usize = meta_col;
+            while (c > 0) {
+                c -= 1;
+                if ((non_meta_mask & (@as(u16, 1) << @intCast(c))) != 0) self.col_mutex[c].unlock();
+            }
+        }
+
+        // Stack buffer for small/medium commits (zero heap alloc for putBlock / promoteCanonicalChain);
+        // heap slice for huge flushes (freed on return, no shared node_buf contention).
+        var stack_nodes: [1024]*memtable.Node = undefined;
+        const heap_nodes: ?[]*memtable.Node = if (ops.len > stack_nodes.len)
+            try self.allocator.alloc(*memtable.Node, ops.len)
+        else
+            null;
+        defer if (heap_nodes) |hn| self.allocator.free(hn);
+        const nodes: []*memtable.Node = if (heap_nodes) |hn| hn else stack_nodes[0..ops.len];
+
+        var starts = [_]usize{0} ** kv.Column.count;
+        var ends = [_]usize{0} ** kv.Column.count;
+        {
+            var off: usize = 0;
+            for (0..kv.Column.count) |c| {
+                starts[c] = off;
+                ends[c] = off;
+                off += col_counts[c];
+            }
+        }
+
+        // Prepare non-meta nodes with relative seq = index (before WAL so OOM fails cleanly).
+        for (ops, 0..) |op, index| {
+            const c = @intFromEnum(op.column);
+            if (c == meta_col) continue;
+            nodes[ends[c]] = try self.columns[c].memory.prepare(op.key, op.value, index + 1);
+            ends[c] += 1;
+        }
+        if (has_meta) {
+            self.col_mutex[meta_col].lock();
+            defer self.col_mutex[meta_col].unlock();
+            for (ops, 0..) |op, index| {
+                if (@intFromEnum(op.column) != meta_col) continue;
+                nodes[ends[meta_col]] = try self.columns[meta_col].memory.prepare(op.key, op.value, index + 1);
+                ends[meta_col] += 1;
+            }
+        }
+
+        var order = BatchOrder{};
+        var first_seq: u64 = 0;
+        var last_seq: u64 = 0;
+        {
+            if (ops.len >= memtable.batch_threshold) {
+                order.start(&self.columns, nodes, &ends);
+            }
+            defer order.finish();
+
+            // Short critical section: allocate sequence range and write WAL record.
+            {
+                self.write_mutex.lock();
+                defer self.write_mutex.unlock();
+                if (self.closed) return error.Closed;
+                try self.checkFlushError();
+                const previous_seq = @max(self.allocated_seq, self.visible_seq.load(.monotonic));
+                last_seq = try std.math.add(u64, previous_seq, ops.len);
+                if (last_seq == std.math.maxInt(u64)) return error.Overflow;
+                first_seq = previous_seq + 1;
+                const active = self.activeWal();
+                try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
+                if (sync) try active.sync(last_seq);
+                self.allocated_seq = last_seq;
+                if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
+            }
+
+            // Patch relative sequences and link all non-meta columns in parallel (NO write_mutex held!).
+            const seq_offset = first_seq - 1;
+            order.seq_offset = seq_offset;
+            order.allowLink();
+            for (0..meta_col) |c| {
+                if (col_counts[c] == 0 or order.assigned[c]) continue;
+                const slice = nodes[starts[c]..ends[c]];
+                for (slice) |node| node.seq += seq_offset;
+                self.columns[c].memory.linkBatch(slice);
+            }
+        }
+        std.debug.assert(order.started == 0);
+
+        // Link `.meta` last (takes ~200ns) so `meta_persisted` is never visible before state columns.
+        if (has_meta) {
+            self.col_mutex[meta_col].lock();
+            defer self.col_mutex[meta_col].unlock();
+            const meta_slice = nodes[starts[meta_col]..ends[meta_col]];
+            for (meta_slice) |node| node.seq += first_seq - 1;
+            self.columns[meta_col].memory.linkBatch(meta_slice);
+
+            self.publish_mutex.lock();
+            defer self.publish_mutex.unlock();
+            _ = self.prefix_generation.fetchAdd(1, .acq_rel);
+            for (0..kv.Column.count) |c| {
+                if (col_counts[c] > 0) bumpAtomicMax(&self.col_visible_seq[c], last_seq);
+            }
+            bumpAtomicMax(&self.visible_seq, last_seq);
+            _ = self.prefix_generation.fetchAdd(1, .release);
+        } else {
+            self.publish_mutex.lock();
+            defer self.publish_mutex.unlock();
+            _ = self.prefix_generation.fetchAdd(1, .acq_rel);
+            for (0..meta_col) |c| {
+                if (col_counts[c] > 0) bumpAtomicMax(&self.col_visible_seq[c], last_seq);
+            }
+            bumpAtomicMax(&self.visible_seq, last_seq);
+            _ = self.prefix_generation.fetchAdd(1, .release);
+        }
     }
 
     /// Applies one batch. An empty synced batch makes earlier writes durable.
@@ -583,7 +791,7 @@ pub const NativeFlatKv = struct {
         try self.checkFlushError();
         if (ops.len == 0) return if (sync) self.syncLog();
         _ = try wal.payloadLen(ops);
-        const previous_seq = self.visible_seq.load(.monotonic);
+        const previous_seq = @max(self.allocated_seq, self.visible_seq.load(.monotonic));
         const last_seq = try std.math.add(u64, previous_seq, ops.len);
         // Replay needs a representable cursor after the last sequence.
         if (last_seq == std.math.maxInt(u64)) return error.Overflow;
@@ -645,15 +853,17 @@ pub const NativeFlatKv = struct {
         std.debug.assert(order.started == 0);
         // The write mutex serializes commits. Mark the publication window
         // before exposing any new sequence to readers, then close it.
+        self.allocated_seq = last_seq;
         _ = self.prefix_generation.fetchAdd(1, .acq_rel);
-        self.visible_seq.store(last_seq, .release);
+        for (&self.col_visible_seq) |*cs| bumpAtomicMax(cs, last_seq);
+        bumpAtomicMax(&self.visible_seq, last_seq);
         _ = self.prefix_generation.fetchAdd(1, .release);
         if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
-        if (self.node_buf.capacity > 65536) self.node_buf.shrinkAndFree(self.allocator, 0);
+        if (self.node_buf.capacity > 524288) self.node_buf.shrinkAndFree(self.allocator, 0);
     }
 
     fn syncLog(self: *Self) !void {
-        const last_seq = self.visible_seq.load(.monotonic);
+        const last_seq = @max(self.allocated_seq, self.visible_seq.load(.monotonic));
         const active = self.activeWal();
         if (active.synced_seq != last_seq) try active.sync(last_seq);
     }
@@ -682,7 +892,7 @@ pub const NativeFlatKv = struct {
         try self.waitPendingFlush();
         // Ensure all frozen batches are durable in the current WAL before rotating.
         try self.syncLog();
-        const freeze_seq = self.visible_seq.load(.monotonic);
+        const freeze_seq = @max(self.allocated_seq, self.visible_seq.load(.monotonic));
 
         var fresh_mems: [kv.Column.count]*memtable.Memtable = undefined;
         var created: usize = 0;
@@ -789,7 +999,7 @@ pub const NativeFlatKv = struct {
 
     pub fn memtableBytes(self: *const Self) usize {
         var total: usize = 0;
-        for (self.columns) |state| total += state.memory.bytes;
+        for (self.columns) |state| total += @atomicLoad(usize, &state.memory.bytes, .monotonic);
         return total;
     }
 
@@ -1129,6 +1339,8 @@ pub const NativeFlatKv = struct {
     /// for parallel zero-compaction L4 bulk ingestion (`BulkShardWriter`).
     pub fn resetColumnForBulk(self: *Self, column: kv.Column) !void {
         const col = @intFromEnum(column);
+        self.flush_rwlock.lock();
+        defer self.flush_rwlock.unlock();
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         if (self.closed) return error.Closed;
@@ -1189,6 +1401,8 @@ pub const NativeFlatKv = struct {
 
     fn installBulkColumns(self: *Self, inputs: []const BulkColumn, installed: *bool) !void {
         installed.* = false;
+        self.flush_rwlock.lock();
+        defer self.flush_rwlock.unlock();
         self.write_mutex.lock();
         defer self.write_mutex.unlock();
         if (self.closed) return error.Closed;

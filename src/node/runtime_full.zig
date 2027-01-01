@@ -6,6 +6,8 @@
 //! `FlatStateBackend` -> `FlatDb` -> `NativeFlatKv` (bounded LRU + Bloom
 //! SSTables), and every committed block resets `StateManager`'s overlay to 0.
 const std = @import("std");
+const platform_kv = @import("../platform/kv.zig");
+const flat_db_mod = @import("../flat/flat_db.zig");
 const builtin = @import("builtin");
 const primitives = @import("primitives");
 const zevm_build_options = @import("zevm_build_options");
@@ -79,6 +81,70 @@ const StagedHashes = struct {
     }
 };
 
+
+/// Single-slot asynchronous FlatDb persistence worker.
+///
+/// The main thread builds `PreparedFlush` using warm `ReadCache` pre-images
+/// (zero cache misses, zero `LayerTree`/`ReadCache` locking), hands only the
+/// immutable `ops` slice to the background thread for `kv.write(..., false)`,
+/// and joins/finalizes (`refreshCache` + `applyAdvance`) on the main thread
+/// once `done` is set or before any durable checkpoint, rewind, or shutdown.
+const BgFlushState = struct {
+    thread: ?std.Thread = null,
+    prepared: ?*flat_db_mod.FlatDb.PreparedFlush = null,
+    kv: platform_kv.KvBackend = undefined,
+    target_number: u64 = 0,
+    done: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+
+    fn worker(self: *BgFlushState) void {
+        const prep = self.prepared.?;
+        self.kv.write(prep.ops.items, false) catch |e| {
+            self.err = e;
+            self.done.store(true, .release);
+            return;
+        };
+        self.done.store(true, .release);
+    }
+
+    pub fn isActive(self: *const BgFlushState) bool {
+        return self.thread != null;
+    }
+
+    pub fn isDone(self: *const BgFlushState) bool {
+        return self.thread != null and self.done.load(.acquire);
+    }
+
+    pub fn targetNumber(self: *const BgFlushState) u64 {
+        return if (self.thread != null) self.target_number else 0;
+    }
+
+    pub fn start(self: *BgFlushState, kv: platform_kv.KvBackend, prep: *flat_db_mod.FlatDb.PreparedFlush, target_num: u64) !void {
+        std.debug.assert(self.thread == null);
+        self.prepared = prep;
+        self.kv = kv;
+        self.target_number = target_num;
+        self.err = null;
+        self.done.store(false, .release);
+        self.thread = try std.Thread.spawn(.{}, worker, .{self});
+    }
+
+    pub fn joinAndFinish(self: *BgFlushState, db: *flat_db_mod.FlatDb) !void {
+        const th = self.thread orelse return;
+        th.join();
+        self.thread = null;
+        self.target_number = 0;
+        const prep = self.prepared.?;
+        self.prepared = null;
+        if (self.err) |e| {
+            self.err = null;
+            db.abortFlush(prep);
+            return e;
+        }
+        db.finishFlush(prep);
+    }
+};
+
 pub const FullNodeHost = if (enabled) struct {
     allocator: std.mem.Allocator,
     kv: *lsm.NativeFlatKv,
@@ -88,6 +154,10 @@ pub const FullNodeHost = if (enabled) struct {
     parallel_pool: if (evm_backend.guillotine_supported) parallel_exec.WorkerPool else void,
     prep_join: native_exec.NativeExecutor.Join = .{},
     state_root_prep: fullnode.block_commit.StateRootPrep,
+    /// Reusable per-block import StateManager (keeps account/storage map capacities warm).
+    import_sm: ?state_manager.StateManager = null,
+    /// In-flight non-durable background FlatDb flush.
+    bg_flush: BgFlushState = .{},
     /// Ordinary layer writes move the persisted marker without syncing the
     /// log. Only a successful durable checkpoint advances this height.
     /// Start conservatively after reopen, even if forkchoice survived.
@@ -147,7 +217,35 @@ pub const FullNodeHost = if (enabled) struct {
         return host;
     }
 
+    pub fn pollBackgroundFlush(self: *FullNodeHost) !void {
+        if (self.bg_flush.isDone()) {
+            try self.bg_flush.joinAndFinish(&self.node.flat);
+        }
+    }
+
+    pub fn drainBackgroundFlush(self: *FullNodeHost) !void {
+        if (self.bg_flush.isActive()) {
+            try self.bg_flush.joinAndFinish(&self.node.flat);
+        }
+    }
+
+    pub fn acquireImportStateManager(self: *FullNodeHost) !*state_manager.StateManager {
+        if (self.import_sm == null) {
+            self.import_sm = try state_manager.StateManager.init(self.allocator, null);
+        }
+        self.import_sm.?.resetOverlay();
+        return &self.import_sm.?;
+    }
+
     pub fn deinit(self: *FullNodeHost) void {
+        self.drainBackgroundFlush() catch |err| {
+            log.err(.startup, "fullnode_bg_flush_drain_failed error={s}", .{@errorName(err)});
+        };
+        if (self.import_sm) |*sm| {
+            sm.detachBackend();
+            sm.deinit();
+            self.import_sm = null;
+        }
         self.state_root_prep.deinit();
         if (self.flush_on_close) {
             self.node.flushHead(true) catch |err| {
@@ -664,7 +762,9 @@ pub fn promoteEngineHead(
     host.node.attachStateManager(&rt.state, head_hash);
     // Once promotion committed, both in-memory views must follow the disk
     // head even when the next batch fails. Retrying that head completes it.
+    try host.pollBackgroundFlush();
     if (state_first) {
+        try host.drainBackgroundFlush();
         try host.node.flat.flushTo(next_finalized.?.hash, false);
         try host.node.chain.setForkchoice(new_head, next_safe, next_finalized, false);
         log.info(.rpc, "fullnode_finality_recorded_after_state finalized={} head={}", .{
@@ -673,7 +773,10 @@ pub fn promoteEngineHead(
         });
     }
     if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
-        try host.node.flushRetainingWindow(false);
+        try host.drainBackgroundFlush();
+        if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
+            try host.node.flushRetainingWindow(false);
+        }
     }
     pruneRamBlocks(rt, host);
 }
@@ -684,7 +787,9 @@ pub fn prepareCurrentFinality(rt: *runtime_mod.NodeRuntime, finality: PromoteFin
     const host = rt.full orelse return;
     if (!finality.apply) return;
     const fin = resolveBlockPointer(rt, host, finality.finalized_hash) orelse return;
+    try host.pollBackgroundFlush();
     if (try rewind.finalityNeedsState(host, host.node.head_hash, fin)) {
+        try host.drainBackgroundFlush();
         try host.node.flat.flushTo(fin.hash, false);
     }
 }
@@ -738,8 +843,12 @@ const delayed_batch_threshold = 32;
 
 fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void {
     const db = &host.node.flat;
+    try host.pollBackgroundFlush();
     const durable = fin.number / 256 > host.synced_finalized / 256;
-    if (fin.number <= db.persistedMarker().number) {
+    if (durable) {
+        try host.drainBackgroundFlush();
+    }
+    if (fin.number <= @max(db.persistedMarker().number, host.bg_flush.targetNumber())) {
         // Retention pressure can write the state before it is finalized.
         // Sync the existing log, including the new forkchoice pointers.
         if (!durable) return;
@@ -759,7 +868,22 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
                 }
             }
         }
-        try db.flushTo(fin.hash, durable);
+        if (durable or @import("builtin").single_threaded) {
+            try host.drainBackgroundFlush();
+            try db.flushTo(fin.hash, durable);
+        } else {
+            // Drain any previous in-flight flush before preparing the next epoch.
+            try host.drainBackgroundFlush();
+            if (fin.number > db.persistedMarker().number) {
+                if (try db.prepareFlushTo(fin.hash)) |prep| {
+                    host.bg_flush.start(db.kv, prep, fin.number) catch {
+                        // Fall back to synchronous flush if thread spawn fails.
+                        db.abortFlush(prep);
+                        try db.flushTo(fin.hash, false);
+                    };
+                }
+            }
+        }
     }
     if (durable) host.synced_finalized = fin.number;
 }

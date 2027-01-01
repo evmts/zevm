@@ -312,6 +312,14 @@ pub const FlatDb = struct {
                 .miss => {},
             }
         }
+        if (self.cache.trie_accounts.get(path_key)) |maybe| {
+            out.clearRetainingCapacity();
+            if (maybe) |bytes| {
+                try out.appendSlice(allocator, bytes);
+                return true;
+            }
+            return false;
+        }
         return self.kv.get(.trie_accounts, path_key, out, allocator);
     }
 
@@ -336,6 +344,14 @@ pub const FlatDb = struct {
                 .miss => {},
             }
         }
+        if (self.cache.trie_storage.get(full_key)) |maybe| {
+            out.clearRetainingCapacity();
+            if (maybe) |bytes| {
+                try out.appendSlice(allocator, bytes);
+                return true;
+            }
+            return false;
+        }
         return self.kv.get(.trie_storage, full_key, out, allocator);
     }
 
@@ -343,6 +359,27 @@ pub const FlatDb = struct {
     /// into `KvBackend`, recording hashed reverse pre-images, tombstoning wiped
     /// contract prefixes, pruning expired history, and advancing `meta.persisted`
     /// in a single atomic batch.
+    pub const PreparedFlush = history.PreparedFlush;
+
+    /// Builds an atomic KV write batch and layer-advance plan for `persisted -> target_hash`
+    /// using warm `ReadCache` pre-images without mutating `LayerTree` or `ReadCache`.
+    /// Callers may execute `self.kv.write(prepared.ops.items, durable)` on a background thread
+    /// and then call `finishFlush(prepared)` on the owner thread.
+    pub fn prepareFlushTo(self: *FlatDb, target_hash: [32]u8) !?*PreparedFlush {
+        if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return null;
+        return try history.prepareFlushTo(self, target_hash);
+    }
+
+    /// Completes a `PreparedFlush` after `self.kv.write(prepared.ops.items, ...)` succeeded.
+    pub fn finishFlush(self: *FlatDb, prepared: *PreparedFlush) void {
+        history.finishFlush(self, prepared);
+    }
+
+    /// Aborts an uncommitted `PreparedFlush` (frees its arena/plan without advancing layers).
+    pub fn abortFlush(self: *FlatDb, prepared: *PreparedFlush) void {
+        prepared.deinit(self.allocator);
+    }
+
     pub fn flushTo(self: *FlatDb, target_hash: [32]u8, durable: bool) !void {
         if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return;
         const chain = try self.layers.collectChain(self.allocator, target_hash);
@@ -419,6 +456,25 @@ pub const FlatDb = struct {
         while (code_it.next()) |entry| {
             self.cache.codes.put(entry.key_ptr.*, entry.value_ptr.*) catch {
                 // Immutable code is already persisted in KV; skipping warm insert is safe.
+            };
+        }
+    }
+
+    pub fn refreshTrieCacheForLayer(self: *FlatDb, blk: *const layer_mod.BlockLayer) void {
+        var ta_it = blk.trie_accounts.iterator();
+        while (ta_it.next()) |entry| {
+            const val: ?[]const u8 = if (entry.value_ptr.*) |b| b else null;
+            self.cache.trie_accounts.put(entry.key_ptr.*, val) catch {
+                self.cache.trie_accounts.clear();
+                break;
+            };
+        }
+        var ts_it = blk.trie_storage.iterator();
+        while (ts_it.next()) |entry| {
+            const val: ?[]const u8 = if (entry.value_ptr.*) |b| b else null;
+            self.cache.trie_storage.put(entry.key_ptr.*, val) catch {
+                self.cache.trie_storage.clear();
+                break;
             };
         }
     }

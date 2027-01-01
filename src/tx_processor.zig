@@ -942,10 +942,23 @@ pub fn processTransactionWithOptions(
         hardfork.isAtLeast(.SPURIOUS_DRAGON) and
         !guillotine_mini.evm.isPrecompileAddress(tx.to.?, hardfork);
 
-    if (!is_fast_eoa_transfer) {
+    // Guillotine buffers all state mutations inside HostDatabase and only flushes
+    // to StateManager when `call_result.success == true`, so a top-level call that
+    // routes unconditionally to Guillotine needs no outer StateManager checkpoint/undo-log.
+    const guillotine_isolates_revert = comptime evm_backend.guillotine_supported and true;
+    const skip_evm_checkpoint = is_fast_eoa_transfer or (guillotine_isolates_revert and
+        options.backend == .guillotine and
+        options.inspector == null and
+        options.passive_inspector == null and
+        effective_precompile_overrides.len == 0 and
+        tx.to != null and
+        hardfork.isAtLeast(.CANCUN) and
+        (adapter == null or adapter.?.balance_changes == null));
+
+    if (!skip_evm_checkpoint) {
         sm.checkpoint() catch |err| return stateError(err);
     }
-    var evm_checkpoint_open = !is_fast_eoa_transfer;
+    var evm_checkpoint_open = !skip_evm_checkpoint;
     errdefer if (evm_checkpoint_open) sm.revert();
 
     var result = blk: {

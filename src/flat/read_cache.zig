@@ -331,6 +331,123 @@ fn HashMemo(comptime K: type, comptime digest: fn (K) [32]u8) type {
     };
 }
 
+
+/// Byte-bounded FIFO cache for variable-length PathTrie node RLPs (and negative
+/// misses). `get` is strictly read-only (`*const TrieNodeCache`), making it safe
+/// for concurrent parallel PathTrie workers without locks; mutations happen only
+/// on single-threaded `FlatDb.flushTo` / `applyPersisted`.
+pub const TrieNodeCache = struct {
+    const Val = struct {
+        buf: []u8,
+        len: usize,
+        present: bool,
+    };
+
+    allocator: std.mem.Allocator,
+    max_bytes: usize,
+    used_bytes: usize = 0,
+    map: std.StringHashMapUnmanaged(Val) = .empty,
+    order: std.ArrayListUnmanaged([]u8) = .empty,
+    evict_cursor: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, max_bytes: usize) TrieNodeCache {
+        return .{ .allocator = allocator, .max_bytes = max_bytes };
+    }
+
+    pub fn deinit(self: *TrieNodeCache) void {
+        self.clear();
+        self.map.deinit(self.allocator);
+        self.order.deinit(self.allocator);
+    }
+
+    pub fn clear(self: *TrieNodeCache) void {
+        var it = self.map.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            if (entry.value_ptr.buf.len > 0) self.allocator.free(entry.value_ptr.buf);
+        }
+        self.map.clearRetainingCapacity();
+        self.order.clearRetainingCapacity();
+        self.evict_cursor = 0;
+        self.used_bytes = 0;
+    }
+
+    /// Returns `null` on cache miss, `some(null)` on cached deletion, or `some(rlp)`.
+    pub fn get(self: *const TrieNodeCache, key: []const u8) ??[]const u8 {
+        if (self.max_bytes == 0) return null;
+        if (self.map.get(key)) |v| {
+            return if (v.present) @as(?[]const u8, v.buf[0..v.len]) else @as(?[]const u8, null);
+        }
+        return null;
+    }
+
+    pub fn put(self: *TrieNodeCache, key: []const u8, value: ?[]const u8) !void {
+        if (self.max_bytes == 0) return;
+        if (self.map.getPtr(key)) |existing| {
+            if (value) |v| {
+                if (v.len <= existing.buf.len) {
+                    @memcpy(existing.buf[0..v.len], v);
+                    existing.len = v.len;
+                    existing.present = true;
+                    return;
+                }
+                const new_cap = @max(v.len, existing.buf.len * 2);
+                const new_buf = try self.allocator.alloc(u8, new_cap);
+                @memcpy(new_buf[0..v.len], v);
+                const old_cap = existing.buf.len;
+                if (old_cap > 0) self.allocator.free(existing.buf);
+                existing.* = .{ .buf = new_buf, .len = v.len, .present = true };
+                self.used_bytes = self.used_bytes -| old_cap + new_cap;
+                self.evictToBudget(0);
+                return;
+            } else {
+                existing.len = 0;
+                existing.present = false;
+                return;
+            }
+        }
+        const val_len: usize = if (value) |v| v.len else 0;
+        const cost = key.len + val_len + 64;
+        if (cost > self.max_bytes) return;
+        self.evictToBudget(cost);
+        try self.order.ensureUnusedCapacity(self.allocator, 1);
+        const key_copy = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(key_copy);
+        const val_buf: []u8 = if (value) |v| blk: {
+            if (v.len == 0) break :blk &.{};
+            const b = try self.allocator.alloc(u8, v.len);
+            @memcpy(b, v);
+            break :blk b;
+        } else &.{};
+        errdefer if (val_buf.len > 0) self.allocator.free(val_buf);
+        try self.map.put(self.allocator, key_copy, .{
+            .buf = val_buf,
+            .len = val_len,
+            .present = value != null,
+        });
+        self.order.appendAssumeCapacity(key_copy);
+        self.used_bytes += cost;
+    }
+
+    fn evictToBudget(self: *TrieNodeCache, incoming_cost: usize) void {
+        while (self.used_bytes + incoming_cost > self.max_bytes and self.evict_cursor < self.order.items.len) {
+            const victim_key = self.order.items[self.evict_cursor];
+            self.evict_cursor += 1;
+            if (self.map.fetchRemove(victim_key)) |kv| {
+                self.used_bytes -|= kv.key.len + kv.value.buf.len + 64;
+                self.allocator.free(kv.key);
+                if (kv.value.buf.len > 0) self.allocator.free(kv.value.buf);
+            }
+        }
+        if (self.evict_cursor >= 256 and self.evict_cursor * 2 >= self.order.items.len) {
+            const live = self.order.items.len - self.evict_cursor;
+            std.mem.copyForwards([]u8, self.order.items[0..live], self.order.items[self.evict_cursor..]);
+            self.order.items.len = live;
+            self.evict_cursor = 0;
+        }
+    }
+};
+
 pub const ReadCache = struct {
     const Page = struct { hashes: [1024][32]u8 align(64) };
     const empty = [_]u8{0} ** 32;
@@ -339,6 +456,8 @@ pub const ReadCache = struct {
     accounts: BoundedLru([32]u8, ?codec.AccountRecord, 192),
     storage: BoundedLru([64]u8, u256, slot_bytes_per_entry),
     codes: CodeCache,
+    trie_accounts: TrieNodeCache,
+    trie_storage: TrieNodeCache,
     addresses: HashMemo([20]u8, keys.accountHash),
     slots: HashMemo(u256, keys.slotHash),
     // A numeric slot has the same Keccak preimage across all contracts.
@@ -353,11 +472,14 @@ pub const ReadCache = struct {
         const addresses = HashMemo([20]u8, keys.accountHash).init(budget / 3);
         const slots = HashMemo(u256, keys.slotHash).init(budget - budget / 3);
         const state_bytes = total_bytes - addresses.reserved() - slots.reserved();
-        const acct_bytes = (state_bytes * 25) / 100;
-        const slot_bytes = (state_bytes * 60) / 100;
+        const use_trie_cache = total_bytes >= 256 * 1024;
+        const acct_bytes = if (use_trie_cache) (state_bytes * 20) / 100 else (state_bytes * 25) / 100;
+        const slot_bytes = if (use_trie_cache) (state_bytes * 45) / 100 else (state_bytes * 60) / 100;
+        const trie_acct_bytes = if (use_trie_cache) (state_bytes * 12) / 100 else 0;
+        const trie_slot_bytes = if (use_trie_cache) (state_bytes * 13) / 100 else 0;
         const page_charge = entries_per_page * slot_bytes_per_entry;
         const page_count: usize = @min(64, total_bytes / 64 / page_charge);
-        const code_bytes = state_bytes - acct_bytes - slot_bytes;
+        const code_bytes = state_bytes - acct_bytes - slot_bytes - trie_acct_bytes - trie_slot_bytes;
         return .{
             .addresses = addresses,
             .slots = slots,
@@ -365,6 +487,8 @@ pub const ReadCache = struct {
             .storage = BoundedLru([64]u8, u256, slot_bytes_per_entry).init(allocator, slot_bytes),
             .dense_limit = page_count * 1024,
             .codes = CodeCache.init(allocator, code_bytes),
+            .trie_accounts = TrieNodeCache.init(allocator, trie_acct_bytes),
+            .trie_storage = TrieNodeCache.init(allocator, trie_slot_bytes),
         };
     }
 
@@ -375,6 +499,8 @@ pub const ReadCache = struct {
         self.accounts.deinit();
         self.storage.deinit();
         self.codes.deinit();
+        self.trie_accounts.deinit();
+        self.trie_storage.deinit();
     }
 
     pub fn accountHash(self: *ReadCache, address: [20]u8) [32]u8 {
@@ -476,6 +602,8 @@ pub const ReadCache = struct {
     pub fn clear(self: *ReadCache) void {
         self.accounts.clear();
         self.storage.clear();
+        self.trie_accounts.clear();
+        self.trie_storage.clear();
     }
 };
 

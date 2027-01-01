@@ -47,7 +47,55 @@ pub const Node = struct {
 
 /// Orders an unpublished slice of prepared nodes without modifying any node.
 pub fn sortBatch(nodes: []*Node) void {
-    std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+    if (nodes.len < 512) {
+        std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+        return;
+    }
+    const first_prefix = nodes[0].prefix;
+    var diff: usize = 0;
+    for (nodes[1..]) |n| diff |= n.prefix ^ first_prefix;
+    if (diff == 0) {
+        std.mem.sortUnstable(*Node, nodes, {}, Node.lessThan);
+        return;
+    }
+    const highest_bit: usize = (@bitSizeOf(usize) - 1) - @clz(diff);
+    const shift: std.math.Log2Int(usize) = @intCast(highest_bit & ~@as(usize, 7));
+
+    var counts = [_]usize{0} ** 256;
+    for (nodes) |n| {
+        const b = (n.prefix >> shift) & 0xff;
+        counts[b] += 1;
+    }
+    var starts: [256]usize = undefined;
+    var ends: [256]usize = undefined;
+    var sum: usize = 0;
+    for (0..256) |b| {
+        starts[b] = sum;
+        sum += counts[b];
+        ends[b] = sum;
+    }
+    var cursors = starts;
+    for (0..256) |b| {
+        while (cursors[b] < ends[b]) {
+            const cur = nodes[cursors[b]];
+            const target = (cur.prefix >> shift) & 0xff;
+            if (target == b) {
+                cursors[b] += 1;
+            } else {
+                const dst = cursors[target];
+                cursors[target] = dst + 1;
+                nodes[cursors[b]] = nodes[dst];
+                nodes[dst] = cur;
+            }
+        }
+    }
+    for (0..256) |b| {
+        const s = starts[b];
+        const e = ends[b];
+        if (e - s > 1) {
+            std.mem.sortUnstable(*Node, nodes[s..e], {}, Node.lessThan);
+        }
+    }
 }
 
 pub const Memtable = struct {
@@ -140,7 +188,8 @@ pub const Memtable = struct {
             before[level] = node;
         }
         const value_len = if (node.entry.value) |value| value.len else 0;
-        self.bytes += @sizeOf(Node) + node.height * @sizeOf(?*Node) + node.entry.key.len + value_len;
+        const delta = @sizeOf(Node) + node.height * @sizeOf(?*Node) + node.entry.key.len + value_len;
+        @atomicStore(usize, &self.bytes, self.bytes + delta, .monotonic);
     }
 
     /// Writer only. The sequence numbers still encode original WAL order.
@@ -170,13 +219,17 @@ pub const Memtable = struct {
             }
             if (level != 0) {
                 var prev = finger[level - 1];
+                var stop: ?*Node = if (level < top) finger[level].links()[level] else null;
                 while (level != 0) {
                     level -= 1;
-                    while (prev.links()[level]) |next| {
-                        if (!Node.lessThan({}, next, node)) break;
-                        prev = next;
+                    var next = prev.links()[level];
+                    while (next) |candidate| : (next = prev.links()[level]) {
+                        if (candidate == stop) break;
+                        if (!Node.lessThan({}, candidate, node)) break;
+                        prev = candidate;
                     }
                     finger[level] = prev;
+                    stop = next;
                 }
             }
             self.splice(node, &finger);

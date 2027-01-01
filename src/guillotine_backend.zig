@@ -389,12 +389,12 @@ pub const HostDatabase = struct {
             break :blk .{ .address = target.bytes, .code = code };
         } else null;
 
-        self.orig_accounts.clearRetainingCapacity();
-        self.accounts.clearRetainingCapacity();
+        if (self.orig_accounts.count() != 0) self.orig_accounts.clearRetainingCapacity();
+        if (self.accounts.count() != 0) self.accounts.clearRetainingCapacity();
         self.clearSlots();
-        self.transient_storage.clearRetainingCapacity();
-        self.cleared_storage_addrs.clearRetainingCapacity();
-        self.code_by_hash.clearRetainingCapacity();
+        if (self.transient_storage.count() != 0) self.transient_storage.clearRetainingCapacity();
+        if (self.cleared_storage_addrs.count() != 0) self.cleared_storage_addrs.clearRetainingCapacity();
+        if (self.code_by_hash.count() != 0) self.code_by_hash.clearRetainingCapacity();
         self.snapshots.clearRetainingCapacity();
         self.undo_log.clearRetainingCapacity();
         self.next_snapshot_id = 1;
@@ -1288,6 +1288,11 @@ pub const ReusableEvm = struct {
     /// Scratch buffer holding `block_hashes` in Guillotine's newest-first order
     /// (`hashes[i]` = block `current - 1 - i`) for the active transaction.
     recent_block_hashes: [256][32]u8 = undefined,
+    cached_hashes_valid: bool = false,
+    cached_hashes_block: u64 = 0,
+    cached_hashes_len: usize = 0,
+    cached_hashes_head: [32]u8 = [_]u8{0} ** 32,
+    cached_hashes_tail: [32]u8 = [_]u8{0} ** 32,
 
     pub fn init(allocator: std.mem.Allocator) ReusableEvm {
         return .{
@@ -1404,7 +1409,22 @@ pub const ReusableEvm = struct {
         const hardfork = comptime fork.toHardfork();
         if (comptime owns_keccak_table) self.keccak_table.attach();
         defer if (comptime owns_keccak_table) self.keccak_table.detach();
-        const prepared = prepareTxContext(&self.db, &self.recent_block_hashes, request);
+        const recent = request.block_context.block_hashes;
+        const hash_count = @min(recent.len, 256);
+        const head_h = if (hash_count > 0) recent[recent.len - 1] else [_]u8{0} ** 32;
+        const tail_h = if (hash_count > 0) recent[recent.len - hash_count] else [_]u8{0} ** 32;
+        const reuse_hashes = self.cached_hashes_valid and
+            self.cached_hashes_block == request.block_context.block_number and
+            self.cached_hashes_len == hash_count and
+            (hash_count == 0 or (std.mem.eql(u8, &self.cached_hashes_head, &head_h) and std.mem.eql(u8, &self.cached_hashes_tail, &tail_h)));
+        const prepared = prepareTxContextWithReuse(&self.db, &self.recent_block_hashes, request, reuse_hashes);
+        if (!reuse_hashes) {
+            self.cached_hashes_valid = true;
+            self.cached_hashes_block = request.block_context.block_number;
+            self.cached_hashes_len = hash_count;
+            self.cached_hashes_head = head_h;
+            self.cached_hashes_tail = tail_h;
+        }
         const evm = try self.getOrCreateInstance(fork, prepared.block_info, prepared.tx_context, request.gas_price, request.caller);
         return executeOnEvm(EvmT, hardfork, evm, &self.db, result_allocator, request, &.{});
     }
@@ -1422,12 +1442,23 @@ pub fn prepareTxContext(
     recent_block_hashes: *[256][32]u8,
     request: evm_backend.ExecutionRequest,
 ) PreparedTxContext {
+    return prepareTxContextWithReuse(db, recent_block_hashes, request, false);
+}
+
+fn prepareTxContextWithReuse(
+    db: *HostDatabase,
+    recent_block_hashes: *[256][32]u8,
+    request: evm_backend.ExecutionRequest,
+    reuse_hashes: bool,
+) PreparedTxContext {
     db.resetForTx(request.host, request.hardfork, request.to, request.code);
 
     const recent = request.block_context.block_hashes;
     const hash_count = @min(recent.len, 256);
-    for (0..hash_count) |i| {
-        recent_block_hashes[i] = recent[recent.len - 1 - i];
+    if (!reuse_hashes) {
+        for (0..hash_count) |i| {
+            recent_block_hashes[i] = recent[recent.len - 1 - i];
+        }
     }
     const block_info = mapBlockInfo(
         request.block_context,

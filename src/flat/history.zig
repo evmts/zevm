@@ -16,6 +16,7 @@ const kv_mod = @import("../platform/kv.zig");
 const keys = @import("keys.zig");
 const codec = @import("codec.zig");
 const layer_mod = @import("layer.zig");
+const layer_tree = @import("layer_tree.zig");
 const flat_db = @import("flat_db.zig");
 
 pub const Error = error{
@@ -96,6 +97,107 @@ const RunningState = struct {
 
 /// Commits `chain` in one atomic KV write batch: wipe tombstones, exact per-block
 /// reverse pre-images, pruning, and `meta.persisted`. Then refreshes `ReadCache`.
+pub const PreparedFlush = struct {
+    arena_state: std.heap.ArenaAllocator,
+    chain: []const *const layer_mod.BlockLayer,
+    plan: layer_tree.LayerTree.AdvancePlan,
+    state: RunningState,
+    ops: std.ArrayListUnmanaged(kv_mod.Op),
+    prune_floor: u64,
+    prune_next_block: ?u64,
+    earliest_recorded: ?u64,
+
+    pub fn deinit(self: *PreparedFlush, allocator: std.mem.Allocator) void {
+        allocator.free(self.plan.doomed);
+        self.arena_state.deinit();
+        allocator.destroy(self);
+    }
+};
+
+fn reserveRunningState(state: *RunningState, chain: []const *const layer_mod.BlockLayer, record_history: bool) !void {
+    var acct_sum: usize = 0;
+    var slot_sum: usize = 0;
+    var ta_sum: usize = 0;
+    var ts_sum: usize = 0;
+    for (chain) |blk| {
+        acct_sum += blk.accounts.count();
+        slot_sum += blk.storage.count();
+        ta_sum += blk.trie_accounts.count();
+        ts_sum += blk.trie_storage.count();
+    }
+    const max_u32 = std.math.maxInt(u32);
+    if (acct_sum > 0) try state.accounts.ensureTotalCapacity(state.arena, @intCast(@min(acct_sum, max_u32)));
+    if (slot_sum > 0) try state.storage.ensureTotalCapacity(state.arena, @intCast(@min(slot_sum, max_u32)));
+    if (ta_sum > 0) try state.trie_accounts.ensureTotalCapacity(state.arena, @intCast(@min(ta_sum, max_u32)));
+    if (ts_sum > 0) try state.trie_storage.ensureTotalCapacity(state.arena, @intCast(@min(ts_sum, max_u32)));
+    if (record_history and (acct_sum + slot_sum) > 0) {
+        try state.history_ops.ensureTotalCapacity(state.arena, (acct_sum + slot_sum) * 2);
+    }
+}
+
+pub fn prepareFlushTo(db: *flat_db.FlatDb, target_hash: [32]u8) !*PreparedFlush {
+    const prep = try db.allocator.create(PreparedFlush);
+    errdefer db.allocator.destroy(prep);
+
+    prep.arena_state = std.heap.ArenaAllocator.init(db.allocator);
+    errdefer prep.arena_state.deinit();
+    const arena = prep.arena_state.allocator();
+
+    const chain = try db.layers.collectChain(arena, target_hash);
+    std.debug.assert(chain.len > 0);
+    const plan = try db.layers.planAdvance(db.allocator, target_hash);
+    errdefer db.allocator.free(plan.doomed);
+
+    var state = RunningState{ .db = db, .arena = arena };
+    const last = chain[chain.len - 1];
+    const target_floor = computeHistoryFloor(db.history_floor, db.options.history_retention, last.block_number);
+    const record_history = db.options.history_retention == null or db.options.history_retention.? > 0;
+    try reserveRunningState(&state, chain, record_history);
+
+    var earliest_recorded: ?u64 = null;
+    for (chain) |blk| {
+        const rec_blk = record_history and blk.block_number > target_floor and blk.block_number > 0;
+        const ops_before = state.history_ops.items.len;
+        try applyLayer(&state, blk, rec_blk);
+        if (state.history_ops.items.len > ops_before and earliest_recorded == null) {
+            earliest_recorded = blk.block_number;
+        }
+    }
+
+    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    const est_ops = state.codes.count() + state.accounts.count() + state.storage.count() +
+        state.trie_accounts.count() + state.trie_storage.count() + state.history_ops.items.len + 2;
+    try ops.ensureTotalCapacity(arena, est_ops);
+    try emitWipedDiskTombstones(&state, &ops);
+    try emitFinalStateOps(&state, &ops);
+    try ops.appendSlice(arena, state.history_ops.items);
+
+    const prune = try appendHistoryPruning(db, arena, target_floor, &ops);
+    const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(.{
+        .number = last.block_number,
+        .hash = last.block_hash,
+        .state_root = last.state_root,
+    }));
+    try ops.append(arena, .{ .column = .meta, .key = keys.meta_persisted, .value = marker_bytes });
+
+    prep.chain = chain;
+    prep.plan = plan;
+    prep.state = state;
+    prep.ops = ops;
+    prep.prune_floor = prune.floor;
+    prep.prune_next_block = prune.next_block;
+    prep.earliest_recorded = earliest_recorded;
+    return prep;
+}
+
+pub fn finishFlush(db: *flat_db.FlatDb, prep: *PreparedFlush) void {
+    db.history_floor = prep.prune_floor;
+    updateNextPruneBlock(db, prep.prune_next_block, prep.earliest_recorded);
+    refreshCacheForChain(&prep.state, prep.chain, prep.ops.items);
+    db.layers.applyAdvance(prep.plan);
+    prep.deinit(db.allocator);
+}
+
 pub fn flushChainAtomic(
     db: *flat_db.FlatDb,
     chain: []const *const layer_mod.BlockLayer,
@@ -112,6 +214,7 @@ pub fn flushChainAtomic(
     const last = chain[chain.len - 1];
     const target_floor = computeHistoryFloor(db.history_floor, db.options.history_retention, last.block_number);
     const record_history = db.options.history_retention == null or db.options.history_retention.? > 0;
+    try reserveRunningState(&state, chain, record_history);
     var earliest_recorded: ?u64 = null;
     for (chain) |blk| {
         const rec_blk = record_history and blk.block_number > target_floor and blk.block_number > 0;
@@ -229,6 +332,7 @@ fn flushSingleLayerAtomic(
     db.history_floor = prune.floor;
     updateNextPruneBlock(db, prune.next_block, if (recorded_any_history) blk.block_number else null);
     db.refreshCacheForLayer(blk, null);
+    db.refreshTrieCacheForLayer(blk);
 }
 
 fn readBaseAccount(db: *flat_db.FlatDb, ah: [32]u8) !?codec.AccountRecord {
@@ -558,12 +662,30 @@ fn refreshCacheForChain(
     const db = state.db;
     const wiped = state.wiped.count() > 0;
     if (wiped) {
+        db.cache.trie_storage.clear();
         for (ops) |op| {
             if (op.column == .storage and op.value == null) db.cache.storage.invalidate(op.key[0..64].*);
         }
     }
     // Oldest first, so the newest layer's value for a key is the one that stays.
     for (chain) |blk| db.refreshCacheForLayer(blk, if (wiped) &state.storage else null);
+    // Refresh PathTrie caches ONCE from the deduplicated chain state (avoids 32x redundant copies).
+    var ta_it = state.trie_accounts.iterator();
+    while (ta_it.next()) |entry| {
+        db.cache.trie_accounts.put(entry.key_ptr.*, entry.value_ptr.*) catch {
+            db.cache.trie_accounts.clear();
+            break;
+        };
+    }
+    if (!wiped) {
+        var ts_it = state.trie_storage.iterator();
+        while (ts_it.next()) |entry| {
+            db.cache.trie_storage.put(entry.key_ptr.*, entry.value_ptr.*) catch {
+                db.cache.trie_storage.clear();
+                break;
+            };
+        }
+    }
 }
 
 /// Resolves the ancestor hash at `target_block` along `persisted..tip_hash`.
