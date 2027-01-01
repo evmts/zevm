@@ -1924,6 +1924,73 @@ test "EIP-7702 credits the refund for an authority that exists and is empty (R4-
     }
 }
 
+test "EIP-7702 backend empty recipient and beneficiary lose refund eligibility after a zero transfer" {
+    if (comptime !state_manager.state_backend_enabled) return error.SkipZigTest;
+    var private_key = [_]u8{0} ** 32;
+    private_key[31] = 0x2a;
+    const authority = (try crypto.Crypto.unaudited_getPublicKey(private_key)).toAddress();
+    const delegate = primitives.Address{ .bytes = [_]u8{0xde} ++ [_]u8{0} ** 19 };
+    const recipient = primitives.Address{ .bytes = [_]u8{0xc0} ++ [_]u8{0} ** 19 };
+
+    const authorizations = [_]primitives.Authorization.Authorization{
+        try primitives.Authorization.createAuthorization(std.testing.allocator, 1, delegate, 0, private_key),
+    };
+    try std.testing.expect((try authorizations[0].authority()).equals(authority));
+
+    const allocator = std.testing.allocator;
+    for ([_]bool{ false, true }) |as_beneficiary| {
+        var backend = state_manager.MemoryStateBackend.init(allocator);
+        defer backend.deinit();
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        sm.attachBackend(backend.backend());
+        var adapter = host_adapter.HostAdapter{ .state = &sm };
+        try sm.setBalance(r1_sender, r1_sender_balance);
+        try sm.setBalance(recipient, 1);
+        try backend.putAccount(authority, state_manager.AccountState.init());
+        var ctx = defaultBlockContext();
+        if (as_beneficiary) ctx.block_coinbase = authority;
+
+        // This first transaction pays no tip. The authority is held only in
+        // the backend and is touched as either the beneficiary or recipient.
+        var touch = try tx_processor.processTransactionWithOptions(
+            allocator,
+            &sm,
+            adapter.hostInterface(),
+            r1_sender,
+            makeLegacyTx(.{ .to = if (as_beneficiary) recipient else authority, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 0, .nonce = 0 }),
+            ctx,
+            .{ .hardfork_override = .PRAGUE },
+        );
+        defer touch.deinit(allocator);
+        try std.testing.expect(touch.status.?.success);
+
+        // A later authorization in the same block must see the deletion.
+        // If the empty account survived, gas used would be 36,800.
+        var receipt = try tx_processor.processTransactionWithOptions(
+            std.testing.allocator,
+            &sm,
+            adapter.hostInterface(),
+            r1_sender,
+            makeLegacyTx(.{ .to = recipient, .value = 0, .data = &.{}, .gas_limit = 100_000, .gas_price = 1, .nonce = 1 }),
+            ctx,
+            .{
+                .receipt_type = .eip7702,
+                .max_fee_per_gas = 1,
+                .max_priority_fee_per_gas = 1,
+                .authorization_list = &authorizations,
+                .hardfork_override = .PRAGUE,
+            },
+        );
+        defer receipt.deinit(std.testing.allocator);
+
+        try std.testing.expect(receipt.status.?.success);
+        try std.testing.expectEqual(@as(u256, 46_000), receipt.gas_used);
+        try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(authority));
+        try std.testing.expectEqual(@as(usize, 23), (try sm.getCode(authority)).len);
+    }
+}
+
 test "pre-Spurious Dragon constructor executing CREATE preserves created contract nonce" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();

@@ -1052,15 +1052,7 @@ fn flushPendingCoinbase(
         const next = std.math.add(u256, cur, pending_tip.*) catch return error.StateError;
         try sm.setBalance(coinbase, next);
     } else {
-        const journal = &sm.journaled_state;
-        const present = journal.account_cache.has(coinbase) or
-            journal.contract_cache.cache.contains(coinbase) or
-            journal.storage_cache.cache.contains(coinbase);
-        if (present and (try sm.getNonce(coinbase)) == 0 and
-            (try sm.getBalance(coinbase)) == 0 and (try sm.getCode(coinbase)).len == 0)
-        {
-            try adapter.deleteAccount(coinbase);
-        }
+        try tx_processor.deleteTouchedEmptyAccount(sm, adapter, coinbase);
     }
     pending_tip.* = 0;
     coinbase_touched.* = false;
@@ -2000,4 +1992,28 @@ test "parallel_exec VerifiedCodeCache and BaseCache are race-free across concurr
             try std.testing.expectEqual(expected_hashes[0], primitives.Hash.keccak256(loaded));
         }
     }
+}
+
+test "parallel_exec EIP-7702 backend empty beneficiary removed on zero tip flush" {
+    if (comptime !state_backend_compiled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var backend = state_manager.MemoryStateBackend.init(allocator);
+    defer backend.deinit();
+    var sm = try state_manager.StateManager.init(allocator, null);
+    defer sm.deinit();
+    sm.attachBackend(backend.backend());
+    var adapter = host_adapter.HostAdapter{ .state = &sm };
+    const beneficiary = primitives.Address.fromU256(0xE123);
+    const untouched = primitives.Address.fromU256(0xE124);
+    try backend.putAccount(beneficiary, state_manager.AccountState.init());
+    try backend.putAccount(untouched, state_manager.AccountState.init());
+    try std.testing.expect((try sm.accountPresence(beneficiary)) == .empty);
+    try sm.checkpoint();
+    defer sm.revert();
+    var touched = true;
+    var tip: u256 = 0;
+    try flushPendingCoinbase(&sm, &adapter, beneficiary, &tip, &touched);
+    try std.testing.expect(!touched);
+    try std.testing.expect((try sm.accountPresence(beneficiary)) == .absent);
+    try std.testing.expect((try sm.accountPresence(untouched)) == .empty);
 }
