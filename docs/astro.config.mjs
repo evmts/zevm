@@ -1,9 +1,12 @@
+import { satteri } from "@astrojs/markdown-satteri";
+import { docsLinks } from "./docs-links.mjs";
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
 
 export default defineConfig({
   site: "https://zevm.sh",
   base: "/docs",
+  markdown: { processor: satteri({ hastPlugins: [docsLinks] }) },
   integrations: [
     starlight({
       title: "ZEVM",
@@ -18,7 +21,7 @@ export default defineConfig({
       ],
       favicon: "/favicon.svg",
       logo: {
-        src: "./favicon.svg",
+        src: "./public/favicon.svg",
         alt: "ZEVM",
       },
       social: [

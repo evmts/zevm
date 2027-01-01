@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "astro build",
+    "build": "astro build && node check-links.mjs",
     "dev": "astro dev --host 127.0.0.1",
     "preview": "astro preview --host 127.0.0.1",
     "check": "astro check"
@@ -13,6 +13,8 @@
     "astro": "^7.5.2"
   },
   "devDependencies": {
-    "@astrojs/check": "^0.9.12"
+    "@astrojs/check": "^0.9.12",
+    "@astrojs/markdown-satteri": "0.4.10",
+    "parse5": "8.0.0"
   }
 }
