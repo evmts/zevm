@@ -1,0 +1,181 @@
+// Development accounts and genesis files: src/genesis.zig, src/genesis_alloc.zig.
+import { bytesToBig, hexToBytesOrNull, EMPTY_BYTES, U256_MAX, U64_MAX } from "./bytes.vibe"
+import { type Header, EMPTY_OMMERS_HASH, ZERO_HASH, EMPTY_BLOOM, INITIAL_BASE_FEE } from "./header.vibe"
+import { EMPTY_TRIE_ROOT } from "./trie.vibe"
+import { type WorldState } from "./state.vibe"
+import { LONDON, SHANGHAI, CANCUN, PRAGUE } from "./fork.vibe"
+import { BigNumberText } from "./json.vibe"
+import { bigToBytes } from "./bytes.vibe"
+import { requestsHashOf, BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS, WITHDRAWAL_REQUESTS_ADDRESS, CONSOLIDATION_REQUESTS_ADDRESS } from "./block.vibe"
+import { toBig } from "./platform.ts"
+
+export const DEV_CHAIN_ID = 31337n
+export const DEV_BALANCE = 10000000000000000000000n
+export const DEV_GAS_LIMIT = 30000000n
+export interface DevAccount { readonly address: bigint; readonly key: bigint }
+/** Accounts of "test test test test test test test test test test test junk", m/44'/60'/0'/0/i. Public test keys. */
+export const DEV_ACCOUNTS: readonly DevAccount[] = [
+  { address: 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266n, key: 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80n },
+  { address: 0x70997970c51812dc3a010c7d01b50e0d17dc79c8n, key: 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690dn },
+  { address: 0x3c44cdddb6a900fa2b585dd299e03d12fa4293bcn, key: 0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365an },
+  { address: 0x90f79bf6eb2c4f870365e785982e1f101e93b906n, key: 0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6n },
+  { address: 0x15d34aaf54267db7d7c367839aaf71a00a2c6a65n, key: 0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926an },
+  { address: 0x9965507d1a55bcc2695c58ba16fb37d819b0a4dcn, key: 0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffban },
+  { address: 0x976ea74026e726554db657fa54763abd0c3a0aa9n, key: 0x92db14e403b83dfe3df233f83dfa3a0d7096f21ca9b0d6d6b8d88b2b4ec1564en },
+  { address: 0x14dc79964da2c08b23698b3d3cc7ca32193d9955n, key: 0x4bbbf85ce3377467afe5d46f804f221813b2bb87f24d81f60f1fcdbf7cbf4356n },
+  { address: 0x23618e81e3f5cdf7f54c3d65f7fbc0abf5b21e8fn, key: 0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea67b97n },
+  { address: 0xa0ee7a142d267c1f36714e4a8f75612f20a79720n, key: 0x2a871d0798f97d79848a013d4936a73bf4cc922c825d33c1cf7073dff6d409c6n }
+]
+
+/** Runtime code of the EIP-4788, 2935, 7002 and 7251 contracts: src/system_contracts.zig. */
+export const HISTORY_STORAGE_CODE = "0x3373fffffffffffffffffffffffffffffffffffffffe14604657602036036042575f35600143038111604257611fff81430311604257611fff9006545f5260205ff35b5f5ffd5b5f35611fff60014303065500"
+const SYSTEM_CONTRACT_CODES: readonly (readonly [bigint, string])[] = [
+  [BEACON_ROOTS_ADDRESS, "0x3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b5f" +
+    "5ffd5b62001fff42064281555f359062001fff015500"],
+  [HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE],
+  [WITHDRAWAL_REQUESTS_ADDRESS, "0x3373fffffffffffffffffffffffffffffffffffffffe1460cb5760115f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146101f457600182026001" +
+    "905f5b5f82111560685781019083028483029004916001019190604d565b909390049250505036603814608857366101f457346101f4575f5260205ff35b34106101f45760015460010160" +
+    "0155600354806003026004013381556001015f35815560010160203590553360601b5f5260385f601437604c5fa0600101600355005b6003546002548082038060101160df575060105b5f" +
+    "5b8181146101835782810160030260040181604c02815460601b8152601401816001015481526020019060020154807fffffffffffffffffffffffffffffffff0000000000000000000000" +
+    "0000000000168252906010019060401c908160381c81600701538160301c81600601538160281c81600501538160201c81600401538160181c81600301538160101c81600201538160081c" +
+    "81600101535360010160e1565b910180921461019557906002556101a0565b90505f6002555f6003555b5f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" +
+    "ffffff14156101cd57505f5b6001546002828201116101e25750505f6101e8565b01600290035b5f555f600155604c025ff35b5f5ffd"],
+  [CONSOLIDATION_REQUESTS_ADDRESS, "0x3373fffffffffffffffffffffffffffffffffffffffe1460d35760115f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1461019a57600182026001" +
+    "905f5b5f82111560685781019083028483029004916001019190604d565b9093900492505050366060146088573661019a573461019a575f5260205ff35b341061019a5760015460010160" +
+    "0155600354806004026004013381556001015f358155600101602035815560010160403590553360601b5f5260605f60143760745fa0600101600355005b60035460025480820380600211" +
+    "60e7575060025b5f5b8181146101295782810160040260040181607402815460601b815260140181600101548152602001816002015481526020019060030154905260010160e9565b9101" +
+    "80921461013b5790600255610146565b90505f6002555f6003555b5f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff141561017357505f5b600154" +
+    "6001828201116101885750505f61018e565b01600190035b5f555f6001556074025ff35b5f5ffd"]
+]
+/** State of a development chain: funded accounts and every system contract. */
+/** A forked chain takes the system contracts from the upstream node. */
+export function fundDevelopmentState(state: WorldState, balance: bigint, forked: boolean): void {
+  for (const a of DEV_ACCOUNTS) state.setBalance(a.address, balance)
+  if (!forked) for (const [address, code] of SYSTEM_CONTRACT_CODES) {
+    state.setNonce(address, 1n)
+    state.setCode(address, hexToBytesOrNull(code)!)
+  }
+}
+
+export error GenesisError { reason: string }
+
+export interface GenesisHeader {
+  readonly parentHash: Uint8Array
+  readonly coinbase: bigint | null
+  readonly difficulty: bigint
+  readonly gasLimit: bigint | null
+  readonly timestamp: bigint
+  readonly extraData: Uint8Array
+  readonly mixHash: Uint8Array
+  readonly nonce: bigint
+  readonly baseFee: bigint | null
+  readonly withdrawalsRoot: Uint8Array | null
+  readonly blobGasUsed: bigint | null
+  readonly excessBlobGas: bigint | null
+  readonly parentBeaconRoot: Uint8Array | null
+  readonly requestsHash: Uint8Array | null
+}
+export const BLANK_GENESIS: GenesisHeader = {
+  parentHash: ZERO_HASH, coinbase: null, difficulty: 0n, gasLimit: null, timestamp: 0n, extraData: EMPTY_BYTES, mixHash: ZERO_HASH, nonce: 0n,
+  baseFee: null, withdrawalsRoot: null, blobGasUsed: null, excessBlobGas: null, parentBeaconRoot: null, requestsHash: null
+}
+
+type Fields = Record<string, unknown>
+function isFields(v: unknown): v is Fields { return typeof v === "object" && v !== null && !Array.isArray(v) }
+
+effect function genesisQuantity(v: unknown, max: bigint): bigint!GenesisError {
+  let n: bigint | null = null
+  if (typeof v === "bigint") n = v < 0n ? null : v
+  else if (v instanceof BigNumberText && !v.text.startsWith("-")) n = toBig(v.text)
+  else if (typeof v === "string") {
+    if (v === "" || v === "0x" || v === "0X") n = 0n
+    else if (/^0[xX][0-9a-fA-F]+$/.test(v) || /^[0-9]+$/.test(v)) n = toBig(v.replace("0X", "0x"))
+  }
+  if (n === null || n > max) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+  return n
+}
+effect function genesisBytes(v: unknown, size: number): Uint8Array!GenesisError {
+  const b = typeof v === "string" ? hexToBytesOrNull(/^0[xX]/.test(v) ? "0x" + v.slice(2) : size === 32 ? "0x" + v : v) : null
+  if (b === null || (size > 0 && b.length !== size)) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+  return b
+}
+effect function genesisAddress(v: unknown): bigint!GenesisError {
+  if (typeof v !== "string") throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+  const b = try genesisBytes(/^0[xX]/.test(v) ? v : "0x" + v, 20)
+  return bytesToBig(b)
+}
+effect function optionalQuantity(v: unknown, max: bigint): (bigint | null)!GenesisError {
+  if (v === undefined || v === null) return null
+  return try genesisQuantity(v, max)
+}
+effect function optionalHash(v: unknown): (Uint8Array | null)!GenesisError {
+  if (v === undefined || v === null) return null
+  return try genesisBytes(v, 32)
+}
+
+/** Reads the header fields and applies `alloc` to an empty state. */
+export effect function loadGenesis(state: WorldState, root: unknown): { header: GenesisHeader, depositContract: bigint | null }!GenesisError {
+  if (!isFields(root) || !isFields(root.alloc)) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+  const parentHash = root.parentHash === undefined ? ZERO_HASH : try genesisBytes(root.parentHash, 32)
+  const miner = root.coinbase === undefined ? root.beneficiary : root.coinbase
+  const coinbase = miner === undefined ? null : try genesisAddress(miner)
+  const difficulty = root.difficulty === undefined ? 0n : try genesisQuantity(root.difficulty, U256_MAX)
+  const gasLimit = root.gasLimit === undefined ? null : try genesisQuantity(root.gasLimit, U64_MAX)
+  const timestamp = root.timestamp === undefined ? 0n : try genesisQuantity(root.timestamp, U64_MAX)
+  const extraData = root.extraData === undefined ? EMPTY_BYTES : try genesisBytes(root.extraData, 0)
+  const mix = root.mixHash === undefined ? root.mixhash : root.mixHash
+  const mixHash = mix === undefined ? ZERO_HASH : try genesisBytes(mix, 32)
+  const nonce = root.nonce === undefined ? 0n : try genesisQuantity(root.nonce, U64_MAX)
+  const baseFee = try optionalQuantity(root.baseFeePerGas, U256_MAX)
+  const withdrawalsRoot = try optionalHash(root.withdrawalsRoot)
+  const blobGasUsed = try optionalQuantity(root.blobGasUsed, U64_MAX)
+  const excessBlobGas = try optionalQuantity(root.excessBlobGas, U64_MAX)
+  const parentBeaconRoot = try optionalHash(root.parentBeaconBlockRoot)
+  const requestsHash = try optionalHash(root.requestsHash)
+  const config = root.config
+  if (config !== undefined && config !== null && !isFields(config)) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+  let deposit: unknown = isFields(config) ? config.depositContractAddress : undefined
+  if (deposit === undefined || deposit === null) deposit = root.depositContractAddress
+  const depositContract = deposit === undefined || deposit === null ? null : try genesisAddress(deposit)
+  for (const key of Object.keys(root.alloc)) {
+    if (key.startsWith("//")) continue
+    const address = try genesisAddress(key)
+    const account = root.alloc[key]
+    if (!isFields(account)) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+    for (const k of Object.keys(account)) {
+      if (!["balance", "wei", "nonce", "code", "storage", "privateKey", "secretKey", "comment"].includes(k)) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+    }
+    if (account.balance !== undefined && account.wei !== undefined) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+    const amount = account.balance === undefined ? account.wei : account.balance
+    const balance = amount === undefined ? 0n : try genesisQuantity(amount, U256_MAX)
+    const count = account.nonce === undefined ? 0n : try genesisQuantity(account.nonce, U64_MAX)
+    state.setBalance(address, balance)
+    if (count !== 0n) state.setNonce(address, count)
+    if (account.code !== undefined) {
+      const code = try genesisBytes(account.code, 0)
+      state.setCode(address, code)
+    }
+    if (account.storage !== undefined) {
+      if (!isFields(account.storage)) throw new GenesisError({ reason: "InvalidGenesisAlloc" })
+      for (const slotText of Object.keys(account.storage)) {
+        const slot = try genesisQuantity(slotText, U256_MAX)
+        const word = try genesisQuantity(account.storage[slotText], U256_MAX)
+        state.setStorage(address, slot, word)
+      }
+    }
+  }
+  return { header: { parentHash, coinbase, difficulty, gasLimit, timestamp, extraData, mixHash, nonce, baseFee, withdrawalsRoot, blobGasUsed, excessBlobGas, parentBeaconRoot, requestsHash }, depositContract }
+}
+
+/** Genesis block header with the defaults of `initBlockchainWithGenesis`. */
+export function genesisBlockHeader(g: GenesisHeader, stateRoot: Uint8Array, coinbase: bigint, gasLimit: bigint, hf: number): Header {
+  return {
+    parentHash: g.parentHash, ommersHash: EMPTY_OMMERS_HASH, coinbase: g.coinbase === null ? coinbase : g.coinbase, stateRoot, transactionsRoot: EMPTY_TRIE_ROOT,
+    receiptsRoot: EMPTY_TRIE_ROOT, bloom: EMPTY_BLOOM, difficulty: g.difficulty, number: 0n, gasLimit, gasUsed: 0n, timestamp: g.timestamp, extraData: g.extraData,
+    mixHash: g.mixHash, nonce: bigToBytes(g.nonce, 8), baseFee: g.baseFee !== null ? g.baseFee : hf >= LONDON ? INITIAL_BASE_FEE : null,
+    withdrawalsRoot: g.withdrawalsRoot !== null ? g.withdrawalsRoot : hf >= SHANGHAI ? EMPTY_TRIE_ROOT : null,
+    blobGasUsed: g.blobGasUsed !== null ? g.blobGasUsed : hf >= CANCUN ? 0n : null, excessBlobGas: g.excessBlobGas !== null ? g.excessBlobGas : hf >= CANCUN ? 0n : null,
+    parentBeaconRoot: g.parentBeaconRoot !== null ? g.parentBeaconRoot : hf >= CANCUN ? ZERO_HASH : null,
+    requestsHash: g.requestsHash !== null ? g.requestsHash : hf >= PRAGUE ? requestsHashOf([]) : null
+  }
+}

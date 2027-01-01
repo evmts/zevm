@@ -1,0 +1,535 @@
+// Engine API and block building: the engine section of src/rpc/dispatch_wiring.zig
+// and `importEnginePayloadBlock`, `setEngineCanonicalHead` in src/node/runtime.zig.
+import { type DevNode, type PayloadAttributes, type Workspace } from "./node.vibe"
+import { type StoredBlock } from "./chain.vibe"
+import { type Block, type ExecutedBlock, type Withdrawal, MAX_RLP_BLOCK_SIZE, encodeBlock, executeBlock, requestsHashOf, transactionsRoot, withdrawalsRoot } from "./block.vibe"
+import { type Header, EMPTY_BLOOM, EMPTY_OMMERS_HASH, ZERO_HASH, ZERO_NONCE, expectedBaseFee, headerHash, validateHeader } from "./header.vibe"
+import { type SignedTransaction, type Transaction, BLANK_TRANSACTION, TX_BLOB, decodeSigned } from "./transaction.vibe"
+import { type PoolEntry, type BlobSidecar } from "./txpool.vibe"
+import { CELLS_PER_BLOB, unwrapBlobEnvelope, versionedHashOf } from "./submit.vibe"
+import { blobBaseFeeAt, blobConfigFor, calcExcessBlobGas } from "./blob_fee.vibe"
+import { CANCUN, LONDON, OSAKA, PRAGUE, SHANGHAI } from "./fork.vibe"
+import { CLIENT_VERSION } from "./version.vibe"
+import { rlpDecode } from "./rlp.vibe"
+import { EMPTY_BYTES, addressHex, bigToBytes, bytesEqual, bytesToBig, bytesToHex, bytesToHexRaw, hash32, hexToBytesOrNull, quantity } from "./bytes.vibe"
+import { type Fields, type JsonObject, RpcError, asAddress, asData, asHash, asList, asObject, asU256, asU64, isObject, paramItems, rpcFailure } from "./rpc_values.vibe"
+import { toBig } from "./platform.ts"
+
+const MAX_BODIES = 1024
+const MAX_BACKFILL = 8192n
+const MAX_JOBS = 32
+const MAX_INVALID = 256
+const ENGINE_METHODS: readonly string[] = [
+  "engine_exchangeCapabilities", "engine_exchangeTransitionConfigurationV1", "engine_getClientVersionV1", "engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3",
+  "engine_forkchoiceUpdatedV4", "engine_newPayloadV1", "engine_newPayloadV2", "engine_newPayloadV3", "engine_newPayloadV4", "engine_newPayloadV5", "engine_getPayloadV1", "engine_getPayloadV2",
+  "engine_getPayloadV3", "engine_getPayloadV4", "engine_getPayloadV5", "engine_getPayloadV6", "engine_getPayloadBodiesByHashV1", "engine_getPayloadBodiesByHashV2",
+  "engine_getPayloadBodiesByRangeV1", "engine_getPayloadBodiesByRangeV2", "engine_getBlobsV1", "engine_getBlobsV2", "engine_getBlobsV3"
+]
+
+// ---- parameters ----
+effect function hashBytes(v: unknown): Uint8Array!RpcError {
+  const h = try asHash(v)
+  return hexToBytesOrNull("0x" + h)!
+}
+effect function hashList(v: unknown): string[]!RpcError {
+  const items = try asList(v)
+  const out: string[] = []
+  for (const x of items) { const h = try asHash(x); out.push(h) }
+  return out
+}
+effect function parseWithdrawals(v: unknown): Withdrawal[]!RpcError {
+  const items = try asList(v)
+  const out: Withdrawal[] = []
+  for (const x of items) {
+    const o = try asObject(x)
+    const index = try asU64(o.index)
+    const validator = try asU64(o.validatorIndex)
+    const address = try asAddress(o.address)
+    const amount = try asU64(o.amount)
+    out.push({ index, validator, address, amount })
+  }
+  return out
+}
+/** `parseExecutionRequestsHash`: strictly ascending types 0 to 2, none empty. */
+effect function parseRequestsHash(v: unknown): Uint8Array!RpcError {
+  const items = try asList(v)
+  const requests: Uint8Array[] = []
+  let last = -1
+  for (const x of items) {
+    const r = try asData(x)
+    if (r.length < 2 || r[0]! <= last || r[0]! > 2) throw rpcFailure("InvalidParams")
+    last = r[0]!
+    requests.push(r)
+  }
+  return requestsHashOf(requests)
+}
+/** Raw transactions. One that does not decode is kept: the block hash is checked first. */
+interface PayloadTransactions { readonly signed: readonly SignedTransaction[]; readonly fault: string; readonly faultyBlob: boolean }
+effect function parseTransactions(v: unknown): PayloadTransactions!RpcError {
+  const items = try asList(v)
+  const signed: SignedTransaction[] = []
+  let fault = ""
+  let faultyBlob = false
+  for (const x of items) {
+    const raw = try asData(x)
+    if (raw.length === 0) throw rpcFailure("InvalidParams")
+    if (raw[0] === TX_BLOB) {
+      const body = rlpDecode(raw.subarray(1)) catch (_e) => null
+      if (body === null || body instanceof Uint8Array || (body[0] !== undefined && !(body[0] instanceof Uint8Array))) throw rpcFailure("InvalidParams")
+    }
+    let reason = ""
+    const s = decodeSigned(raw, true) catch (e) => { reason = e.reason; return null }
+    if (s === null && fault === "") fault = reason
+    if (s === null && raw[0] === TX_BLOB) faultyBlob = true
+    const blank: Transaction = BLANK_TRANSACTION
+    signed.push(s === null ? { tx: blank, raw, hash: EMPTY_BYTES, sender: 0n } : s)
+  }
+  return { signed, fault, faultyBlob }
+}
+interface Payload { readonly block: Block; readonly hash: Uint8Array; readonly fault: string; readonly faultyBlob: boolean; readonly blobHashes: readonly string[] | null }
+effect function parsePayload(version: number, params: unknown): Payload!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== (version < 3 ? 1 : version === 3 ? 3 : 4)) throw rpcFailure("InvalidParams")
+  const p = try asObject(items[0])
+  let blobHashes: string[] | null = null
+  if (version >= 3) {
+    blobHashes = try hashList(items[1])
+    if (blobHashes.length > 1024) throw rpcFailure("InvalidParams")
+  }
+  const parentHash = try hashBytes(p.parentHash)
+  const coinbase = try asAddress(p.feeRecipient)
+  const stateRoot = try hashBytes(p.stateRoot)
+  const receiptsRoot = try hashBytes(p.receiptsRoot)
+  const bloom = try asData(p.logsBloom)
+  const mixHash = try hashBytes(p.prevRandao)
+  const number = try asU64(p.blockNumber)
+  const gasLimit = try asU64(p.gasLimit)
+  const gasUsed = try asU64(p.gasUsed)
+  const timestamp = try asU64(p.timestamp)
+  const extraData = try asData(p.extraData)
+  if (bloom.length !== 256 || extraData.length > 32) throw rpcFailure("InvalidParams")
+  const baseFee = try asU256(p.baseFeePerGas)
+  const hash = try hashBytes(p.blockHash)
+  const txs = try parseTransactions(p.transactions)
+  let withdrawals: Withdrawal[] | null = null
+  if (p.withdrawals !== undefined && p.withdrawals !== null) withdrawals = try parseWithdrawals(p.withdrawals)
+  else if (p.withdrawals === undefined && version > 2) throw rpcFailure("InvalidParams")
+  let parentBeaconRoot: Uint8Array | null = null
+  let requestsHash: Uint8Array | null = null
+  let blobGasUsed: bigint | null = null
+  let excessBlobGas: bigint | null = null
+  if (version >= 3) {
+    parentBeaconRoot = try hashBytes(items[2])
+    blobGasUsed = try asU64(p.blobGasUsed)
+    excessBlobGas = try asU64(p.excessBlobGas)
+  }
+  if (version >= 4) {
+    requestsHash = try parseRequestsHash(items[3])
+    if (p.blockAccessList !== undefined && p.blockAccessList !== null) try asList(p.blockAccessList)
+  }
+  const header: Header = {
+    parentHash, ommersHash: EMPTY_OMMERS_HASH, coinbase, stateRoot, transactionsRoot: transactionsRoot(txs.signed), receiptsRoot, bloom, difficulty: 0n, number, gasLimit, gasUsed, timestamp, extraData, mixHash,
+    nonce: ZERO_NONCE, baseFee, withdrawalsRoot: withdrawals === null ? null : withdrawalsRoot(withdrawals), blobGasUsed, excessBlobGas, parentBeaconRoot, requestsHash
+  }
+  const body: Block = { header, transactions: txs.signed, ommers: [], withdrawals, size: 0 }
+  return { block: { ...body, size: encodeBlock(body).length }, hash, fault: txs.fault, faultyBlob: txs.faultyBlob, blobHashes }
+}
+
+// ---- payload status ----
+function statusObject(status: string, latest: string | null, fault: string | null): JsonObject { return new Map<string, unknown>([["status", status], ["latestValidHash", latest === null ? null : "0x" + latest], ["validationError", fault]]) }
+
+/** `validateEngineNewPayloadForFork`. */
+effect function checkPayloadFork(version: number, h: Header, hf: number): void!RpcError {
+  if ((version < 3 && hf >= CANCUN) || (version === 3 && (hf < CANCUN || hf >= PRAGUE)) || (version >= 4 && hf < PRAGUE)) throw rpcFailure("UnsupportedFork")
+  if (version < 2 && hf >= SHANGHAI) throw rpcFailure("InvalidPayloadAttributes")
+  if ((h.withdrawalsRoot !== null) !== (hf >= SHANGHAI)) throw rpcFailure("InvalidParams")
+}
+function blobHashesMatch(txs: readonly SignedTransaction[], expected: readonly string[]): boolean {
+  const have: string[] = []
+  for (const t of txs) for (const h of t.tx.blobHashes) have.push(hash32(h).slice(2))
+  return have.length === expected.length && have.every((h, i) => h === expected[i]!.toLowerCase())
+}
+
+/** The checks of `validateBlock` after execution, in its order; "" when the block is valid. */
+effect function commitmentFault(n: DevNode, block: Block, parent: Header, hf: number, done: ExecutedBlock): string {
+  const h = block.header
+  const blobs = blobConfigFor(n.chain.config, hf, h.timestamp)
+  const header = validateHeader(h, parent, hf, false, blobs) catch (e) => e.reason
+  const late = header === "InvalidBlobGasUsed" || header === "InvalidExcessBlobGas"
+  if (typeof header === "string" && !late) return header
+  if (!bytesEqual(done.receiptsRoot, h.receiptsRoot)) return "InvalidReceiptsRoot"
+  if (!bytesEqual(done.bloom, h.bloom)) return "InvalidLogsBloom"
+  if (done.gasUsed !== h.gasUsed) return "InvalidGasUsed"
+  if (!bytesEqual(done.stateRoot, h.stateRoot)) return "InvalidStateRoot"
+  if (h.blobGasUsed !== null && h.blobGasUsed !== done.blobGasUsed) return "InvalidBlobGasUsed"
+  if (typeof header === "string") return header
+  return done.requestsHash !== null && (h.requestsHash === null || !bytesEqual(done.requestsHash, h.requestsHash)) ? "InvalidRequestsHash" : ""
+}
+/** Executes a payload on its parent and keeps the block when it is valid. Returns "" or what is wrong. */
+effect function executePayload(n: DevNode, p: Payload, id: string, parent: StoredBlock): string {
+  const h = p.block.header
+  const c = n.chain
+  const hf = n.forkAtBlock(h.number, h.timestamp)
+  if (hf >= OSAKA && p.block.size > MAX_RLP_BLOCK_SIZE) return "BlockRlpSizeExceeded"
+  if (p.fault !== "") return p.fault
+  const w = n.openWorkspace(parent.id)
+  const env = { state: w.state, trie: w.trie, evm: c.evm, config: c.config, chainId: n.chainId, hf, blobs: blobConfigFor(c.config, hf, h.timestamp), skipInvalid: false, requireSystemContracts: c.requireSystemContracts }
+  const begin = w.state.snapshot()
+  const done = executeBlock(env, h, p.block.transactions, [], p.block.withdrawals) catch (e) => e.reason
+  let fault = ""
+  if (typeof done === "string") fault = done === "InvalidIncludedTransaction" ? "InvalidTransactionChainId" : done
+  else {
+    fault = try commitmentFault(n, p.block, parent.block.header, hf, done)
+    if (fault === "") {
+      n.engine.diffs.set(id, w.state.diffSince(begin))
+      c.blocks.set(id, { block: p.block, hash: p.hash, id, parent: parent.id, totalDifficulty: parent.totalDifficulty, receipts: done.receipts })
+    }
+  }
+  n.closeWorkspace(w)
+  return fault
+}
+function rememberInvalid(n: DevNode, id: string, latestValid: string | null, fault: string): JsonObject {
+  const known = n.engine.invalid
+  if (!known.has(id) && known.size >= MAX_INVALID) for (const k of known.keys()) { known.delete(k); break }
+  known.set(id, { latestValid, fault })
+  return statusObject("INVALID", latestValid, fault)
+}
+effect function newPayload(n: DevNode, version: number, params: unknown): JsonObject!RpcError {
+  const p = try parsePayload(version, params)
+  const h = p.block.header
+  try checkPayloadFork(version, h, n.forkAtBlock(h.number, h.timestamp))
+  if (p.faultyBlob) return statusObject("INVALID", null, "invalid transaction encoding")
+  if (p.blobHashes !== null && !blobHashesMatch(p.block.transactions, p.blobHashes)) return statusObject("INVALID", null, "blob versioned hashes mismatch")
+  if (!bytesEqual(headerHash(h), p.hash)) return statusObject("INVALID", null, "blockHash does not match payload header")
+  const id = bytesToHexRaw(p.hash)
+  const bad = n.engine.invalid.get(id)
+  if (bad !== undefined) return statusObject("INVALID", bad.latestValid, bad.fault)
+  if (n.chain.blocks.has(id)) return statusObject("VALID", id, null)
+  const parentId = bytesToHexRaw(h.parentHash)
+  const parent = n.chain.blocks.get(parentId)
+  if (parent === undefined) {
+    const badParent = n.engine.invalid.get(parentId)
+    if (badParent === undefined && h.number > n.head().number + MAX_BACKFILL) n.awaitsTarget = true
+    return badParent === undefined ? statusObject("SYNCING", null, null) : rememberInvalid(n, id, badParent.latestValid, badParent.fault)
+  }
+  const fault = try executePayload(n, p, id, parent)
+  return fault === "" ? statusObject("VALID", id, null) : rememberInvalid(n, id, parentId, fault)
+}
+
+// ---- fork choice ----
+interface Forkchoice { readonly head: string; readonly safe: string | null; readonly finalized: string | null; readonly attributes: PayloadAttributes | null }
+const ZERO_ID = "0000000000000000000000000000000000000000000000000000000000000000"
+effect function parseAttributes(version: number, v: unknown): PayloadAttributes!RpcError {
+  const o = try asObject(v)
+  let parentBeaconRoot: Uint8Array | null = null
+  if (version >= 3 && o.parentBeaconBlockRoot !== undefined && o.parentBeaconBlockRoot !== null) parentBeaconRoot = try hashBytes(o.parentBeaconBlockRoot)
+  const timestamp = try asU64(o.timestamp)
+  const prevRandao = try hashBytes(o.prevRandao)
+  const feeRecipient = try asAddress(o.suggestedFeeRecipient)
+  let withdrawals: Withdrawal[] | null = null
+  if (o.withdrawals !== undefined && o.withdrawals !== null) withdrawals = try parseWithdrawals(o.withdrawals)
+  return { timestamp, prevRandao: bytesToBig(prevRandao), feeRecipient, withdrawals, parentBeaconRoot }
+}
+effect function parseForkchoice(version: number, params: unknown): Forkchoice!RpcError {
+  const items = try paramItems(params)
+  if (items.length < 1 || items.length > (version >= 4 ? 3 : 2)) throw rpcFailure("InvalidParams")
+  const o = try asObject(items[0])
+  if (items.length === 3 && items[2] !== null) try asData(items[2])
+  const head = try asHash(o.headBlockHash)
+  const safe = try asHash(o.safeBlockHash)
+  const finalized = try asHash(o.finalizedBlockHash)
+  let attributes: PayloadAttributes | null = null
+  if (items.length >= 2 && items[1] !== null) attributes = try parseAttributes(version, items[1])
+  const lower = (h: string): string | null => h === ZERO_ID ? null : h.toLowerCase()
+  return { head: head.toLowerCase(), safe: lower(safe), finalized: lower(finalized), attributes }
+}
+/** `validateEnginePayloadAttributesForFork`. */
+effect function checkAttributes(a: PayloadAttributes, version: number, hf: number): void!RpcError {
+  if ((version < 3) !== (hf < CANCUN)) throw rpcFailure("UnsupportedFork")
+  if (hf >= CANCUN && a.parentBeaconRoot === null) throw rpcFailure("InvalidPayloadAttributes")
+  if ((hf >= SHANGHAI && version < 2) || (hf >= SHANGHAI) !== (a.withdrawals !== null)) throw rpcFailure("InvalidPayloadAttributes")
+}
+function forkchoiceResult(status: JsonObject, payloadId: bigint | null): JsonObject { return new Map<string, unknown>([["payloadStatus", status], ["payloadId", payloadId === null ? null : bytesToHex(bigToBytes(payloadId, 8))]]) }
+
+/** Safe never falls behind finalized, and finalized never moves back. */
+function setFinality(n: DevNode, safe: string | null, finalized: string | null): void {
+  const s = n.settings
+  const numberOf = (id: string): bigint | null => { const b = n.chain.blocks.get(id); return b === undefined ? null : b.block.header.number }
+  let next = finalized === null ? s.finalizedId : finalized
+  if (s.finalizedId !== null && next !== null && next !== s.finalizedId) {
+    const now = numberOf(s.finalizedId)
+    const to = numberOf(next)
+    if (now !== null && (to === null || to <= now)) next = s.finalizedId
+  }
+  s.finalizedId = next
+  s.safeId = safe !== null && next !== null && !n.isAncestor(next, safe) ? next : safe
+}
+/** Fees and limits that follow the head block. */
+effect function followHead(n: DevNode): void {
+  const h = n.head()
+  const s = n.settings
+  if (!s.gasLimitFixed && h.gasLimit > 0n) s.gasLimit = h.gasLimit
+  if (h.baseFee !== null) {
+    const own = h.baseFee
+    s.baseFee = n.forkAtBlock(h.number + 1n, h.timestamp + 1n) >= LONDON ? expectedBaseFee(h) catch (_e) => own : own
+  }
+  if (h.excessBlobGas !== null) s.blobBaseFee = blobBaseFeeAt(n.chain.config, h.number, h.timestamp, h.excessBlobGas)
+}
+effect function forkchoiceUpdated(n: DevNode, version: number, params: unknown): JsonObject!RpcError {
+  const f = try parseForkchoice(version, params)
+  const bad = n.engine.invalid.get(f.head)
+  if (bad !== undefined) return forkchoiceResult(statusObject("INVALID", bad.latestValid, bad.fault), null)
+  const head = n.chain.blocks.get(f.head)
+  if (head === undefined) {
+    n.awaitsTarget = true
+    return forkchoiceResult(statusObject("SYNCING", null, null), null)
+  }
+  const stored = n.settings.finalizedId
+  if (stored !== null && !n.isAncestor(stored, f.head)) throw rpcFailure("InvalidForkchoiceState")
+  if (f.safe !== null && !n.isAncestor(f.safe, f.head)) throw rpcFailure("InvalidForkchoiceState")
+  if (f.finalized !== null && (!n.isAncestor(f.finalized, f.head) || (f.safe !== null && !n.isAncestor(f.finalized, f.safe)))) throw rpcFailure("InvalidForkchoiceState")
+  n.setCanonicalHead(head)
+  try followHead(n)
+  setFinality(n, f.safe, f.finalized)
+  let id: bigint | null = null
+  const a = f.attributes
+  if (a !== null) {
+    const h = head.block.header
+    if (a.timestamp <= h.timestamp) throw rpcFailure("InvalidPayloadAttributes")
+    try checkAttributes(a, version, n.forkAtBlock(h.number + 1n, a.timestamp))
+    const jobs = n.engine.jobs
+    if (jobs.size >= MAX_JOBS) for (const k of jobs.keys()) { jobs.delete(k); break }
+    id = n.engine.nextJob
+    n.engine.nextJob += 1n
+    jobs.set(id, { parent: f.head, attributes: a })
+  }
+  return forkchoiceResult(statusObject("VALID", f.head, null), id)
+}
+
+// ---- building ----
+interface BuiltBlock { readonly header: Header; readonly hash: Uint8Array; readonly done: ExecutedBlock; readonly transactions: readonly SignedTransaction[]; readonly value: bigint }
+/** `childTestingBlockGasLimit`: as close to `wanted` as one block may move. */
+function childGasLimit(parent: bigint, wanted: bigint): bigint {
+  const step = parent / 1024n > 0n ? parent / 1024n - 1n : 0n
+  if (wanted > parent) return parent + step < wanted ? parent + step : wanted
+  return parent - step > wanted ? parent - step : wanted
+}
+/** Base fee of a child of `p`; 0 before London. */
+effect function childBaseFee(p: Header, hf: number): bigint!RpcError {
+  if (hf < LONDON) return 0n
+  return expectedBaseFee(p) catch effect (_e) => { throw rpcFailure("BuildBlockFailed") }
+}
+effect function buildOn(n: DevNode, parent: StoredBlock, a: PayloadAttributes, extraData: Uint8Array, txs: readonly SignedTransaction[], skipInvalid: boolean, required: boolean): BuiltBlock!RpcError {
+  const p = parent.block.header
+  const c = n.chain
+  const number = p.number + 1n
+  const hf = n.forkAtBlock(number, a.timestamp)
+  const blobs = blobConfigFor(c.config, hf, a.timestamp)
+  const counted = n.forkAtBlock(p.number, p.timestamp) >= CANCUN
+  const excess = hf < CANCUN ? null : calcExcessBlobGas(hf, blobs, counted && p.excessBlobGas !== null ? p.excessBlobGas : 0n, counted && p.blobGasUsed !== null ? p.blobGasUsed : 0n, p.baseFee === null ? 0n : p.baseFee)
+  const baseFee = try childBaseFee(p, hf)
+  const withdrawals = hf >= SHANGHAI ? a.withdrawals === null ? [] : a.withdrawals : null
+  const draft: Header = {
+    parentHash: parent.hash, ommersHash: EMPTY_OMMERS_HASH, coinbase: a.feeRecipient, stateRoot: ZERO_HASH, transactionsRoot: ZERO_HASH, receiptsRoot: ZERO_HASH, bloom: EMPTY_BLOOM, difficulty: 0n, number,
+    gasLimit: childGasLimit(p.gasLimit, n.settings.gasLimit), gasUsed: 0n, timestamp: a.timestamp, extraData, mixHash: bigToBytes(a.prevRandao, 32), nonce: ZERO_NONCE, baseFee: hf >= LONDON ? baseFee : null,
+    withdrawalsRoot: withdrawals === null ? null : withdrawalsRoot(withdrawals), blobGasUsed: hf >= CANCUN ? 0n : null, excessBlobGas: excess,
+    parentBeaconRoot: hf < CANCUN ? null : a.parentBeaconRoot === null ? ZERO_HASH : a.parentBeaconRoot, requestsHash: null
+  }
+  const w: Workspace = n.openWorkspace(parent.id)
+  const env = { state: w.state, trie: w.trie, evm: c.evm, config: c.config, chainId: n.chainId, hf, blobs, skipInvalid, requireSystemContracts: required }
+  const done = executeBlock(env, draft, txs, [], withdrawals) catch (_e) => null
+  n.closeWorkspace(w)
+  if (done === null) throw rpcFailure("BuildBlockFailed")
+  const transactions = done.included.map((i) => txs[i]!)
+  const header: Header = {
+    ...draft, stateRoot: done.stateRoot, transactionsRoot: transactionsRoot(transactions), receiptsRoot: done.receiptsRoot, bloom: done.bloom, gasUsed: done.gasUsed, blobGasUsed: hf >= CANCUN ? done.blobGasUsed : null,
+    requestsHash: done.requestsHash
+  }
+  let value = 0n
+  for (const r of done.receipts) if (r.effectiveGasPrice > baseFee) value += (r.effectiveGasPrice - baseFee) * r.gasUsed
+  return { header, hash: headerHash(header), done, transactions, value }
+}
+function withdrawalsView(ws: readonly Withdrawal[]): JsonObject[] {
+  return ws.map((w) => new Map<string, unknown>([["index", quantity(w.index)], ["validatorIndex", quantity(w.validator)], ["address", addressHex(w.address)], ["amount", quantity(w.amount)]]))
+}
+function payloadView(b: BuiltBlock, withdrawals: readonly Withdrawal[] | null, version: number): JsonObject {
+  const h = b.header
+  const o: JsonObject = new Map<string, unknown>([
+    ["parentHash", bytesToHex(h.parentHash)], ["feeRecipient", addressHex(h.coinbase)], ["stateRoot", bytesToHex(h.stateRoot)], ["receiptsRoot", bytesToHex(h.receiptsRoot)], ["logsBloom", bytesToHex(h.bloom)],
+    ["prevRandao", bytesToHex(h.mixHash)], ["blockNumber", quantity(h.number)], ["gasLimit", quantity(h.gasLimit)], ["gasUsed", quantity(h.gasUsed)], ["timestamp", quantity(h.timestamp)],
+    ["extraData", bytesToHex(h.extraData)], ["baseFeePerGas", quantity(h.baseFee === null ? 0n : h.baseFee)], ["blockHash", bytesToHex(b.hash)], ["transactions", b.transactions.map((t) => bytesToHex(t.raw))]
+  ])
+  if (version >= 2) o.set("withdrawals", withdrawals === null ? null : withdrawalsView(withdrawals))
+  if (version >= 3) {
+    o.set("blobGasUsed", quantity(h.blobGasUsed === null ? 0n : h.blobGasUsed))
+    o.set("excessBlobGas", quantity(h.excessBlobGas === null ? 0n : h.excessBlobGas))
+  }
+  if (version >= 6) o.set("blockAccessList", [])
+  return o
+}
+function bundleView(sidecars: readonly BlobSidecar[]): JsonObject {
+  const proofs: string[] = []
+  for (const s of sidecars) for (const p of s.proofs) proofs.push(bytesToHex(p))
+  return new Map<string, unknown>([["commitments", sidecars.map((s) => bytesToHex(s.commitment))], ["proofs", proofs], ["blobs", sidecars.map((s) => bytesToHex(s.blob))]])
+}
+function holdsCells(s: BlobSidecar): boolean { return s.proofs.length === CELLS_PER_BLOB }
+
+effect function getPayload(n: DevNode, version: number, params: unknown): JsonObject!RpcError {
+  const items = try paramItems(params)
+  const id = items[0]
+  if (items.length !== 1 || typeof id !== "string" || !/^0x[0-9a-fA-F]{16}$/.test(id)) throw rpcFailure("InvalidParams")
+  const job = n.engine.jobs.get(toBig(id))
+  const parent = job === undefined ? undefined : n.chain.blocks.get(job.parent)
+  if (job === undefined || parent === undefined) throw rpcFailure("UnknownPayload")
+  const a = job.attributes
+  const hf = n.forkAtBlock(parent.block.header.number + 1n, a.timestamp)
+  const fits = version === 1 ? hf < SHANGHAI : version === 2 ? hf < CANCUN : version === 3 ? hf >= CANCUN && hf < PRAGUE : version === 4 ? hf >= PRAGUE && hf < OSAKA : version === 5 && hf >= OSAKA
+  if (!fits) throw rpcFailure("UnsupportedFork")
+  const baseFee = try childBaseFee(parent.block.header, hf)
+  const ready: PoolEntry[] = n.pool.ready(baseFee).filter((e) => e.signed.tx.type !== TX_BLOB || (e.sidecars.length > 0 && holdsCells(e.sidecars[0]!) === (hf >= OSAKA)))
+  const b = try buildOn(n, parent, a, EMPTY_BYTES, ready.map((e) => e.signed), true, n.options.genesis !== null)
+  const payload = payloadView(b, hf >= SHANGHAI ? a.withdrawals === null ? [] : a.withdrawals : null, version)
+  if (version === 1) return payload
+  const o: JsonObject = new Map<string, unknown>([["executionPayload", payload], ["blockValue", quantity(b.value)]])
+  if (version >= 3) {
+    const sidecars: BlobSidecar[] = []
+    for (const i of b.done.included) for (const s of ready[i]!.sidecars) sidecars.push(s)
+    o.set("blobsBundle", bundleView(sidecars))
+    o.set("shouldOverrideBuilder", false)
+  }
+  if (version >= 4) o.set("executionRequests", b.done.requests.map((r) => bytesToHex(r)))
+  return o
+}
+
+/** `testing_buildBlockV1`: a block on any known parent, from the given transactions or, for null, the pool. */
+export effect function testingBuildBlock(n: DevNode, params: unknown): JsonObject!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== 4) throw rpcFailure("InvalidParams")
+  const parentId = try asHash(items[0])
+  const parent = n.chain.blocks.get(parentId.toLowerCase())
+  if (parent === undefined) throw rpcFailure("BuildBlockFailed")
+  const o = try asObject(items[1])
+  const extraData = try asData(items[3])
+  if (extraData.length > 32 || !isObject(o)) throw rpcFailure("InvalidParams")
+  const parentBeaconRoot = try hashBytes(o.parentBeaconBlockRoot)
+  const prevRandao = try hashBytes(o.prevRandao)
+  const feeRecipient = try asAddress(o.suggestedFeeRecipient)
+  const timestamp = try asU64(o.timestamp)
+  const withdrawals = try parseWithdrawals(o.withdrawals)
+  const p = parent.block.header
+  const hf = n.forkAtBlock(p.number + 1n, timestamp)
+  const txs: SignedTransaction[] = []
+  const fromPool = items[2] === null
+  if (fromPool) {
+    const baseFee = try childBaseFee(p, hf)
+    for (const e of n.pool.ready(baseFee)) txs.push(e.signed)
+  } else {
+    const list = try asList(items[2])
+    for (const x of list) {
+      const raw = try asData(x)
+      if (raw.length === 0) throw rpcFailure("InvalidParams")
+      const envelope = unwrapBlobEnvelope(raw) catch effect (_e) => { throw rpcFailure("BuildBlockFailed") }
+      const signed = decodeSigned(envelope, true) catch effect (_e) => { throw rpcFailure("BuildBlockFailed") }
+      txs.push(signed)
+    }
+  }
+  // `WithdrawalsBeforeShanghai`: this method always has a withdrawal list.
+  if (hf < SHANGHAI) throw rpcFailure("BuildBlockFailed")
+  const b = try buildOn(n, parent, { timestamp, prevRandao: bytesToBig(prevRandao), feeRecipient, withdrawals, parentBeaconRoot }, extraData, txs, fromPool, false)
+  return new Map<string, unknown>([
+    ["executionPayload", payloadView(b, withdrawals, 3)], ["blockValue", quantity(b.value)], ["blobsBundle", bundleView([])], ["executionRequests", b.done.requests.map((r) => bytesToHex(r))], ["shouldOverrideBuilder", false]
+  ])
+}
+
+// ---- bodies and blobs ----
+function bodyView(b: StoredBlock, accessList: boolean): JsonObject {
+  const o: JsonObject = new Map<string, unknown>([["transactions", b.block.transactions.map((t) => bytesToHex(t.raw))], ["withdrawals", b.block.withdrawals === null ? null : withdrawalsView(b.block.withdrawals)]])
+  if (accessList) o.set("blockAccessList", null)
+  return o
+}
+effect function hashArgument(params: unknown): string[]!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== 1) throw rpcFailure("InvalidParams")
+  const list = try asList(items[0])
+  if (list.length > MAX_BODIES) throw rpcFailure("TooLargeRequest")
+  return try hashList(list)
+}
+effect function bodiesByHash(n: DevNode, version: number, params: unknown): unknown[]!RpcError {
+  const hashes = try hashArgument(params)
+  return hashes.map((h) => { const b = n.chain.blocks.get(h.toLowerCase()); return b === undefined ? null : bodyView(b, version === 2) })
+}
+effect function bodiesByRange(n: DevNode, version: number, params: unknown): unknown[]!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== 2) throw rpcFailure("InvalidParams")
+  const start = try asU64(items[0])
+  const count = try asU64(items[1])
+  if (start === 0n || count === 0n) throw rpcFailure("InvalidParams")
+  if (count > toBig(MAX_BODIES)) throw rpcFailure("TooLargeRequest")
+  const out: JsonObject[] = []
+  for (let i = start; i < start + count && i <= n.head().number; i += 1n) out.push(bodyView(n.blockAt(i)!, version === 2))
+  return out
+}
+effect function getBlobs(n: DevNode, version: number, params: unknown): (unknown[] | null)!RpcError {
+  const hashes = try hashArgument(params)
+  if (hashes.length > 128) throw rpcFailure("TooLargeRequest")
+  if (version === 1 && n.pendingFork() >= OSAKA) throw rpcFailure("UnsupportedFork")
+  const held = new Map<string, BlobSidecar>()
+  for (const e of n.pool.entries) for (const s of e.sidecars) {
+    const h = hash32(versionedHashOf(s.commitment)).slice(2)
+    if (holdsCells(s) === (version >= 2) && !held.has(h)) held.set(h, s)
+  }
+  const out: unknown[] = []
+  for (const h of hashes) {
+    const s = held.get(h.toLowerCase())
+    if (s === undefined && version === 2) return null
+    if (s === undefined) out.push(null)
+    else out.push(new Map<string, unknown>([["blob", bytesToHex(s.blob)], version === 1 ? ["proof", bytesToHex(s.proofs[0]!)] : ["proofs", s.proofs.map((p) => bytesToHex(p))]]))
+  }
+  return out
+}
+
+// ---- identity ----
+effect function clientVersion(params: unknown): unknown[]!RpcError {
+  const items = try paramItems(params)
+  if (items.length > 1) throw rpcFailure("InvalidParams")
+  if (items.length === 1) {
+    const o: Fields = try asObject(items[0])
+    if (o.code !== undefined && (typeof o.code !== "string" || o.code.length !== 2)) throw rpcFailure("InvalidParams")
+    if (o.name !== undefined && typeof o.name !== "string") throw rpcFailure("InvalidParams")
+    if (o.version !== undefined && typeof o.version !== "string") throw rpcFailure("InvalidParams")
+    if (o.commit !== undefined && (typeof o.commit !== "string" || !/^(0[xX])?[0-9a-fA-F]{1,40}$/.test(o.commit))) throw rpcFailure("InvalidParams")
+  }
+  return [new Map<string, unknown>([["code", "ZE"], ["name", "zevm"], ["version", "v" + CLIENT_VERSION], ["commit", "0x00000000"]])]
+}
+effect function capabilities(params: unknown): unknown[]!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== 1) throw rpcFailure("InvalidParams")
+  const list = try asList(items[0])
+  if (list.some((x) => typeof x !== "string")) throw rpcFailure("InvalidParams")
+  return [...ENGINE_METHODS]
+}
+effect function transitionConfiguration(params: unknown): JsonObject!RpcError {
+  const items = try paramItems(params)
+  if (items.length !== 1) throw rpcFailure("InvalidParams")
+  const o = try asObject(items[0])
+  if (Object.keys(o).length !== 3) throw rpcFailure("InvalidParams")
+  const total = try asU256(o.terminalTotalDifficulty)
+  const hash = try asHash(o.terminalBlockHash)
+  const number = try asU64(o.terminalBlockNumber)
+  return new Map<string, unknown>([["terminalTotalDifficulty", quantity(total)], ["terminalBlockHash", "0x" + hash.toLowerCase()], ["terminalBlockNumber", quantity(number)]])
+}
+
+/** `dispatchEngineMethod`. */
+export effect function engineMethod(n: DevNode, method: string, params: unknown): unknown!RpcError {
+  if (!ENGINE_METHODS.includes(method)) throw rpcFailure("MethodNotFound")
+  const version = Number(method.slice(-1))
+  if (method === "engine_exchangeCapabilities") return try capabilities(params)
+  if (method === "engine_getClientVersionV1") return try clientVersion(params)
+  if (method.startsWith("engine_exchangeTransitionConfiguration")) return try transitionConfiguration(params)
+  if (method.startsWith("engine_newPayload")) return try newPayload(n, version, params)
+  if (method.startsWith("engine_forkchoiceUpdated")) return try forkchoiceUpdated(n, version, params)
+  if (method.startsWith("engine_getPayloadBodiesByHash")) return try bodiesByHash(n, version, params)
+  if (method.startsWith("engine_getPayloadBodiesByRange")) return try bodiesByRange(n, version, params)
+  if (method.startsWith("engine_getBlobs")) return try getBlobs(n, version, params)
+  return try getPayload(n, version, params)
+}

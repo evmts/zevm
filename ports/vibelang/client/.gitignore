@@ -1,0 +1,5 @@
+node_modules/
+build/
+src/*.d.ts
+src/*.d.vibe.ts
+src/alloc_data.ts

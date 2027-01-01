@@ -1,0 +1,114 @@
+// Trusted-mode canonical disk store. Persist the delta on both sides of each
+// block boundary, so a development edit cannot leak into the previous block's
+// proof or disappear during a restart. The file is private to this port.
+import { type DevNode } from "./node.vibe"
+import { type StoredBlock } from "./chain.vibe"
+import { type StateDiff } from "./state.vibe"
+import { bytesEqual, bytesToHexRaw } from "./bytes.vibe"
+import { headerHash } from "./header.vibe"
+import { type RecordStore, openRecords } from "./storage_host.ts"
+import { guarded, toBig } from "./platform.ts"
+
+interface DiskBlock {
+  readonly stored: StoredBlock
+  readonly before: StateDiff
+  readonly execution: StateDiff
+}
+interface DiskMeta {
+  readonly version: number
+  readonly chainId: bigint
+  readonly genesis: string
+  readonly head: string
+  readonly count: number
+  readonly baseFee: bigint
+  readonly blobBaseFee: bigint
+  readonly edits: StateDiff
+}
+
+class CanonicalStore {
+  private ids: string[] = []
+  private staged = new Map<string, DiskBlock>()
+  private tail: unknown = null
+  private metadata: DiskMeta | null = null
+  constructor(private node: DevNode, private records: RecordStore) {}
+
+  /** Hydrate the journal, receipt index, and canonical hashes before serving. */
+  restore(): string {
+    const n = this.node
+    const c = n.chain
+    const count = this.records.last()
+    if (count === -1) { this.sync(); return "" }
+    const m = this.records.read(0) as DiskMeta
+    if (m.version !== 1 || m.count !== count) return "invalid store version or length"
+    if (m.chainId !== n.chainId || m.genesis !== c.genesis.id) return "chain id or genesis mismatch"
+    for (let i = 1; i <= count; i++) {
+      const record = this.records.read(i) as DiskBlock
+      const b = record.stored
+      const h = b.block.header
+      if (h.number !== toBig(i) || b.parent !== c.head.id || !bytesEqual(c.head.hash, h.parentHash)) return "broken canonical chain"
+      if (b.id !== bytesToHexRaw(b.hash) || !bytesEqual(headerHash(h), b.hash)) return "block hash mismatch"
+      c.state.applyDiff(record.before)
+      const start = c.state.snapshot()
+      c.state.applyDiff(record.execution)
+      if (!bytesEqual(c.trie.root(), h.stateRoot)) return "state root mismatch at block " + String(i)
+      c.blocks.set(b.id, b)
+      c.recordApplied(b.id, start, h.number, b.hash)
+      c.head = b
+      n.noteApplied(b)
+      this.ids.push(b.id)
+    }
+    if (m.head !== c.head.id) return "head hash mismatch"
+    n.settings.baseFee = m.baseFee
+    n.settings.blobBaseFee = m.blobBaseFee
+    c.state.applyDiff(m.edits)
+    this.metadata = m
+    this.tail = c.state.journalTail()
+    return ""
+  }
+
+  /** Called at the end of execution, while the diff is still the live suffix. */
+  stage(b: StoredBlock, start: number, previousEnd: number): void {
+    const s = this.node.state
+    this.staged.set(b.id, { stored: b, before: s.changesBetween(previousEnd, start), execution: s.diffSince(start) })
+  }
+
+  sync(): void {
+    const n = this.node
+    const c = n.chain
+    const tail = c.state.journalTail()
+    const m = this.metadata
+    if (m !== null && m.head === c.head.id && m.chainId === n.chainId && m.baseFee === n.settings.baseFee &&
+        m.blobBaseFee === n.settings.blobBaseFee && this.tail === tail && this.staged.size === 0) return
+    let common = Math.min(this.ids.length, c.applied.length)
+    while (common > 0 && c.applied[common - 1]!.id !== this.ids[common - 1]) common--
+    const append: DiskBlock[] = []
+    for (let i = common; i < c.applied.length; i++) append.push(this.staged.get(c.applied[i]!.id)!)
+    const metadata: DiskMeta = {
+      version: 1, count: c.applied.length, chainId: n.chainId, genesis: c.genesis.id, head: c.head.id,
+      baseFee: n.settings.baseFee, blobBaseFee: n.settings.blobBaseFee,
+      edits: c.state.diffSince(n.blockEnd(c.head.id))
+    }
+    this.records.replaceAfter(common, append, metadata)
+    this.ids.length = common
+    for (const record of append) this.ids.push(record.stored.id)
+    this.metadata = metadata
+    this.staged.clear()
+    this.tail = tail
+  }
+}
+
+/** Every acknowledged mutation has reached the same durable transaction as
+ * its new head. On a write failure the caller must stop serving immediately. */
+export function attachStore(n: DevNode, directory: string, fatal: (reason: string) => never): string {
+  return guarded(() => {
+    const store = new CanonicalStore(n, openRecords(directory, "zevm-vibe-v1.sqlite"))
+    const reason = store.restore()
+    if (reason !== "") return reason
+    n.onApplied = (block, start, previous) => store.stage(block, start, previous)
+    n.onPersist = () => {
+      const error = guarded(() => { store.sync(); return "" })
+      if (error !== "") fatal("cannot persist chain: " + error)
+    }
+    return ""
+  })
+}

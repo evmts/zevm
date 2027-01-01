@@ -1,0 +1,72 @@
+// eth_config (EIP-7910): src/rpc/handlers/eth_config.zig.
+import { type DevNode } from "./node.vibe"
+import { blobConfigFor } from "./blob_fee.vibe"
+import { BERLIN, BYZANTIUM, CANCUN, ISTANBUL, OSAKA, PRAGUE, SHANGHAI, UNSCHEDULED } from "./fork.vibe"
+import { addressHex, bigToBytes, bytesToHex, concatBytes, quantity } from "./bytes.vibe"
+import { BEACON_ROOTS_ADDRESS, CONSOLIDATION_REQUESTS_ADDRESS, DEPOSIT_CONTRACT_ADDRESS, HISTORY_STORAGE_ADDRESS, WITHDRAWAL_REQUESTS_ADDRESS } from "./block.vibe"
+import { type JsonObject } from "./rpc_values.vibe"
+import { crc32Of, toBig } from "./platform.ts"
+
+const PRECOMPILE_NAMES: readonly (readonly [string, bigint, number])[] = [
+  ["BLAKE2F", 9n, ISTANBUL], ["BLS12_G1ADD", 11n, PRAGUE], ["BLS12_G1MSM", 12n, PRAGUE], ["BLS12_G2ADD", 13n, PRAGUE], ["BLS12_G2MSM", 14n, PRAGUE],
+  ["BLS12_MAP_FP2_TO_G2", 17n, PRAGUE], ["BLS12_MAP_FP_TO_G1", 16n, PRAGUE], ["BLS12_PAIRING_CHECK", 15n, PRAGUE], ["BN254_ADD", 6n, BYZANTIUM], ["BN254_MUL", 7n, BYZANTIUM],
+  ["BN254_PAIRING", 8n, BYZANTIUM], ["ECREC", 1n, 0], ["ID", 4n, 0], ["KZG_POINT_EVALUATION", 10n, CANCUN], ["MODEXP", 5n, BYZANTIUM], ["P256VERIFY", 256n, OSAKA],
+  ["RIPEMD160", 3n, 0], ["SHA256", 2n, 0]
+]
+interface ForkEntry { readonly time: bigint; readonly hf: number }
+
+/** EIP-2124 identifier after every fork active at the head or at `time`. */
+export function forkIdAt(n: DevNode, time: bigint): string {
+  const c = n.chain.config
+  const genesis = n.chain.genesis
+  const head = n.head().number
+  const points: bigint[] = []
+  for (const b of [...c.blocks, c.mergeNetsplitBlock]) if (b !== null && b !== UNSCHEDULED && b > 0n && b <= head && !points.includes(b)) points.push(b)
+  points.sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+  const late: bigint[] = []
+  for (const t of [...c.times, ...c.blobSchedule.map((s) => s.timestamp)]) if (t !== UNSCHEDULED && t > genesis.block.header.timestamp && t <= time && !late.includes(t)) late.push(t)
+  late.sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+  const sum = crc32Of(concatBytes([genesis.hash, ...[...points, ...late].map((p) => bigToBytes(p, 8))]))
+  return bytesToHex(bigToBytes(toBig(sum), 4))
+}
+function configEntry(n: DevNode, e: ForkEntry): JsonObject {
+  const c = n.chain.config
+  const o: JsonObject = new Map()
+  o.set("activationTime", Number(e.time))
+  let blobs: JsonObject | null = null
+  const plain = e.hf < CANCUN
+  if (!plain) {
+    const b = blobConfigFor(c, e.hf, e.time)
+    blobs = new Map<string, unknown>([["baseFeeUpdateFraction", Number(b.fraction)], ["max", Number(b.max)], ["target", Number(b.target)]])
+  }
+  o.set("blobSchedule", blobs)
+  o.set("chainId", quantity(n.chainId))
+  const head = n.head().timestamp
+  o.set("forkId", forkIdAt(n, plain && head > e.time ? head : e.time))
+  o.set("precompiles", new Map<string, unknown>(PRECOMPILE_NAMES.filter((p) => e.hf >= p[2]).map((p) => [p[0], addressHex(p[1])] as const)))
+  const system: JsonObject = new Map()
+  if (e.hf >= CANCUN) system.set("BEACON_ROOTS_ADDRESS", addressHex(BEACON_ROOTS_ADDRESS))
+  if (e.hf >= PRAGUE) {
+    system.set("CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS", addressHex(CONSOLIDATION_REQUESTS_ADDRESS))
+    system.set("DEPOSIT_CONTRACT_ADDRESS", addressHex(c.depositContract === null ? DEPOSIT_CONTRACT_ADDRESS : c.depositContract))
+    system.set("HISTORY_STORAGE_ADDRESS", addressHex(HISTORY_STORAGE_ADDRESS))
+    system.set("WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", addressHex(WITHDRAWAL_REQUESTS_ADDRESS))
+  }
+  o.set("systemContracts", system)
+  return o
+}
+export function chainConfigView(n: DevNode): JsonObject {
+  const c = n.chain.config
+  const all: ForkEntry[] = []
+  for (const hf of [CANCUN, PRAGUE, OSAKA]) { const time = c.times[hf - SHANGHAI]!; if (time !== UNSCHEDULED) all.push({ time, hf }) }
+  for (const s of c.blobSchedule) if (s.timestamp !== UNSCHEDULED) all.push({ time: s.timestamp, hf: n.forkAtBlock(n.head().number, s.timestamp) })
+  all.sort((a, b) => a.time < b.time ? -1 : a.time > b.time ? 1 : 0)
+  const entries = all.filter((e, i) => i === all.length - 1 || all[i + 1]!.time > e.time)
+  const now = n.head().timestamp
+  const past = entries.filter((e) => e.time <= now)
+  const future = entries.filter((e) => e.time > now)
+  const hf = n.forkAtBlock(n.head().number, now)
+  const latest: ForkEntry = past.length > 0 ? past[past.length - 1]! : { time: hf >= SHANGHAI ? c.times[0]! : 0n, hf }
+  const view = (e: ForkEntry | undefined): JsonObject | null => e === undefined ? null : configEntry(n, e)
+  return new Map<string, unknown>([["current", view(latest)], ["next", view(future[0])], ["last", view(future[future.length - 1])]])
+}

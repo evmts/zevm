@@ -1,0 +1,516 @@
+// The trusted-mode node: src/node/runtime.zig with src/mining_coordinator.zig
+// and src/rpc/dev_runtime.zig. Holds one canonical chain over `Chain`, the
+// pool, mining, time controls, snapshots and RPC filters.
+import { type EvmBackend } from "./evm_interface.vibe"
+import { Chain, type StoredBlock } from "./chain.vibe"
+import { type StateDiff, type WorldState } from "./state.vibe"
+import { type Block, type ExecutedBlock, type Withdrawal, encodeBlock, executeBlock, transactionsRoot } from "./block.vibe"
+import { type Header, BlockError, headerHash, EMPTY_OMMERS_HASH, ZERO_HASH, ZERO_NONCE, EMPTY_BLOOM, INITIAL_BASE_FEE } from "./header.vibe"
+import { EMPTY_TRIE_ROOT, StateTrie } from "./trie.vibe"
+import { type ChainConfig, chainConfigForHardfork, resolveHardfork, LONDON, SHANGHAI, CANCUN } from "./fork.vibe"
+import { blobConfigFor, blobBaseFee, calcExcessBlobGas } from "./blob_fee.vibe"
+import { DEV_ACCOUNTS, DEV_BALANCE, DEV_CHAIN_ID, DEV_GAS_LIMIT, BLANK_GENESIS, GenesisError, fundDevelopmentState, genesisBlockHeader, loadGenesis, type GenesisHeader } from "./genesis.vibe"
+import { type PoolEntry, TransactionPool } from "./txpool.vibe"
+import { TxError } from "./processor.vibe"
+import { bigToBytes, bytesToBig, bytesToHexRaw, EMPTY_BYTES, U64_MAX } from "./bytes.vibe"
+import { rpcFailure, RpcError } from "./rpc_values.vibe"
+import { Upstream } from "./upstream.vibe"
+import { unixSeconds } from "./platform.ts"
+
+export const MAX_SNAPSHOTS = 64
+export const MAX_RPC_FILTERS = 256
+
+/** An upstream chain to start from; a null block means its latest one. */
+export interface ForkSource { readonly url: string; readonly block: bigint | null }
+export type MiningMode = "auto" | "manual" | "interval"
+export interface NodeOptions {
+  readonly evm: EvmBackend
+  /** Zig's eth_call and gas estimator run the common mini backend on every chain. */
+  readonly simulationEvm?: EvmBackend
+  readonly chainId: bigint
+  readonly config: ChainConfig
+  readonly coinbaseIndex: number
+  readonly balance: bigint
+  readonly gasPrice: bigint
+  readonly baseFee: bigint
+  readonly blobBaseFee: bigint
+  readonly priorityFee: bigint
+  readonly gasLimit: bigint | null
+  readonly mining: MiningMode
+  readonly blockTime: bigint
+  /** Parsed genesis file, or null for the ten development accounts. */
+  readonly genesis: unknown
+  /** Takes the place of the genesis when set. */
+  readonly fork: ForkSource | null
+  readonly now: () => bigint
+}
+export function defaultNodeOptions(evm: EvmBackend): NodeOptions {
+  return {
+    evm, chainId: DEV_CHAIN_ID, config: chainConfigForHardfork(CANCUN), coinbaseIndex: 0, balance: DEV_BALANCE, gasPrice: 2000000000n, baseFee: INITIAL_BASE_FEE,
+    blobBaseFee: 1n, priorityFee: 1000000000n, gasLimit: null, mining: "auto", blockTime: 0n, genesis: null, fork: null, now: unixSeconds
+  }
+}
+
+export interface LogFilter {
+  readonly addresses: readonly bigint[]
+  readonly topics: readonly (readonly bigint[] | null)[]
+}
+export interface LogQuery extends LogFilter {
+  readonly from: bigint
+  readonly to: bigint
+  readonly blockId: string | null
+}
+/** Who is told about new canonical blocks and pool transactions. */
+export interface NodeEvents { onBlock(b: StoredBlock, withLogs: boolean): void; onPending(e: PoolEntry): void }
+export type RpcFilter =
+  | { readonly kind: "block", last: bigint }
+  | { readonly kind: "pending", next: number }
+  | { readonly kind: "log", readonly query: LogQuery, next: bigint, readonly openEnded: boolean, polled: boolean }
+
+/** Everything a snapshot restores apart from the world state. */
+interface NodeSettings {
+  coinbase: bigint
+  gasPrice: bigint
+  baseFee: bigint
+  blobBaseFee: bigint
+  priorityFee: bigint
+  mining: MiningMode
+  blockTime: bigint
+  timeOffset: bigint
+  nextTimestamp: bigint | null
+  timestampInterval: bigint | null
+  gasLimit: bigint
+  nextBaseFee: bigint | null
+  prevRandao: bigint | null
+  safeId: string | null
+  finalizedId: string | null
+  autoImpersonate: boolean
+  /** The operator chose the gas limit, so it does not follow the head. */
+  gasLimitFixed: boolean
+}
+interface NodeSnapshot { readonly position: number; readonly blocks: number; readonly settings: NodeSettings; readonly pool: TransactionPool; readonly impersonated: Set<bigint> }
+
+/** src/mining_coordinator.zig `calculateNextBaseFee`. */
+export function nextBaseFeeOf(baseFee: bigint, gasUsed: bigint, gasLimit: bigint): bigint {
+  const target = gasLimit / 2n
+  if (target === 0n || gasUsed === target) return baseFee
+  if (gasUsed > target) {
+    const up = baseFee * (gasUsed - target) / target / 8n
+    return baseFee + (up > 1n ? up : 1n)
+  }
+  return baseFee - baseFee * (target - gasUsed) / target / 8n
+}
+function satInc(v: bigint): bigint { return v === U64_MAX ? v : v + 1n }
+
+export interface PayloadAttributes { readonly timestamp: bigint; readonly prevRandao: bigint; readonly feeRecipient: bigint; readonly withdrawals: readonly Withdrawal[] | null; readonly parentBeaconRoot: Uint8Array | null }
+export interface PayloadJob { readonly parent: string; readonly attributes: PayloadAttributes }
+export interface InvalidPayload { readonly latestValid: string | null; readonly fault: string }
+/** What the Engine API remembers between calls. */
+export class EngineRecord {
+  readonly invalid = new Map<string, InvalidPayload>()
+  readonly jobs = new Map<bigint, PayloadJob>()
+  /** What each executed block did to the state of its parent. */
+  readonly diffs = new Map<string, StateDiff>()
+  nextJob = 1n
+}
+/** A state positioned after some block; `closeWorkspace` undoes everything done in it. */
+export interface Workspace { readonly state: WorldState; readonly trie: StateTrie; readonly start: number; readonly known: (n: bigint) => bigint }
+
+const MAX_PENDING_EVENTS = 4096
+export class DevNode {
+  chain: Chain
+  chainId: bigint
+  settings: NodeSettings
+  pool = new TransactionPool()
+  impersonated = new Set<bigint>()
+  readonly filters = new Map<bigint, RpcFilter>()
+  pendingEvents: string[] = []
+  /** Canonical transactions: id to block id and position. */
+  readonly located = new Map<string, { readonly block: string, readonly index: number }>()
+  consoleLogs: Uint8Array[] = []
+  private nextFilter = 1n
+  private snapshots = new Map<bigint, NodeSnapshot>()
+  private nextSnapshot = 1n
+  /** Journal position after each block, by block id. */
+  private ends = new Map<string, number>()
+  private past: { id: string, state: WorldState } | null = null
+  /** Called when the mining mode changes, so the host can reset its timer. */
+  onMiningChange: () => void = () => {}
+  events: NodeEvents | null = null
+  onPersist: (() => void) | null = null
+  onApplied: ((b: StoredBlock, start: number, previousEnd: number) => void) | null = null
+  blockEnd(id: string): number { return this.ends.get(id) ?? 0 }
+  /** A consensus client named a head that this node does not have. */
+  awaitsTarget = false
+
+  constructor(public options: NodeOptions, public genesisHeader: GenesisHeader, chain: Chain, public upstream: Upstream | null) {
+    this.chain = chain
+    this.chainId = options.chainId
+    this.settings = this.defaults()
+  }
+  defaults(): NodeSettings {
+    const o = this.options
+    const root = this.chain.genesis.block.header
+    // `adoptForkRootHead`: a forked chain goes on from the fees of its root.
+    const rootFee = this.upstream === null || !this.chain.rootKnown ? null : root.baseFee === null ? 0n : nextBaseFeeOf(root.baseFee, root.gasUsed, root.gasLimit)
+    return {
+      coinbase: DEV_ACCOUNTS[o.coinbaseIndex]!.address, gasPrice: o.gasPrice, baseFee: rootFee !== null ? rootFee : this.genesisHeader.baseFee !== null ? this.genesisHeader.baseFee : o.baseFee, blobBaseFee: o.blobBaseFee, priorityFee: o.priorityFee,
+      mining: o.mining, blockTime: o.blockTime, timeOffset: 0n, nextTimestamp: null, timestampInterval: null, gasLimit: this.upstream !== null && o.gasLimit !== null ? o.gasLimit : root.gasLimit,
+      nextBaseFee: null, prevRandao: null, safeId: null, finalizedId: null, autoImpersonate: false, gasLimitFixed: o.gasLimit !== null
+    }
+  }
+
+  get state(): WorldState { return this.chain.state }
+  head(): Header { return this.chain.head.block.header }
+  forkAtBlock(number: bigint, time: bigint): number { return resolveHardfork(this.chain.config, number, time) }
+  pendingFork(): number { return this.forkAtBlock(satInc(this.head().number), this.pendingTimestamp()) }
+  now(): bigint {
+    const t = this.options.now() + this.settings.timeOffset
+    return t < 0n ? 0n : t > U64_MAX ? U64_MAX : t
+  }
+  /** Clock time after the head; automine ignores the timestamp interval. */
+  unspacedTimestamp(): bigint {
+    const least = satInc(this.head().timestamp)
+    const t = this.now()
+    return t > least ? t : least
+  }
+  pendingTimestamp(): bigint {
+    const parent = this.head().timestamp
+    const least = satInc(parent)
+    const s = this.settings
+    if (s.nextTimestamp !== null) return s.nextTimestamp > least ? s.nextTimestamp : least
+    if (s.timestampInterval !== null) return parent + (s.timestampInterval > 1n ? s.timestampInterval : 1n)
+    return this.unspacedTimestamp()
+  }
+
+  /** Canonical block by number. */
+  blockAt(number: bigint): StoredBlock | undefined {
+    const first = this.chain.genesis.block.header.number
+    if (number === first) return this.chain.genesis
+    const a = this.chain.applied[Number(number - first) - 1]
+    return a === undefined ? undefined : this.chain.blocks.get(a.id)
+  }
+  isCanonical(b: StoredBlock): boolean { return this.blockAt(b.block.header.number) === b }
+  safeNumber(): bigint | null { return this.taggedNumber(this.settings.safeId) }
+  finalizedNumber(): bigint | null { return this.taggedNumber(this.settings.finalizedId) }
+  private taggedNumber(id: string | null): bigint | null {
+    const b = id === null ? undefined : this.chain.blocks.get(id)
+    return b === undefined ? null : b.block.header.number
+  }
+
+  /** Records a block that `state` already contains. */
+  noteApplied(b: StoredBlock): void {
+    this.ends.set(b.id, this.state.snapshot())
+    if (this.onApplied !== null) {
+      const a = this.chain.applied
+      this.onApplied(b, a[a.length - 1]!.start, this.blockEnd(b.parent))
+    }
+    b.block.transactions.forEach((t, index) => this.located.set(bytesToHexRaw(t.hash), { block: b.id, index }))
+  }
+  /** State after a canonical block; development edits made later do not show. */
+  stateAt(number: bigint): WorldState {
+    if (number === this.head().number) return this.state
+    const b = this.blockAt(number)!
+    if (this.past === null || this.past.id !== b.id) {
+      const end = this.ends.get(b.id)
+      this.past = { id: b.id, state: this.state.cloneAt(end === undefined ? 0 : end) }
+    }
+    return this.past.state
+  }
+  /** A copy of the state block `b` was built on, changes made between blocks included; null when it is not canonical. */
+  prestateOf(b: StoredBlock): WorldState | null {
+    const a = this.chain.applied.find((x) => x.id === b.id)
+    return a === undefined ? null : this.state.cloneAt(a.start)
+  }
+  forgetPast(): void { this.past = null }
+
+  engine = new EngineRecord()
+  /** Opens the state after any executed block, canonical or not. */
+  openWorkspace(id: string): Workspace {
+    const path: StoredBlock[] = []
+    let b = this.chain.blocks.get(id)!
+    while (!this.isCanonical(b)) { path.push(b); b = this.chain.blocks.get(b.parent)! }
+    const number = b.block.header.number
+    const state = this.stateAt(number)
+    const trie = state === this.state ? this.chain.trie : new StateTrie(state)
+    const start = state.snapshot()
+    const known = state.hashOfBlock
+    const branch = new Map<bigint, bigint>()
+    for (let i = path.length - 1; i >= 0; i--) {
+      const s = path[i]!
+      state.applyDiff(this.engine.diffs.get(s.id)!)
+      branch.set(s.block.header.number, bytesToBig(s.hash))
+    }
+    state.hashOfBlock = (n) => { const h = branch.get(n); return h === undefined ? known(n) : h }
+    return { state, trie, start, known }
+  }
+  closeWorkspace(w: Workspace): void {
+    w.state.hashOfBlock = w.known
+    w.state.revertTo(w.start)
+  }
+  /** Takes the newest canonical block off the state. */
+  private dropTip(): void {
+    const applied = this.chain.applied
+    const last = applied[applied.length - 1]!
+    const end = this.ends.get(last.id)
+    if (end !== undefined) {
+      this.state.revertTo(end)
+      if (!this.engine.diffs.has(last.id)) this.engine.diffs.set(last.id, this.state.diffSince(last.start))
+    }
+    for (const t of this.chain.blocks.get(last.id)!.block.transactions) this.located.delete(bytesToHexRaw(t.hash))
+    this.ends.delete(last.id)
+    this.chain.unapply()
+  }
+  /** Makes an executed block the canonical head. */
+  setCanonicalHead(target: StoredBlock): void {
+    if (this.chain.head === target) return
+    const path: StoredBlock[] = []
+    let b = target
+    while (!this.isCanonical(b)) { path.push(b); b = this.chain.blocks.get(b.parent)! }
+    if (this.chain.headState() !== b.id) {
+      while (this.chain.headState() !== b.id) this.dropTip()
+      this.snapshots.clear()
+      this.nextSnapshot = 1n
+      this.past = null
+    }
+    for (let i = path.length - 1; i >= 0; i--) {
+      const s = path[i]!
+      const start = this.state.snapshot()
+      this.state.applyDiff(this.engine.diffs.get(s.id)!)
+      this.chain.recordApplied(s.id, start, s.block.header.number, s.hash)
+      this.noteApplied(s)
+    }
+    for (const s of path) for (const t of s.block.transactions) this.pool.removeByHash(bytesToHexRaw(t.hash))
+    this.chain.head = target
+    this.pool.revalidate((a) => this.state.getNonce(a))
+    if (this.events === null) return
+    if (path.length === 0) this.events.onBlock(target, false)
+    for (let i = path.length - 1; i >= 0; i--) this.events.onBlock(path[i]!, true)
+  }
+  isAncestor(ancestor: string, descendant: string): boolean {
+    const a = this.chain.blocks.get(ancestor)
+    if (a === undefined) return false
+    let b = this.chain.blocks.get(descendant)
+    while (b !== undefined && b.block.header.number > a.block.header.number) b = this.chain.blocks.get(b.parent)
+    return b === a
+  }
+
+  setMining(mode: MiningMode, blockTime: bigint): void {
+    this.settings.mining = mode
+    this.settings.blockTime = blockTime
+    this.onMiningChange()
+  }
+
+  takeSnapshot(): bigint {
+    if (this.snapshots.size >= MAX_SNAPSHOTS) for (const k of this.snapshots.keys()) { this.snapshots.delete(k); break }
+    const id = this.nextSnapshot
+    this.nextSnapshot += 1n
+    this.snapshots.set(id, { position: this.state.snapshot(), blocks: this.chain.applied.length, settings: { ...this.settings }, pool: this.pool.copy(), impersonated: new Set(this.impersonated) })
+    return id
+  }
+  revertSnapshot(id: bigint): boolean {
+    const s = this.snapshots.get(id)
+    if (s === undefined) return false
+    for (const k of [...this.snapshots.keys()]) if (k >= id) this.snapshots.delete(k)
+    const applied = this.chain.applied
+    const gone = new Set<string>()
+    while (applied.length > s.blocks) {
+      const last = applied[applied.length - 1]!
+      for (const t of this.chain.blocks.get(last.id)!.block.transactions) this.located.delete(bytesToHexRaw(t.hash))
+      this.ends.delete(last.id)
+      gone.add(last.id)
+      this.chain.unapply()
+    }
+    this.state.revertTo(s.position)
+    // The blocks are forgotten, and so are those built on them; a parent is always stored before its children.
+    if (gone.size > 0) for (const [k, b] of [...this.chain.blocks]) {
+      if (gone.has(b.parent)) gone.add(k)
+      if (gone.has(k)) this.chain.blocks.delete(k)
+    }
+    this.chain.head = this.chain.blocks.get(this.chain.headState())!
+    this.settings = s.settings
+    this.pool = s.pool
+    this.impersonated = s.impersonated
+    this.past = null
+    this.onMiningChange()
+    return true
+  }
+
+  dropSnapshots(): void { this.snapshots.clear(); this.nextSnapshot = 1n; this.ends.clear() }
+
+  clearFilters(): void { this.filters.clear(); this.nextFilter = 1n; this.pendingEvents = [] }
+  addFilter(f: RpcFilter): bigint {
+    const id = this.nextFilter
+    this.nextFilter += 1n
+    this.filters.set(id, f)
+    return id
+  }
+  notePending(e: PoolEntry): void {
+    if (this.events !== null) this.events.onPending(e)
+    const readers: { next: number }[] = []
+    for (const f of this.filters.values()) if (f.kind === "pending") readers.push(f)
+    if (readers.length === 0) { this.pendingEvents = []; return }
+    // A hash that is still in the list is not reported again, as when it returns after `evm_revert`.
+    if (this.pendingEvents.includes(e.id)) return
+    const length = this.pendingEvents.length
+    let drop = length
+    for (const f of readers) if (f.next < drop) drop = f.next
+    if (length - drop >= MAX_PENDING_EVENTS) drop = length - MAX_PENDING_EVENTS + 1
+    if (drop > 0) {
+      this.pendingEvents = this.pendingEvents.slice(drop)
+      for (const f of readers) f.next = f.next > drop ? f.next - drop : 0
+    }
+    this.pendingEvents.push(e.id)
+  }
+
+  signingKey(address: bigint): bigint | null {
+    for (const a of DEV_ACCOUNTS) if (a.address === address) return a.key
+    return null
+  }
+  canSignFor(address: bigint): boolean { return this.settings.autoImpersonate || this.impersonated.has(address) || this.signingKey(address) !== null }
+
+  /** Excess blob gas and blob price of a child of the head. */
+  childBlobGas(number: bigint, time: bigint): { excess: bigint, price: bigint } {
+    const p = this.head()
+    const hf = this.forkAtBlock(number, time)
+    const blobs = blobConfigFor(this.chain.config, hf, time)
+    const counted = this.forkAtBlock(p.number, p.timestamp) >= CANCUN
+    const excess = calcExcessBlobGas(hf, blobs, counted && p.excessBlobGas !== null ? p.excessBlobGas : 0n, counted && p.blobGasUsed !== null ? p.blobGasUsed : 0n, p.baseFee === null ? 0n : p.baseFee)
+    return { excess, price: blobBaseFee(blobs, excess) }
+  }
+  currentBlobBaseFee(): bigint {
+    if (this.pendingFork() < CANCUN) return 0n
+    const next = this.childBlobGas(satInc(this.head().number), this.pendingTimestamp())
+    return next.excess > 0n || this.settings.blobBaseFee === 1n ? next.price : this.settings.blobBaseFee
+  }
+}
+
+/** Builds the genesis state and block. */
+export effect function createNode(options: NodeOptions): DevNode!GenesisError {
+  if (options.fork !== null) return forkedNode(options, options.fork)
+  let config = options.config
+  let header = BLANK_GENESIS
+  const seed = new Chain(options.evm, config, options.chainId, null, options.genesis !== null)
+  if (options.genesis !== null) {
+    const loaded = try loadGenesis(seed.state, options.genesis)
+    header = loaded.header
+    if (loaded.depositContract !== null) config = { ...config, depositContract: loaded.depositContract }
+  } else fundDevelopmentState(seed.state, options.balance, false)
+  const chain = config === seed.config ? seed : new Chain(options.evm, config, options.chainId, null, true)
+  if (chain !== seed) for (const [a, acc] of seed.state.accounts) { chain.state.accounts.set(a, acc); chain.state.dirty.add(a) }
+  const hf = resolveHardfork(config, 0n, header.timestamp)
+  const gasLimit = options.gasLimit !== null ? options.gasLimit : header.gasLimit !== null ? header.gasLimit : DEV_GAS_LIMIT
+  const h = genesisBlockHeader(header, chain.trie.root(), options.genesis === null ? DEV_ACCOUNTS[options.coinbaseIndex]!.address : 0n, gasLimit, hf)
+  const body: Block = { header: h, transactions: [], ommers: [], withdrawals: h.withdrawalsRoot === null ? null : [], size: 0 }
+  // Zig's development genesis size uses the legacy body encoding. The
+  // canonical header and its hash still commit to requestsHash.
+  const sizeHeader = h.requestsHash === null ? h : { ...h, requestsHash: null }
+  chain.setGenesis({ ...body, size: encodeBlock({ ...body, header: sizeHeader }).length }, null)
+  return new DevNode(options, header, chain, null)
+}
+/**
+ * A chain rooted on an upstream block (`hydrateForkHeader`). When the block cannot
+ * be read, the root keeps the header of a development genesis at the pinned height.
+ */
+function forkedNode(options: NodeOptions, source: ForkSource): DevNode {
+  const upstream = new Upstream(source.url, source.block === null ? "latest" : "0x" + source.block.toString(16))
+  const chain = new Chain(options.evm, options.config, options.chainId, null, false)
+  const found = upstream.root()
+  const root = found !== null && (source.block === null || source.block === found.header.number) ? found : null
+  if (root !== null) upstream.tag = "0x" + root.header.number.toString(16)
+  fundDevelopmentState(chain.state, options.balance, true)
+  chain.state.known = new Set(DEV_ACCOUNTS.map((a) => a.address))
+  const number = root !== null ? root.header.number : source.block === null ? 0n : source.block
+  const blank = genesisBlockHeader(BLANK_GENESIS, chain.trie.root(), DEV_ACCOUNTS[options.coinbaseIndex]!.address, options.gasLimit !== null ? options.gasLimit : DEV_GAS_LIMIT, resolveHardfork(options.config, number, 0n))
+  const h: Header = root !== null ? root.header : { ...blank, number }
+  const body: Block = { header: h, transactions: [], ommers: [], withdrawals: h.withdrawalsRoot === null ? null : [], size: 0 }
+  chain.setGenesis({ ...body, size: encodeBlock(body).length }, root === null ? null : root.hash)
+  chain.rootKnown = root !== null
+  chain.state.remote = upstream
+  upstream.failed = false
+  return new DevNode({ ...options, fork: { url: source.url, block: root === null ? source.block : number } }, BLANK_GENESIS, chain, upstream)
+}
+/** `zevm_reset` with another fork, or none. */
+export effect function replaceChain(n: DevNode, source: ForkSource | null): void!GenesisError {
+  const fresh = try createNode({ ...n.options, fork: source })
+  n.options = fresh.options
+  n.genesisHeader = fresh.genesisHeader
+  n.upstream = fresh.upstream
+  n.chain = fresh.chain
+  resetNode(n)
+}
+
+export effect function mineOne(n: DevNode, timestamp: bigint): StoredBlock!(BlockError | TxError) {
+  const c = n.chain
+  const parent = c.head
+  const p = parent.block.header
+  const number = p.number + 1n
+  const hf = n.forkAtBlock(number, timestamp)
+  const s = n.settings
+  const baseFee = s.nextBaseFee !== null ? s.nextBaseFee : hf >= LONDON ? s.baseFee : 0n
+  const blobs = blobConfigFor(c.config, hf, timestamp)
+  const draft: Header = {
+    parentHash: parent.hash, ommersHash: EMPTY_OMMERS_HASH, coinbase: s.coinbase, stateRoot: ZERO_HASH, transactionsRoot: ZERO_HASH, receiptsRoot: ZERO_HASH, bloom: EMPTY_BLOOM,
+    difficulty: 0n, number, gasLimit: s.gasLimit, gasUsed: 0n, timestamp, extraData: EMPTY_BYTES, mixHash: s.prevRandao === null ? ZERO_HASH : bigToBytes(s.prevRandao, 32), nonce: ZERO_NONCE,
+    baseFee: hf >= LONDON ? baseFee : null, withdrawalsRoot: hf >= SHANGHAI ? EMPTY_TRIE_ROOT : null, blobGasUsed: hf >= CANCUN ? 0n : null,
+    excessBlobGas: hf >= CANCUN ? n.childBlobGas(number, timestamp).excess : null, parentBeaconRoot: hf >= CANCUN ? ZERO_HASH : null, requestsHash: null
+  }
+  const ready = n.pool.ready(baseFee)
+  const start = c.state.snapshot()
+  const env = { state: c.state, trie: c.trie, evm: c.evm, config: c.config, chainId: n.chainId, hf, blobs, skipInvalid: true, development: true, requireSystemContracts: c.requireSystemContracts }
+  const done: ExecutedBlock = executeBlock(env, draft, ready.map((e) => e.signed), [], hf >= SHANGHAI ? [] : null) catch effect (e) => {
+    c.state.revertTo(start)
+    throw e
+  }
+  if (n.upstream !== null && n.upstream.failed) { c.state.revertTo(start); throw new BlockError({ reason: "UpstreamUnavailable" }) }
+  const transactions = done.included.map((i) => ready[i]!.signed)
+  const header: Header = {
+    ...draft, stateRoot: done.stateRoot, transactionsRoot: transactionsRoot(transactions), receiptsRoot: done.receiptsRoot, bloom: done.bloom, gasUsed: done.gasUsed,
+    blobGasUsed: hf >= CANCUN ? done.blobGasUsed : null, requestsHash: done.requestsHash
+  }
+  const body: Block = { header, transactions, ommers: [], withdrawals: hf >= SHANGHAI ? [] : null, size: 0 }
+  const hash = headerHash(header)
+  const stored: StoredBlock = { block: { ...body, size: encodeBlock(body).length }, hash, id: bytesToHexRaw(hash), parent: parent.id, totalDifficulty: parent.totalDifficulty, receipts: done.receipts }
+  c.blocks.set(stored.id, stored)
+  c.recordApplied(stored.id, start, number, hash)
+  c.head = stored
+  n.noteApplied(stored)
+  n.pool.revalidate((a) => c.state.getNonce(a))
+  if (n.events !== null) n.events.onBlock(stored, true)
+  s.nextBaseFee = null
+  s.nextTimestamp = null
+  s.prevRandao = null
+  s.blobBaseFee = hf >= CANCUN ? blobBaseFee(blobs, header.excessBlobGas!) : 0n
+  s.baseFee = hf >= LONDON ? nextBaseFeeOf(baseFee, done.gasUsed, s.gasLimit) : n.forkAtBlock(number + 1n, timestamp + 1n) >= LONDON ? INITIAL_BASE_FEE : s.baseFee
+  return stored
+}
+
+/** `interval` separates the blocks after the first; null uses the configured interval. */
+export effect function mineBlocks(n: DevNode, count: bigint, explicit: bigint | null): void!(BlockError | TxError | RpcError) {
+  if (count === 0n) return
+  const interval = explicit !== null ? explicit : n.settings.timestampInterval !== null ? n.settings.timestampInterval : 0n
+  const spaced = explicit !== null || n.settings.timestampInterval !== null
+  const step = interval > 1n ? interval : 1n
+  let time = n.pendingTimestamp()
+  if (spaced && n.settings.nextTimestamp === null) time = n.head().timestamp + step
+  if (time + (count - 1n) * step > U64_MAX) throw rpcFailure("InvalidParams")
+  for (let i = 0n; i < count; i += 1n) {
+    try mineOne(n, time)
+    time += step
+  }
+}
+
+export function resetNode(n: DevNode): void {
+  while (n.chain.applied.length > 0) n.chain.unapply()
+  n.state.revertTo(0)
+  n.chain.head = n.chain.genesis
+  n.settings = n.defaults()
+  n.pool.clear()
+  n.clearFilters()
+  n.located.clear()
+  n.impersonated.clear()
+  n.dropSnapshots()
+  n.forgetPast()
+  n.engine = new EngineRecord()
+  n.onMiningChange()
+}

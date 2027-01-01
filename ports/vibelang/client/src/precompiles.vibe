@@ -1,0 +1,253 @@
+// Precompiled contracts: gas rules here, cryptography in vetted packages
+// (@noble/hashes, @noble/curves, @ethereumjs/evm, micro-eth-signer). Gas and
+// input rules follow guillotine-mini's src/precompiles/dispatch.zig.
+import { sha256 } from "@noble/hashes/sha2.js"
+import { ripemd160 } from "@noble/hashes/legacy.js"
+import { pow as modularPow } from "@noble/curves/abstract/modular.js"
+import { p256 } from "@noble/curves/nist.js"
+import { NobleBLS, NobleBN254, getActivePrecompiles, paramsEVM } from "@ethereumjs/evm"
+import { Common, Mainnet, Hardfork } from "@ethereumjs/common"
+import { KZG } from "micro-eth-signer/kzg.js"
+import { trustedSetup } from "@paulmillr/trusted-setups/fast-peerdas.js"
+import { EMPTY_BYTES, bytesToBig, bigToBytes, bytesToHex, U64_MAX } from "./bytes.vibe"
+import { recoverAddress } from "./crypto.vibe"
+import { BYZANTIUM, ISTANBUL, BERLIN, CANCUN, PRAGUE, OSAKA } from "./fork.vibe"
+import { toBig } from "./platform.ts"
+
+export interface PrecompileResult { readonly ok: boolean; readonly gas: bigint; readonly output: Uint8Array; readonly fault: PrecompileFault }
+/** Why a precompile failed; the EVM treats all of them alike, traces name them. */
+export type PrecompileFault = "" | "OutOfGas" | "InvalidInput" | "InvalidPoint" | "InvalidPairing"
+function precompileFailure(fault: PrecompileFault): PrecompileResult { return { ok: false, gas: U64_MAX, output: EMPTY_BYTES, fault } }
+/** Whether the input length is one the precompile refuses before it looks at gas (first group) or after. */
+function refusedLength(id: number, n: number): boolean {
+  if (id === 8) return n % 192 !== 0
+  if (id === 9) return n !== 213
+  if (id === 12) return n === 0 || n % 160 !== 0
+  if (id === 14) return n === 0 || n % 288 !== 0
+  return id === 15 && (n === 0 || n % 384 !== 0)
+}
+function badInputFault(id: number, n: number): PrecompileFault {
+  if (id === 8 || id === 15) return "InvalidPairing"
+  if (id < 11 && id !== 6 && id !== 7) return "InvalidInput"
+  return (id === 11 && n !== 256) || (id === 13 && n !== 512) || (id === 16 && n !== 64) || (id === 17 && n !== 128) ? "InvalidInput" : "InvalidPoint"
+}
+
+export function lastPrecompile(hf: number): number {
+  if (hf >= PRAGUE) return 0x11
+  if (hf >= CANCUN) return 0x0a
+  if (hf >= ISTANBUL) return 9
+  return hf >= BYZANTIUM ? 8 : 4
+}
+export const P256_ADDRESS = 0x100n
+export function isPrecompile(a: bigint, hf: number): boolean {
+  return a !== 0n && (a <= toBig(lastPrecompile(hf)) || (hf >= OSAKA && a === P256_ADDRESS))
+}
+
+function rightPad(b: Uint8Array, n: number): Uint8Array {
+  const o = new Uint8Array(n)
+  o.set(b.subarray(0, Math.min(n, b.length)))
+  return o
+}
+function wordsOf(n: number): bigint { return toBig(Math.ceil(n / 32)) }
+const TRUE_WORD = bigToBytes(1n, 32)
+
+const G1_DISCOUNT: readonly number[] = [
+  1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677,
+  673, 669, 665, 661, 658, 654, 651, 648, 645, 642, 640, 637, 635, 632, 630, 627,
+  625, 623, 621, 619, 617, 615, 613, 611, 609, 608, 606, 604, 603, 601, 599, 598,
+  596, 595, 593, 592, 591, 589, 588, 586, 585, 584, 582, 581, 580, 579, 577, 576,
+  575, 574, 573, 572, 570, 569, 568, 567, 566, 565, 564, 563, 562, 561, 560, 559,
+  558, 557, 556, 555, 554, 553, 552, 551, 550, 549, 548, 547, 547, 546, 545, 544,
+  543, 542, 541, 540, 540, 539, 538, 537, 536, 536, 535, 534, 533, 532, 532, 531,
+  530, 529, 528, 528, 527, 526, 525, 525, 524, 523, 522, 522, 521, 520, 520, 519]
+const G2_DISCOUNT: readonly number[] = [
+  1000, 1000, 923, 884, 855, 832, 812, 796, 782, 770, 759, 749, 740, 732, 724, 717,
+  711, 704, 699, 693, 688, 683, 679, 674, 670, 666, 663, 659, 655, 652, 649, 646,
+  643, 640, 637, 634, 632, 629, 627, 624, 622, 620, 618, 615, 613, 611, 609, 607,
+  606, 604, 602, 600, 598, 597, 595, 593, 592, 590, 589, 587, 586, 584, 583, 582,
+  580, 579, 578, 576, 575, 574, 573, 571, 570, 569, 568, 567, 566, 565, 563, 562,
+  561, 560, 559, 558, 557, 556, 555, 554, 553, 552, 552, 551, 550, 549, 548, 547,
+  546, 545, 545, 544, 543, 542, 541, 541, 540, 539, 538, 537, 537, 536, 535, 535,
+  534, 533, 532, 532, 531, 530, 530, 529, 528, 528, 527, 526, 526, 525, 524, 524]
+
+const BLS = new NobleBLS()
+const BN254 = new NobleBN254()
+
+function bitLength(v: bigint): number { return v === 0n ? 0 : v.toString(2).length }
+
+/** Big-endian slice of `input` at `at`, zero-extended past the end. */
+function modexpWord(input: Uint8Array, at: bigint, len: number): bigint {
+  if (len === 0 || at >= toBig(input.length)) return 0n
+  const start = Number(at)
+  const part = input.subarray(start, start + len)
+  return bytesToBig(part) << toBig(8 * (len - part.length))
+}
+
+/** Lengths refused before gas is looked at: EIP-7823, and those that do not fit 64 bits. */
+function modexpRefused(input: Uint8Array, hf: number): boolean {
+  const lb = modexpWord(input, 0n, 32)
+  const lm = modexpWord(input, 64n, 32)
+  return hf >= OSAKA ? modexpTooLong(input) : (lb !== 0n || lm !== 0n) && (lb > U64_MAX || lm > U64_MAX || modexpWord(input, 32n, 32) > U64_MAX)
+}
+/** EIP-7823 length limit. */
+function modexpTooLong(input: Uint8Array): boolean {
+  return modexpWord(input, 0n, 32) > 1024n || modexpWord(input, 32n, 32) > 1024n || modexpWord(input, 64n, 32) > 1024n
+}
+export function modexpGas(input: Uint8Array, hf: number): bigint {
+  const lb = modexpWord(input, 0n, 32)
+  const le = modexpWord(input, 32n, 32)
+  const lm = modexpWord(input, 64n, 32)
+  if (hf >= OSAKA && modexpTooLong(input)) return U64_MAX
+  const max = lb > lm ? lb : lm
+  if (hf >= BERLIN && hf < OSAKA && max === 0n) return 200n
+  const headLen = le < 32n ? Number(le) : 32
+  const head = modexpWord(input, 96n + lb, headLen)
+  const bits = toBig(Math.max(0, bitLength(head) - 1))
+  let iterations = le <= 32n ? bits : (hf >= OSAKA ? 16n : 8n) * (le - 32n) + bits
+  if (iterations < 1n) iterations = 1n
+  if (hf >= BERLIN) {
+    const w = (max + 7n) / 8n
+    if (hf >= OSAKA) {
+      const g = (max <= 32n ? 16n : 2n * w * w) * iterations
+      return g < 500n ? 500n : g
+    }
+    const g = w * w * iterations / 3n
+    return g < 200n ? 200n : g
+  }
+  const complexity = max <= 64n ? max * max : max <= 1024n ? max * max / 4n + 96n * max - 3072n : max * max / 16n + 480n * max - 199680n
+  return complexity * iterations / 20n
+}
+function runModexp(input: Uint8Array): Uint8Array {
+  const lb = modexpWord(input, 0n, 32)
+  const le = modexpWord(input, 32n, 32)
+  const lm = Number(modexpWord(input, 64n, 32))
+  if (lm === 0) return EMPTY_BYTES
+  const m = modexpWord(input, 96n + lb + le, lm)
+  if (m <= 1n) return new Uint8Array(lm)
+  const b = modexpWord(input, 96n, Number(lb))
+  const e = modexpWord(input, 96n + lb, Number(le))
+  return bigToBytes(modularPow(b % m, e, m), lm)
+}
+
+let kzgVerifier: KZG | null = null
+/** The mainnet trusted setup, loaded once on first use. */
+export function kzgSetup(): KZG {
+  if (kzgVerifier === null) kzgVerifier = new KZG(trustedSetup)
+  return kzgVerifier
+}
+const KZG_RETURN = (() => {
+  const o = new Uint8Array(64)
+  o.set(bigToBytes(4096n, 32))
+  o.set(bigToBytes(0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001n, 32), 32)
+  return o
+})()
+function runPointEvaluation(input: Uint8Array): Uint8Array | null {
+  if (input.length !== 192) return null
+  const commitment = input.subarray(96, 144)
+  const versioned = sha256(commitment)
+  versioned[0] = 1
+  for (let i = 0; i < 32; i++) if (versioned[i] !== input[i]) return null
+  const ok = kzgSetup().verifyProof(bytesToHex(commitment), bytesToHex(input.subarray(32, 64)), bytesToHex(input.subarray(64, 96)), bytesToHex(input.subarray(144, 192)))
+  return ok ? KZG_RETURN : null
+}
+
+const BLAKE2F_COMMON = new Common({ chain: Mainnet, hardfork: Hardfork.Istanbul })
+BLAKE2F_COMMON.updateParams(paramsEVM)
+const BLAKE2F = getActivePrecompiles(BLAKE2F_COMMON).get("0000000000000000000000000000000000000009")!
+function runBlake2f(input: Uint8Array): Uint8Array | null {
+  const r = BLAKE2F({ data: input, gasLimit: 1n << 40n, common: BLAKE2F_COMMON } as Parameters<typeof BLAKE2F>[0]) as { returnValue: Uint8Array, exceptionError?: unknown }
+  return r.exceptionError === undefined ? r.returnValue : null
+}
+
+function isZero(b: Uint8Array): boolean { for (let i = 0; i < b.length; i++) if (b[i] !== 0) return false; return true }
+/** EIP-2537 field elements are 64 bytes whose top 16 bytes are zero. */
+function blsPadded(input: Uint8Array, stride: number, points: number): boolean {
+  for (let at = 0; at < input.length; at += stride) {
+    for (let k = 0; k < points; k++) if (!isZero(input.subarray(at + 64 * k, at + 64 * k + 16))) return false
+  }
+  return true
+}
+function msmGas(input: Uint8Array, stride: number, base: bigint, table: readonly number[]): bigint {
+  const k = input.length / stride
+  return toBig(k) * base * toBig(table[Math.min(k, 128) - 1]!) / 1000n
+}
+
+function runP256(input: Uint8Array): Uint8Array {
+  if (input.length !== 160) return EMPTY_BYTES
+  const r = bytesToBig(input.subarray(32, 64))
+  const s = bytesToBig(input.subarray(64, 96))
+  const n = p256.Point.Fn.ORDER
+  if (r === 0n || s === 0n || r >= n || s >= n) return EMPTY_BYTES
+  const key = new Uint8Array(65)
+  key[0] = 4
+  key.set(input.subarray(96, 160), 1)
+  return p256.verify(input.subarray(32, 96), input.subarray(0, 32), key, { prehash: false, lowS: false }) ? TRUE_WORD : EMPTY_BYTES
+}
+
+/** Runs the crypto; null means the input is invalid. Libraries signal bad points by throwing. */
+function precompileBody(id: number, input: Uint8Array): Uint8Array | null {
+  try {
+    switch (id) {
+      case 1: {
+        const d = rightPad(input, 128)
+        const v = bytesToBig(d.subarray(32, 64))
+        if (v !== 27n && v !== 28n) return EMPTY_BYTES
+        const a = recoverAddress(d.subarray(0, 32), Number(v) - 27, bytesToBig(d.subarray(64, 96)), bytesToBig(d.subarray(96, 128)))
+        return a === null ? EMPTY_BYTES : bigToBytes(a, 32)
+      }
+      case 2: return sha256(input)
+      case 3: { const o = new Uint8Array(32); o.set(ripemd160(input), 12); return o }
+      case 4: return input.slice()
+      case 5: return runModexp(input)
+      case 6: return BN254.add(rightPad(input, 128))
+      case 7: return BN254.mul(rightPad(input, 96))
+      case 8: return input.length % 192 !== 0 ? null : input.length === 0 ? TRUE_WORD : BN254.pairing(input)
+      case 9: return runBlake2f(input)
+      case 10: return runPointEvaluation(input)
+      case 11: return input.length !== 256 || !blsPadded(input, 256, 4) ? null : BLS.addG1(input)
+      case 12: return input.length === 0 || input.length % 160 !== 0 || !blsPadded(input, 160, 2) ? null : BLS.msmG1(input)
+      case 13: return input.length !== 512 || !blsPadded(input, 512, 8) ? null : BLS.addG2(input)
+      case 14: return input.length === 0 || input.length % 288 !== 0 || !blsPadded(input, 288, 4) ? null : BLS.msmG2(input)
+      case 15: return input.length === 0 || input.length % 384 !== 0 || !blsPadded(input, 384, 6) ? null : BLS.pairingCheck(input)
+      case 16: return input.length !== 64 || !blsPadded(input, 64, 1) ? null : BLS.mapFPtoG1(input)
+      case 17: return input.length !== 128 || !blsPadded(input, 128, 2) ? null : BLS.mapFP2toG2(input)
+      case 256: return runP256(input)
+      default: return null
+    }
+  } catch (_e) {
+    return null
+  }
+}
+
+export function precompileGas(id: number, input: Uint8Array, hf: number): bigint {
+  const n = input.length
+  switch (id) {
+    case 1: return 3000n
+    case 2: return 60n + 12n * wordsOf(n)
+    case 3: return 600n + 120n * wordsOf(n)
+    case 4: return 15n + 3n * wordsOf(n)
+    case 5: return modexpGas(input, hf)
+    case 6: return hf >= ISTANBUL ? 150n : 500n
+    case 7: return hf >= ISTANBUL ? 6000n : 40000n
+    case 8: return hf >= ISTANBUL ? 45000n + 34000n * toBig(Math.floor(n / 192)) : 100000n + 80000n * toBig(Math.floor(n / 192))
+    case 9: return n === 213 ? bytesToBig(input.subarray(0, 4)) : 0n
+    case 10: return 50000n
+    case 11: return 375n
+    case 12: return n === 0 || n % 160 !== 0 ? 0n : msmGas(input, 160, 12000n, G1_DISCOUNT)
+    case 13: return 600n
+    case 14: return n === 0 || n % 288 !== 0 ? 0n : msmGas(input, 288, 22500n, G2_DISCOUNT)
+    case 15: return 37700n + 32600n * toBig(Math.floor(n / 384))
+    case 16: return 5500n
+    case 17: return 23800n
+    default: return 6900n
+  }
+}
+
+export function runPrecompile(address: bigint, input: Uint8Array, gas: bigint, hf: number): PrecompileResult {
+  const id = Number(address)
+  const cost = precompileGas(id, input, hf)
+  if (refusedLength(id, input.length)) return precompileFailure("InvalidInput")
+  if (cost > gas) return precompileFailure(id === 5 && modexpRefused(input, hf) ? "InvalidInput" : "OutOfGas")
+  const output = precompileBody(id, input)
+  return output === null ? precompileFailure(badInputFault(id, input.length)) : { ok: true, gas: cost, output, fault: "" }
+}

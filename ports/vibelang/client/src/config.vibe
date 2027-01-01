@@ -1,0 +1,174 @@
+// Fork schedule from the JSON config file: `mode.trusted.hardfork` of
+// src/config.zig, with the same keys and errors.
+import { type BlobScheduleEntry, type ChainConfig, MAINNET_CONFIG, CANCUN, chainConfigForHardfork, validateBlobSchedule, validateForkOrder } from "./fork.vibe"
+import { BigNumberText } from "./json.vibe"
+import { U64_MAX } from "./bytes.vibe"
+import { toBig } from "./platform.ts"
+
+export error ConfigError { reason: string }
+
+const BLOCK_KEYS: readonly string[] = [
+  "homesteadBlock", "daoBlock", "tangerineWhistleBlock", "spuriousDragonBlock", "byzantiumBlock", "constantinopleBlock", "petersburgBlock", "istanbulBlock", "muirGlacierBlock",
+  "berlinBlock", "londonBlock", "arrowGlacierBlock", "grayGlacierBlock", "mergeBlock"
+]
+const TIME_KEYS: readonly string[] = ["shanghaiTimestamp", "cancunTimestamp", "pragueTimestamp", "osakaTimestamp"]
+
+type ConfigFields = Record<string, unknown>
+effect function configFields(v: unknown): ConfigFields!ConfigError {
+  if (typeof v !== "object" || v === null || Array.isArray(v) || v instanceof BigNumberText) throw new ConfigError({ reason: "expected an object" })
+  return v as ConfigFields
+}
+effect function configU64(key: string, v: unknown): bigint!ConfigError {
+  const n = typeof v === "bigint" ? v : v instanceof BigNumberText ? toBig(v.text) : -1n
+  if (n < 0n || n > U64_MAX) throw new ConfigError({ reason: "invalid value for " + key })
+  return n
+}
+effect function parseSchedule(v: unknown): BlobScheduleEntry[]!ConfigError {
+  if (!Array.isArray(v)) throw new ConfigError({ reason: "blobSchedule is not an array" })
+  const out: BlobScheduleEntry[] = []
+  for (const item of v) {
+    const o = try configFields(item)
+    for (const k of Object.keys(o)) if (!["timestamp", "target", "max", "baseFeeUpdateFraction"].includes(k)) throw new ConfigError({ reason: "unknown key " + k })
+    const timestamp = try configU64("timestamp", o.timestamp)
+    const target = try configU64("target", o.target)
+    const max = try configU64("max", o.max)
+    const fraction = try configU64("baseFeeUpdateFraction", o.baseFeeUpdateFraction)
+    out.push({ timestamp, target, max, fraction })
+  }
+  validateBlobSchedule(out) catch effect (e) => {
+    throw new ConfigError({ reason: e.reason })
+  }
+  return out
+}
+/** Overrides on the default schedule of the chain id. */
+export effect function hardforkOverrides(chainId: bigint, v: unknown): ChainConfig!ConfigError {
+  const base = chainId === 1n ? MAINNET_CONFIG : chainConfigForHardfork(CANCUN)
+  const o = try configFields(v)
+  const blocks = [...base.blocks]
+  const times = [...base.times]
+  let c = base
+  for (const key of Object.keys(o)) {
+    const b = BLOCK_KEYS.indexOf(key)
+    const t = TIME_KEYS.indexOf(key)
+    if (key === "blobSchedule") {
+      const blobSchedule = try parseSchedule(o[key])
+      c = { ...c, blobSchedule }
+      continue
+    }
+    const n = try configU64(key, o[key])
+    if (b >= 0) blocks[b] = n
+    else if (t >= 0) times[t] = n
+    else if (key === "mergeNetsplitBlock") c = { ...c, mergeNetsplitBlock: n }
+    else if (key === "secondsPerSlot") c = { ...c, secondsPerSlot: n }
+    else throw new ConfigError({ reason: "unknown key " + key })
+  }
+  c = { ...c, blocks, times }
+  validateForkOrder(c) catch effect (e) => {
+    throw new ConfigError({ reason: e.reason })
+  }
+  return c
+}
+/** A config file as command-line options, which the real ones override, and its fork overrides. */
+export interface FileSettings { readonly light: boolean; readonly engine: boolean; readonly options: readonly string[]; readonly mining: readonly string[]; readonly fork: readonly string[]; readonly hardfork: unknown }
+type FieldRule = readonly [key: string, option: string, kind: "text" | "maybe" | "u64" | "u16" | "u8" | "u32" | "wei" | "flag" | "network" | "hash"]
+/** An empty option marks a setting that this port does not have. */
+const RPC_RULES: readonly FieldRule[] = [["host", "--host", "text"], ["port", "--port", "u16"]]
+const ENGINE_RULES: readonly FieldRule[] = [["host", "--engine-host", "text"], ["port", "--engine-port", "u16"], ["jwtSecretFile", "--authrpc.jwtsecret", "maybe"]]
+const LIGHT_RULES: readonly FieldRule[] = [
+  ["network", "--network", "network"], ["consensusRpcUrl", "--consensus-rpc-url", "text"], ["executionRpcUrl", "--execution-rpc-url", "text"], ["checkpoint", "--checkpoint", "hash"],
+  ["checkpointDir", "--checkpoint-dir", "text"], ["maxCheckpointAgeSeconds", "--max-checkpoint-age-seconds", "u64"], ["strictCheckpointAge", "--strict-checkpoint-age", "flag"]
+]
+const TRUSTED_RULES: readonly FieldRule[] = [
+  ["chainId", "--chain-id", "u64"], ["coinbaseIndex", "--coinbase-index", "u8"], ["initialBalance", "--initial-balance", "wei"], ["gasPrice", "--gas-price", "wei"], ["baseFee", "--base-fee", "wei"],
+  ["blobBaseFee", "--blob-base-fee", "wei"], ["maxPriorityFeePerGas", "--max-priority-fee-per-gas", "wei"], ["blockGasLimit", "--block-gas-limit", "u64"], ["genesis", "--genesis", "maybe"],
+  ["chainRlp", "--chain-rlp", "maybe"], ["inMemory", "--in-memory", "flag"], ["network", "--network", "network"], ["chain", "--chain", "maybe"], ["engineSyncFallbackRpc", "", "maybe"], ["executionFixtureRpcDir", "", "maybe"],
+  ["datadir", "--datadir", "maybe"], ["storageEngine", "", "text"], ["syncMode", "", "text"], ["cacheMb", "", "u32"], ["era1Dir", "", "maybe"], ["bootnodes", "", "maybe"], ["p2pPort", "", "u16"], ["maxPeers", "", "u32"]
+]
+const KIND_LIMITS: Record<string, bigint> = { u8: 255n, u16: 65535n, u32: 4294967295n, u64: U64_MAX }
+const FILE_NETWORKS: readonly string[] = ["mainnet", "sepolia", "holesky", "hoodi"]
+/** The option text of one value; null for a value that sets nothing. */
+effect function fieldText(rule: FieldRule, v: unknown): (string | null)!ConfigError {
+  const [key, option, kind] = rule
+  const wrong = new ConfigError({ reason: "invalid value for " + key })
+  const limit = KIND_LIMITS[kind]
+  if (limit !== undefined) {
+    const n = try configU64(key, v)
+    if (n > limit) throw wrong
+    return String(n)
+  }
+  if (kind === "flag") {
+    if (typeof v !== "boolean") throw wrong
+    return v ? option : null
+  }
+  if (v === null && (kind === "maybe" || kind === "hash")) return null
+  if (typeof v !== "string") throw wrong
+  if (kind === "network" && !FILE_NETWORKS.includes(v)) throw wrong
+  if (kind === "hash" && !/^0x[0-9a-fA-F]{64}$/.test(v)) throw wrong
+  if (kind !== "wei") return v
+  // std.fmt.parseInt of a u256: a sign and single underscores between digits are allowed.
+  const digits = /^(?:\+?[0-9]+(?:_+[0-9]+)*|-0+)$/.test(v) ? v.replace(/[+_-]/g, "") : ""
+  if (digits === "" || toBig(digits) >= 1n << 256n) throw wrong
+  return digits
+}
+effect function fieldOptions(rules: readonly FieldRule[], o: ConfigFields, others: readonly string[]): string[]!ConfigError {
+  const out: string[] = []
+  for (const key of Object.keys(o)) {
+    if (others.includes(key)) continue
+    const rule = rules.find((r) => r[0] === key)
+    if (rule === undefined) throw new ConfigError({ reason: "unknown key " + key })
+    const text = try fieldText(rule, o[key])
+    if (text === null) continue
+    if (rule[1] === "") throw new ConfigError({ reason: "setting not supported by this port: " + key })
+    if (rule[2] === "flag") out.push(rule[1])
+    else out.push(rule[1], text)
+  }
+  return out
+}
+effect function miningOptions(v: unknown): string[]!ConfigError {
+  const o = try configFields(v)
+  for (const k of Object.keys(o)) if (k !== "type" && k !== "blockTime") throw new ConfigError({ reason: "unknown key " + k })
+  const type = o.type
+  if (type !== "auto" && type !== "manual" && type !== "interval") throw new ConfigError({ reason: "invalid value for type" })
+  if (o.blockTime === undefined) {
+    if (type === "interval") throw new ConfigError({ reason: "interval mining needs blockTime" })
+    return ["--mining", type]
+  }
+  const seconds = try configU64("blockTime", o.blockTime)
+  if (type !== "interval" || seconds === 0n) throw new ConfigError({ reason: "invalid value for blockTime" })
+  return ["--mining", type, "--block-time", String(seconds)]
+}
+effect function forkOptions(v: unknown): string[]!ConfigError {
+  if (v === null) return []
+  const o = try configFields(v)
+  for (const k of Object.keys(o)) if (k !== "url" && k !== "blockNumber" && k !== "follow") throw new ConfigError({ reason: "unknown key " + k })
+  if (typeof o.url !== "string") throw new ConfigError({ reason: "invalid value for url" })
+  if (o.follow !== undefined && typeof o.follow !== "boolean") throw new ConfigError({ reason: "invalid value for follow" })
+  if (o.follow === true) throw new ConfigError({ reason: "setting not supported by this port: follow" })
+  if (o.blockNumber === undefined) return ["--fork-url", o.url]
+  const number = try configU64("blockNumber", o.blockNumber)
+  return ["--fork-url", o.url, "--fork-block-number", String(number)]
+}
+/** `parseFileConfig`: every key is checked, whichever mode runs. */
+export effect function fileSettings(root: unknown): FileSettings!ConfigError {
+  const top = try configFields(root)
+  const mode = try configFields(top.mode)
+  const branch = Object.keys(mode)[0]
+  if (Object.keys(mode).length !== 1 || (branch !== "trusted" && branch !== "light")) throw new ConfigError({ reason: "mode needs trusted or light" })
+  for (const k of Object.keys(top)) if (k !== "rpc" && k !== "engineRpc" && k !== "mode") throw new ConfigError({ reason: "unknown key " + k })
+  const rpc = try configFields(top.rpc === undefined ? {} : top.rpc)
+  const engine = try configFields(top.engineRpc === undefined ? {} : top.engineRpc)
+  const rpcOptions = try fieldOptions(RPC_RULES, rpc, [])
+  const engineOptions = try fieldOptions(ENGINE_RULES, engine, [])
+  const common = [...rpcOptions, ...engineOptions]
+  const settings = try configFields(mode[branch])
+  if (branch === "light") {
+    if (top.engineRpc !== undefined) throw new ConfigError({ reason: "light mode has no engineRpc" })
+    const light = try fieldOptions(LIGHT_RULES, settings, [])
+    return { light: true, engine: false, options: [...common, ...light], mining: [], fork: [], hardfork: undefined }
+  }
+  if (settings.p2p !== undefined) throw new ConfigError({ reason: "setting not supported by this port: p2p" })
+  const trusted = try fieldOptions(TRUSTED_RULES, settings, ["mining", "fork", "hardfork"])
+  const mining = settings.mining === undefined ? [] : try miningOptions(settings.mining)
+  const upstream = settings.fork === undefined ? [] : try forkOptions(settings.fork)
+  return { light: false, engine: top.engineRpc !== undefined, options: [...common, ...trusted], mining, fork: upstream, hardfork: settings.hardfork }
+}

@@ -1,0 +1,116 @@
+// Hardfork order and activation schedule: src/hardfork_schedule.zig.
+export const FRONTIER = 0
+export const HOMESTEAD = 1
+export const DAO = 2
+export const TANGERINE_WHISTLE = 3
+export const SPURIOUS_DRAGON = 4
+export const BYZANTIUM = 5
+export const CONSTANTINOPLE = 6
+export const PETERSBURG = 7
+export const ISTANBUL = 8
+export const MUIR_GLACIER = 9
+export const BERLIN = 10
+export const LONDON = 11
+export const ARROW_GLACIER = 12
+export const GRAY_GLACIER = 13
+export const MERGE = 14
+export const SHANGHAI = 15
+export const CANCUN = 16
+export const PRAGUE = 17
+export const OSAKA = 18
+export const AMSTERDAM = 19
+export const FORK_NAMES: string[] = ["FRONTIER", "HOMESTEAD", "DAO", "TANGERINE_WHISTLE", "SPURIOUS_DRAGON", "BYZANTIUM",
+  "CONSTANTINOPLE", "PETERSBURG", "ISTANBUL", "MUIR_GLACIER", "BERLIN", "LONDON", "ARROW_GLACIER", "GRAY_GLACIER",
+  "MERGE", "SHANGHAI", "CANCUN", "PRAGUE", "OSAKA", "AMSTERDAM"]
+
+export error ScheduleError { reason: string }
+
+export const GAS_PER_BLOB = 131072n
+export const MAX_BLOB_SCHEDULE_ENTRIES = 32
+export const UNSCHEDULED = (1n << 64n) - 1n
+export const MAX_BLOBS_PER_BLOCK_LIMIT = UNSCHEDULED / GAS_PER_BLOB
+
+export interface BlobConfig { readonly target: bigint; readonly max: bigint; readonly fraction: bigint }
+export interface BlobScheduleEntry extends BlobConfig { readonly timestamp: bigint }
+
+export const CANCUN_BLOBS: BlobConfig = { target: 3n, max: 6n, fraction: 3338477n }
+export const PRAGUE_BLOBS: BlobConfig = { target: 6n, max: 9n, fraction: 5007716n }
+export const OSAKA_BLOBS: BlobConfig = { target: 6n, max: 9n, fraction: 5007716n }
+export const MAINNET_BPO1: BlobScheduleEntry = { timestamp: 1765290071n, target: 10n, max: 15n, fraction: 8346193n }
+export const MAINNET_BPO2: BlobScheduleEntry = { timestamp: 1767747671n, target: 14n, max: 21n, fraction: 11684671n }
+
+/** `blocks` holds the activation block of HOMESTEAD..MERGE, `times` the activation time of SHANGHAI..AMSTERDAM. */
+export interface ChainConfig {
+  readonly blocks: readonly bigint[]
+  readonly times: readonly bigint[]
+  readonly mergeNetsplitBlock: bigint | null
+  readonly secondsPerSlot: bigint
+  readonly cancunBlobs: BlobConfig
+  readonly pragueBlobs: BlobConfig
+  readonly osakaBlobs: BlobConfig
+  readonly blobSchedule: readonly BlobScheduleEntry[]
+  readonly depositContract: bigint | null
+}
+
+export const MAINNET_CONFIG: ChainConfig = {
+  blocks: [1150000n, 1920000n, 2463000n, 2675000n, 4370000n, 7280000n, 7280000n, 9069000n, 9200000n, 12244000n,
+    12965000n, 13773000n, 15050000n, 15537394n],
+  times: [1681338455n, 1710338135n, 1746612311n, 1764798551n, UNSCHEDULED],
+  mergeNetsplitBlock: null,
+  secondsPerSlot: 12n,
+  cancunBlobs: CANCUN_BLOBS,
+  pragueBlobs: PRAGUE_BLOBS,
+  osakaBlobs: OSAKA_BLOBS,
+  blobSchedule: [MAINNET_BPO1, MAINNET_BPO2],
+  depositContract: null
+}
+
+/** Every fork through `fork` active from genesis; later forks unscheduled. */
+export function chainConfigForHardfork(hf: number): ChainConfig {
+  const at = (f: number): bigint => hf >= f ? 0n : UNSCHEDULED
+  return {
+    ...MAINNET_CONFIG,
+    blocks: Array.from({ length: 14 }, (_x, i) => at(HOMESTEAD + i)),
+    times: Array.from({ length: 5 }, (_x, i) => at(SHANGHAI + i)),
+    blobSchedule: []
+  }
+}
+
+export function resolveHardfork(c: ChainConfig, block: bigint, time: bigint): number {
+  // The first unscheduled or future fork does not stop the scan: like the Zig
+  // resolver, the latest activated fork wins.
+  for (let i = c.times.length - 1; i >= 0; i--) {
+    const t = c.times[i]!
+    if (t !== UNSCHEDULED && time >= t) return SHANGHAI + i
+  }
+  for (let i = c.blocks.length - 1; i >= 0; i--) {
+    const b = c.blocks[i]!
+    if (b !== UNSCHEDULED && block >= b) return HOMESTEAD + i
+  }
+  return FRONTIER
+}
+
+export effect function validateBlobConfig(c: BlobConfig): void!ScheduleError {
+  if (c.max === 0n || c.target > c.max || c.max > MAX_BLOBS_PER_BLOCK_LIMIT || c.fraction === 0n) {
+    throw new ScheduleError({ reason: "InvalidBlobScheduleEntry" })
+  }
+}
+export effect function validateBlobSchedule(entries: readonly BlobScheduleEntry[]): void!ScheduleError {
+  if (entries.length > MAX_BLOB_SCHEDULE_ENTRIES) throw new ScheduleError({ reason: "TooManyBlobScheduleEntries" })
+  for (let i = 0; i < entries.length; i++) {
+    try validateBlobConfig(entries[i]!)
+    if (i > 0 && entries[i]!.timestamp <= entries[i - 1]!.timestamp) throw new ScheduleError({ reason: "UnorderedBlobSchedule" })
+  }
+}
+export effect function validateForkOrder(c: ChainConfig): void!ScheduleError {
+  for (let i = 1; i < c.blocks.length; i++) {
+    if (c.blocks[i]! < c.blocks[i - 1]!) throw new ScheduleError({ reason: "UnorderedBlockForks" })
+  }
+  for (let i = 1; i < c.times.length; i++) {
+    if (c.times[i]! < c.times[i - 1]!) throw new ScheduleError({ reason: "UnorderedTimestampForks" })
+  }
+  for (const e of c.blobSchedule) {
+    const osaka = c.times[OSAKA - SHANGHAI]!
+    if (osaka === UNSCHEDULED || e.timestamp < osaka) throw new ScheduleError({ reason: "BlobScheduleBeforeOsaka" })
+  }
+}

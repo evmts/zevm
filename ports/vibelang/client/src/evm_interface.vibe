@@ -1,0 +1,129 @@
+// The contract between the client and an EVM. Counterpart of
+// src/evm_backend.zig (`ExecutionRequest`, `ExecutionResult`, `Backend`) and
+// src/host_adapter.zig (`HostAdapter`). The built-in interpreter implements
+// `EvmBackend`. A separate Guillotine backend needs an adapter to this interface.
+//
+// Conventions: addresses, slots and words are non-negative bigints; byte
+// strings are borrowed for the duration of `execute` and must not be mutated
+// or retained; all u64 quantities (gas, nonce) are exact bigints.
+
+export interface EvmLog { readonly address: bigint; readonly topics: readonly bigint[]; readonly data: Uint8Array }
+
+export interface EvmHost {
+  /** In the state at all (pre-EIP-161 existence). */
+  exists(a: bigint): boolean
+  /** Zero nonce, zero balance, no code; true for absent accounts. */
+  isEmpty(a: bigint): boolean
+  getBalance(a: bigint): bigint
+  getNonce(a: bigint): bigint
+  setNonce(a: bigint, n: bigint): void
+  getCode(a: bigint): Uint8Array
+  setCode(a: bigint, code: Uint8Array): void
+  /** keccak256 of the code; 0 when the account is absent. */
+  getCodeHash(a: bigint): bigint
+  hasStorage(a: bigint): boolean
+  getStorage(a: bigint, slot: bigint): bigint
+  setStorage(a: bigint, slot: bigint, v: bigint): void
+  /** Value at the start of the transaction. */
+  getOriginalStorage(a: bigint, slot: bigint): bigint
+  /** Moves value, creating the recipient. The EVM checks the balance first. */
+  transfer(from: bigint, to: bigint, v: bigint): void
+  setBalance(a: bigint, v: bigint): void
+  /** Starts a contract account: keeps balance, marks it created in this transaction. */
+  createContract(a: bigint): void
+  createdInTransaction(a: bigint): boolean
+  /** Schedules deletion at the end of the transaction; false if already scheduled. */
+  scheduleDestruct(a: bigint): boolean
+  /** EIP-161 touch. */
+  touch(a: bigint): void
+  /** EIP-2929. Return true when the entry was cold, and warm it. */
+  accessAddress(a: bigint): boolean
+  accessSlot(a: bigint, slot: bigint): boolean
+  /** The EVM then also reports accesses on forks before Berlin, ignoring the results (eth_createAccessList). */
+  readonly tracksAccess: boolean
+  getTransient(a: bigint, slot: bigint): bigint
+  setTransient(a: bigint, slot: bigint, v: bigint): void
+  addLog(log: EvmLog): void
+  /** Opaque journal position; `revertTo` undoes everything after it. */
+  snapshot(): number
+  revertTo(id: number): void
+  blockHash(n: bigint): bigint
+}
+
+export interface EvmBlock {
+  readonly chainId: bigint
+  readonly number: bigint
+  readonly timestamp: bigint
+  readonly coinbase: bigint
+  readonly gasLimit: bigint
+  readonly baseFee: bigint
+  readonly blobBaseFee: bigint
+  readonly difficulty: bigint
+  readonly prevRandao: bigint
+}
+
+/** One frame as a tracer sees it; `stack` holds `depth` live words. All views are borrowed. */
+export interface EvmStep {
+  readonly pc: number
+  readonly op: number
+  readonly gas: bigint
+  /** 1 for the outermost frame. */
+  readonly depth: number
+  readonly refund: number
+  readonly address: bigint
+  readonly stack: readonly bigint[]
+  readonly stackSize: number
+  readonly memory: Uint8Array
+  readonly memorySize: number
+  readonly returnData: Uint8Array
+}
+/** Optional observer of one execution (guillotine-mini src/inspector.zig). `kind` is the opcode that opens the frame. */
+export interface EvmTracer {
+  enter(kind: number, from: bigint, to: bigint, value: bigint, gas: bigint, input: Uint8Array): void
+  /** `error` is empty on success. */
+  exit(success: boolean, gasLeft: bigint, output: Uint8Array, error: string, created: bigint | null): void
+  step(s: EvmStep): void
+  /** After the opcode, nested frames included. `cost` counts gas forwarded to a call. */
+  stepEnd(op: number, address: bigint, cost: bigint, error: string): void
+  storage(address: bigint, slot: bigint, value: bigint): void
+  log(l: EvmLog): void
+  selfDestruct(address: bigint, beneficiary: bigint, balance: bigint): void
+}
+
+export interface EvmRequest {
+  readonly host: EvmHost
+  readonly hf: number
+  readonly block: EvmBlock
+  readonly caller: bigint
+  /** Null for contract creation. */
+  readonly to: bigint | null
+  readonly value: bigint
+  /** Calldata, or init code for a creation. */
+  readonly input: Uint8Array
+  /** Gas limit minus intrinsic gas. */
+  readonly gas: bigint
+  readonly gasPrice: bigint
+  readonly blobHashes: readonly bigint[]
+  /** Address of the contract to create; the client derives it from the nonce. */
+  readonly createAddress: bigint
+  readonly tracer?: EvmTracer | null
+  /** Addresses that act as the precompile given, or, for null, succeed with no output and no cost. */
+  readonly movedPrecompiles?: ReadonlyMap<bigint, bigint | null> | null
+}
+
+export interface EvmResult {
+  readonly success: boolean
+  /** True when execution ended in REVERT. */
+  readonly reverted: boolean
+  readonly gasLeft: bigint
+  readonly refund: bigint
+  readonly output: Uint8Array
+  /** Exceptional halt name, or "" . */
+  readonly halt: string
+}
+
+/** The backend applies its own state changes through the host and undoes them on failure. */
+export interface EvmBackend {
+  readonly name: string
+  execute(r: EvmRequest): EvmResult
+}

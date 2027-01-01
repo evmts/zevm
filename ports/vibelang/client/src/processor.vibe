@@ -1,0 +1,237 @@
+// Transaction validation and execution: src/tx_processor.zig.
+import { type EvmBackend, type EvmBlock, type EvmLog, type EvmTracer } from "./evm_interface.vibe"
+import { type BalanceChange, type WorldState } from "./state.vibe"
+import { EMPTY_BYTES, U256_MAX, U64_MAX, bigToBytes, concatBytes } from "./bytes.vibe"
+import { keccakBytes } from "./crypto.vibe"
+import { createAddressOf, delegationTarget, MAX_INITCODE } from "./interpreter.vibe"
+import { lastPrecompile, P256_ADDRESS } from "./precompiles.vibe"
+import { TX_LEGACY, TX_ACCESS_LIST, TX_DYNAMIC_FEE, TX_BLOB, TX_SET_CODE, MAX_BLOBS_PER_TRANSACTION, recoverAuthority, type Transaction } from "./transaction.vibe"
+import { HOMESTEAD, SPURIOUS_DRAGON, ISTANBUL, BERLIN, LONDON, SHANGHAI, CANCUN, PRAGUE, OSAKA, GAS_PER_BLOB } from "./fork.vibe"
+import { toBig } from "./platform.ts"
+
+export const MAX_TRANSACTION_GAS = 16777216n
+const AUTH_GAS = 25000n
+const AUTH_REFUND = 12500n
+
+/** `reason` is the Zig `TxError` name. */
+export error TxError { reason: string }
+
+export interface Receipt {
+  readonly type: number
+  readonly success: boolean
+  /** Post-transaction state root before Byzantium. */
+  readonly root: Uint8Array | null
+  readonly gasUsed: bigint
+  readonly cumulativeGas: bigint
+  readonly bloom: Uint8Array
+  readonly logs: readonly EvmLog[]
+  readonly contractAddress: bigint | null
+  readonly effectiveGasPrice: bigint
+  readonly blobGasUsed: bigint
+  readonly blobGasPrice: bigint
+  readonly output: Uint8Array
+  readonly halt: string
+}
+
+/** Relaxed checks for non-validating simulations (eth_call, eth_estimateGas). */
+export interface TxOptions {
+  readonly development?: boolean
+  readonly skipSenderCheck: boolean
+  readonly skipNonce: boolean
+  readonly skipFees: boolean
+  readonly skipGasCap: boolean
+  readonly blockGasLeft: bigint
+  readonly blockBlobGasLeft: bigint
+  readonly tracer: EvmTracer | null
+  readonly movedPrecompiles?: ReadonlyMap<bigint, bigint | null>
+  /** Receives the balance writes of the execution, fees excluded. */
+  readonly balances?: BalanceChange[]
+}
+export const STRICT_OPTIONS: TxOptions = { skipSenderCheck: false, skipNonce: false, skipFees: false, skipGasCap: false, blockGasLeft: U64_MAX, blockBlobGasLeft: U64_MAX, tracer: null }
+
+function zeroByteCount(data: Uint8Array): number { let n = 0; for (let i = 0; i < data.length; i++) if (data[i] === 0) n++; return n }
+
+export function transactionTypeSupported(type: number, hf: number): boolean {
+  switch (type) {
+    case TX_LEGACY: return true
+    case TX_ACCESS_LIST: return hf >= BERLIN
+    case TX_DYNAMIC_FEE: return hf >= LONDON
+    case TX_BLOB: return hf >= CANCUN
+    case TX_SET_CODE: return hf >= PRAGUE
+    default: return false
+  }
+}
+
+/** Gas charged before execution, including access and authorization lists. */
+export function intrinsicGas(tx: Transaction, hf: number): bigint {
+  const zeros = zeroByteCount(tx.data)
+  let gas = 21000 + 4 * zeros + (hf < ISTANBUL ? 68 : 16) * (tx.data.length - zeros)
+  if (tx.to === null) {
+    if (hf >= HOMESTEAD) gas += 32000
+    if (hf >= SHANGHAI) gas += 2 * Math.ceil(tx.data.length / 32)
+  }
+  for (const e of tx.accessList) gas += 2400 + 1900 * e.slots.length
+  return toBig(gas) + AUTH_GAS * toBig(tx.authorizations.length)
+}
+/** EIP-7623 calldata floor; zero before Prague. */
+export function calldataFloor(data: Uint8Array, hf: number): bigint {
+  if (hf < PRAGUE) return 0n
+  const zeros = zeroByteCount(data)
+  return 21000n + 10n * toBig(zeros + 4 * (data.length - zeros))
+}
+/** The refund cap applies to the gas before the floor; the floor applies last. */
+export function effectiveGasUsed(used: bigint, floor: bigint, refund: bigint, hf: number): bigint {
+  const cap = used / (hf >= LONDON ? 5n : 2n)
+  const net = used - (refund < cap ? refund : cap)
+  return net > floor ? net : floor
+}
+
+export function logsBloom(logs: readonly EvmLog[]): Uint8Array {
+  const bloom = new Uint8Array(256)
+  for (const l of logs) {
+    addToBloom(bloom, bigToBytes(l.address, 20))
+    for (const t of l.topics) addToBloom(bloom, bigToBytes(t, 32))
+  }
+  return bloom
+}
+export function bloomContains(bloom: Uint8Array, value: Uint8Array): boolean {
+  const one = new Uint8Array(256)
+  addToBloom(one, value)
+  return one.every((x, i) => (bloom[i]! & x) === x)
+}
+function addToBloom(bloom: Uint8Array, value: Uint8Array): void {
+  const h = keccakBytes(value)
+  for (let i = 0; i < 6; i += 2) {
+    const bit = ((h[i]! << 8) | h[i + 1]!) & 2047
+    bloom[255 - (bit >> 3)]! |= 1 << (bit & 7)
+  }
+}
+
+function isDelegated(code: Uint8Array): boolean { return delegationTarget(code) >= 0n }
+
+/** Applies EIP-7702 tuples; returns the refund for authorities that existed. */
+function applyAuthorizations(state: WorldState, tx: Transaction, chainId: bigint): bigint {
+  let refund = 0n
+  for (const a of tx.authorizations) {
+    if ((a.chainId !== 0n && a.chainId !== chainId) || a.nonce === U64_MAX) continue
+    const authority = recoverAuthority(a)
+    if (authority === null) continue
+    state.accessAddress(authority)
+    const code = state.getCode(authority)
+    if (code.length !== 0 && !isDelegated(code)) continue
+    if (state.getNonce(authority) !== a.nonce) continue
+    if (state.exists(authority)) refund += AUTH_REFUND
+    state.setCode(authority, a.address === 0n ? EMPTY_BYTES : concatBytes([new Uint8Array([0xef, 1, 0]), bigToBytes(a.address, 20)]))
+    state.setNonce(authority, a.nonce + 1n)
+    state.touch(authority)
+  }
+  return refund
+}
+
+/**
+ * Checks everything that can reject a transaction, before any state change.
+ * Returns the intrinsic gas.
+ */
+export effect function validateTransaction(state: WorldState, tx: Transaction, sender: bigint, block: EvmBlock, hf: number, o: TxOptions): bigint!TxError {
+  if (!o.skipGasCap && hf >= OSAKA && tx.gasLimit > MAX_TRANSACTION_GAS) throw new TxError({ reason: "TransactionGasLimitExceeded" })
+  if (!transactionTypeSupported(tx.type, hf)) throw new TxError({ reason: "UnsupportedTransactionType" })
+  if (tx.gasLimit > block.gasLimit || tx.gasLimit > o.blockGasLeft) throw new TxError({ reason: "BlockGasLimitExceeded" })
+  if (tx.to === null) {
+    if (hf >= SHANGHAI && tx.data.length > MAX_INITCODE) throw new TxError({ reason: "InitcodeTooLarge" })
+    if (tx.type === TX_BLOB || tx.type === TX_SET_CODE) throw new TxError({ reason: "ContractCreationNotAllowed" })
+  }
+  if (!o.skipFees && tx.type === TX_SET_CODE && tx.authorizations.length === 0) throw new TxError({ reason: "EmptyAuthorizationList" })
+  if (!o.skipSenderCheck) {
+    const code = state.getCode(sender)
+    if (code.length !== 0 && !(hf >= PRAGUE && isDelegated(code))) throw new TxError({ reason: "SenderNotEOA" })
+  }
+  const nonce = state.getNonce(sender)
+  if (!o.skipNonce && (nonce !== tx.nonce || nonce === U64_MAX)) throw new TxError({ reason: "NonceMismatch" })
+  const intrinsic = intrinsicGas(tx, hf)
+  if (intrinsic > tx.gasLimit || calldataFloor(tx.data, hf) > tx.gasLimit) throw new TxError({ reason: "IntrinsicGasExceedsLimit" })
+  const baseFee = hf >= LONDON ? block.baseFee : 0n
+  if (!o.skipFees) {
+    if (tx.maxPriorityFee > tx.maxFee) throw new TxError({ reason: "TipExceedsFeeCap" })
+    if (tx.maxFee < baseFee) throw new TxError({ reason: "GasPriceBelowBaseFee" })
+  }
+  let blobCost = 0n
+  if (tx.type === TX_BLOB) {
+    const blobs = tx.blobHashes.length
+    if (hf >= OSAKA && blobs > MAX_BLOBS_PER_TRANSACTION) throw new TxError({ reason: "TooManyBlobs" })
+    const blobGas = toBig(blobs) * GAS_PER_BLOB
+    if (blobGas > o.blockBlobGasLeft) throw new TxError({ reason: "TooManyBlobs" })
+    if (!o.skipFees) {
+      if (blobs === 0) throw new TxError({ reason: "EmptyBlobHashes" })
+      for (const h of tx.blobHashes) if (h >> 248n !== 1n) throw new TxError({ reason: "InvalidBlobVersionedHash" })
+      if (tx.maxBlobFee < block.blobBaseFee) throw new TxError({ reason: "GasPriceBelowBaseFee" })
+    }
+    blobCost = blobGas * tx.maxBlobFee
+  }
+  const balance = state.getBalance(sender)
+  const total = tx.value + tx.gasLimit * tx.maxFee + blobCost
+  if (balance < (o.skipFees ? tx.value : total) || (!o.skipFees && total > U256_MAX)) throw new TxError({ reason: "InsufficientBalance" })
+  return intrinsic
+}
+
+/**
+ * Validates and executes one transaction. Fees and the nonce persist
+ * whatever the outcome; the backend undoes its own changes on failure.
+ */
+export effect function processTransaction(state: WorldState, evm: EvmBackend, tx: Transaction, sender: bigint, block: EvmBlock, hf: number, o: TxOptions, cumulative: bigint): Receipt!TxError {
+  const intrinsic = try validateTransaction(state, tx, sender, block, hf, o)
+  const start = state.snapshot()
+  state.beginTransaction()
+  const baseFee = hf >= LONDON ? block.baseFee : 0n
+  const capped = baseFee + tx.maxPriorityFee
+  const price = tx.type >= TX_DYNAMIC_FEE ? (capped < tx.maxFee ? capped : tx.maxFee) : tx.gasPrice
+  const blobGas = tx.type === TX_BLOB ? toBig(tx.blobHashes.length) * GAS_PER_BLOB : 0n
+  // A simulation whose sender cannot pay runs without fees, as the Zig client does.
+  const balance = state.getBalance(sender)
+  const charged = !o.skipFees || balance >= tx.value + tx.gasLimit * tx.maxFee + blobGas * tx.maxBlobFee
+  const paidPrice = charged ? price : 0n
+  state.setBalance(sender, balance - paidPrice * tx.gasLimit - (charged ? blobGas * block.blobBaseFee : 0n))
+  const nonce = state.getNonce(sender)
+  state.setNonce(sender, nonce + 1n)
+  if (hf >= BERLIN) {
+    state.accessAddress(sender)
+    if (tx.to !== null) state.accessAddress(tx.to)
+    if (hf >= SHANGHAI) state.accessAddress(block.coinbase)
+    for (let i = lastPrecompile(hf); i > 0; i--) state.accessAddress(toBig(i))
+    if (hf >= OSAKA) state.accessAddress(P256_ADDRESS)
+    for (const e of tx.accessList) {
+      state.accessAddress(e.address)
+      for (const s of e.slots) state.accessSlot(e.address, s)
+    }
+  }
+  const authRefund = tx.type === TX_SET_CODE ? applyAuthorizations(state, tx, block.chainId) : 0n
+  const createAddress = tx.to === null ? createAddressOf(sender, nonce) : 0n
+  if (o.balances !== undefined) state.balanceLog = o.balances
+  const r = evm.execute({
+    host: state, hf, block, caller: sender, to: tx.to, value: tx.value, input: tx.data, gas: tx.gasLimit - intrinsic,
+    gasPrice: paidPrice, blobHashes: tx.blobHashes, createAddress, tracer: o.tracer, movedPrecompiles: o.movedPrecompiles === undefined ? null : o.movedPrecompiles
+  })
+  state.balanceLog = null
+  // A creation returns the code it deployed, read before a self-destruct takes effect.
+  const output = tx.to === null && r.success ? state.getCode(createAddress) : r.output
+  const used = effectiveGasUsed(tx.gasLimit - r.gasLeft, calldataFloor(tx.data, hf), r.refund + authRefund, hf)
+  state.setBalance(sender, state.getBalance(sender) + paidPrice * (tx.gasLimit - used))
+  state.touch(sender)
+  const tip = paidPrice > baseFee ? paidPrice - baseFee : 0n
+  // The development backend returns the frame after deleting destroyed and
+  // touched-empty accounts. Block validation uses the consensus order below.
+  if (o.development === true) {
+    for (const a of state.destructed) state.deleteAccount(a)
+    if (hf >= SPURIOUS_DRAGON) state.clearTouchedEmpty()
+  }
+  if (tip > 0n || hf < SPURIOUS_DRAGON) state.setBalance(block.coinbase, state.getBalance(block.coinbase) + tip * used)
+  state.touch(block.coinbase)
+  if (o.development !== true) for (const a of state.destructed) state.deleteAccount(a)
+  if (hf >= SPURIOUS_DRAGON) state.clearTouchedEmpty()
+  const logs = state.logs
+  state.endTransaction(start)
+  return {
+    type: tx.type, success: r.success, root: null, gasUsed: used, cumulativeGas: cumulative + used, bloom: logsBloom(logs), logs,
+    contractAddress: tx.to === null ? createAddress : null, effectiveGasPrice: price, blobGasUsed: blobGas,
+    blobGasPrice: tx.type === TX_BLOB ? block.blobBaseFee : 0n, output, halt: r.halt
+  }
+}

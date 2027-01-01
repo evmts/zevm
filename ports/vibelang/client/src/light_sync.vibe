@@ -1,0 +1,153 @@
+// Follows the consensus chain from a trusted checkpoint (src/consensus_sync.zig).
+// Every answer of a beacon endpoint is verified before it changes the store.
+import { type LightHeader, type LightStore, type LightUpdate, LightClientError, applyUpdate, forceUpdate, openStore, syncPeriod, verifyBootstrap, verifyUpdate } from "./light_client.vibe"
+import { type BeaconNetwork, MAX_UPDATES, SECONDS_PER_SLOT, getBeaconHeader, getBootstrap, getFinalityUpdate, getGenesisRoot, getOptimisticUpdate, getUpdates } from "./beacon.vibe"
+import { bytesEqual } from "./bytes.vibe"
+import { toBig, unixSeconds, writeError } from "./platform.ts"
+
+export interface SyncEngine {
+  readonly network: BeaconNetwork; readonly endpoints: readonly string[]; readonly maxAge: bigint; readonly strictAge: boolean
+  active: number
+  store: LightStore | null
+  /** The newest finalized header that a finality proof covers. */
+  verified: LightHeader | null
+  checkpoint: Uint8Array | null
+  /** False until the first full sync has ended. */
+  synced: boolean
+  failures: number
+  lastSlot: bigint | null
+}
+export function newSyncEngine(network: BeaconNetwork, endpoints: readonly string[], maxAge: bigint, strictAge: boolean): SyncEngine {
+  return { network, endpoints, maxAge, strictAge, active: 0, store: null, verified: null, checkpoint: null, synced: false, failures: 0, lastSlot: null }
+}
+/** A copy to work on, so that a failed step leaves the original as it was. */
+export function copyEngine(e: SyncEngine): SyncEngine { return { ...e, store: e.store === null ? null : { ...e.store } } }
+/** The URLs of a comma-separated list (src/light_endpoints.zig); a list of blanks counts as one endpoint that never answers. */
+export function endpointList(text: string): string[] {
+  const urls = text.split(",").map((s) => s.trim()).filter((s) => s !== "")
+  return urls.length === 0 && text !== "" ? [""] : urls
+}
+export function slotNow(n: BeaconNetwork): bigint {
+  const now = unixSeconds()
+  return now <= n.genesisTime ? 0n : (now - n.genesisTime) / SECONDS_PER_SLOT
+}
+function syncFailure(reason: string): LightClientError { return new LightClientError({ reason }) }
+/** `isBeaconEndpointFailure`: a checkpoint that is too old is too old at every endpoint. */
+function nextEndpoint(e: SyncEngine, phase: string, reason: string, attempt: number): boolean {
+  if (attempt + 1 >= e.endpoints.length || reason === "CheckpointTooOld") return false
+  e.active = (e.active + 1) % e.endpoints.length
+  writeError("beacon endpoint failover phase=" + phase + " error=" + reason + " to_index=" + String(e.active))
+  return true
+}
+
+function forceIfDue(e: SyncEngine, now: bigint): void {
+  const s = e.store!
+  const checkpoint = forceUpdate(e.network.spec, s, now)
+  if (checkpoint !== null) { e.checkpoint = checkpoint; e.verified = s.finalized }
+}
+function applyVerified(e: SyncEngine, u: LightUpdate): void {
+  const s = e.store!
+  const before = s.finalized.beacon.slot
+  const checkpoint = applyUpdate(e.network.spec, s, u)
+  if (s.finalized.beacon.slot > before) e.verified = s.finalized
+  if (checkpoint !== null) e.checkpoint = checkpoint
+}
+effect function checkUpdate(e: SyncEngine, u: LightUpdate): void!LightClientError {
+  const s = e.store!
+  const spec = e.network.spec
+  const now = slotNow(e.network)
+  const known = syncPeriod(spec, s.finalized.beacon.slot) + (s.nextCommittee === null ? 0n : 1n)
+  if (u.signatureSlot <= now && syncPeriod(spec, u.signatureSlot) > known) forceIfDue(e, now)
+  try verifyUpdate(spec, s, u, now)
+}
+/** The reason an update is refused, or null. */
+effect function refusal(e: SyncEngine, u: LightUpdate): string | null { let why: string | null = null; checkUpdate(e, u) catch (x) => { why = x.reason }; return why }
+
+effect function followPeriods(e: SyncEngine, endpoint: string): void!LightClientError {
+  const spec = e.network.spec
+  const last = syncPeriod(spec, slotNow(e.network))
+  let cursor = syncPeriod(spec, e.store!.finalized.beacon.slot)
+  while (cursor <= last) {
+    const left = last - cursor + 1n
+    const size = left > 128n ? MAX_UPDATES : Number(left)
+    const updates = try getUpdates(endpoint, cursor, size)
+    if (updates.length > size) throw syncFailure("TooManyLightClientUpdates")
+    for (const u of updates) {
+      const why = try refusal(e, u)
+      if (why === null) applyVerified(e, u)
+      else if (why !== "NotRelevant") throw syncFailure(why)
+    }
+    if (updates.length < size) break
+    cursor += toBig(updates.length)
+  }
+}
+effect function followLatest(e: SyncEngine, endpoint: string): void!LightClientError {
+  const s = e.store!
+  const f = try getFinalityUpdate(endpoint)
+  const finality = try refusal(e, f)
+  if (finality === null) applyVerified(e, f)
+  else if (finality !== "NotRelevant" && !(finality === "InvalidPeriod" && f.signatureSlot <= s.finalized.beacon.slot)) throw syncFailure(finality)
+  const o = try getOptimisticUpdate(endpoint)
+  const optimistic = try refusal(e, o)
+  const newer = o.attested.beacon.slot > s.optimistic.beacon.slot
+  if (optimistic === null) { if (newer) applyVerified(e, o) }
+  else if (newer || (optimistic !== "NotRelevant" && optimistic !== "InvalidPeriod")) throw syncFailure(optimistic)
+}
+effect function checkAge(e: SyncEngine, endpoint: string, checkpoint: Uint8Array, slot: bigint): void!LightClientError {
+  const genesisRoot = try getGenesisRoot(endpoint)
+  const h = try getBeaconHeader(endpoint, checkpoint)
+  if (!bytesEqual(genesisRoot, e.network.spec.genesisRoot)) throw syncFailure("ConsensusNetworkMismatch")
+  if (!bytesEqual(h.root, checkpoint)) throw syncFailure("CheckpointRootMismatch")
+  if (h.slot !== slot) throw syncFailure("CheckpointSlotMismatch")
+  const age = unixSeconds() - (e.network.genesisTime + slot * SECONDS_PER_SLOT)
+  if (age <= e.maxAge) return
+  writeError("checkpoint too old age=" + String(age) + " maxCheckpointAgeSeconds=" + String(e.maxAge) + " strictCheckpointAge=" + String(e.strictAge))
+  if (e.strictAge) throw syncFailure("CheckpointTooOld")
+}
+effect function syncAt(e: SyncEngine, endpoint: string, checkpoint: Uint8Array): void!LightClientError {
+  const b = try getBootstrap(endpoint, checkpoint)
+  try verifyBootstrap(e.network.spec, b, checkpoint)
+  try checkAge(e, endpoint, checkpoint, b.header.beacon.slot)
+  e.store = openStore(b)
+  e.verified = b.header
+  e.checkpoint = null
+  e.synced = false
+  e.failures = 0
+  e.lastSlot = null
+  try followPeriods(e, endpoint)
+  try followLatest(e, endpoint)
+  forceIfDue(e, slotNow(e.network))
+  if (e.checkpoint === null) e.checkpoint = checkpoint
+}
+/** Starts over from a checkpoint; tries each endpoint once. Returns the reason of a failure. */
+export effect function syncFrom(e: SyncEngine, checkpoint: Uint8Array): string | null {
+  for (let attempt = 0; ; attempt++) {
+    let why: string | null = null
+    syncAt(e, e.endpoints[e.active]!, checkpoint) catch (x) => { why = x.reason }
+    if (why === null) { e.synced = true; return null }
+    if (!nextEndpoint(e, "initial", why, attempt)) return why
+  }
+}
+effect function advanceAt(e: SyncEngine, endpoint: string, now: bigint): void!LightClientError {
+  const spec = e.network.spec
+  const s = e.store!
+  forceIfDue(e, now)
+  if (syncPeriod(spec, now) > syncPeriod(spec, s.finalized.beacon.slot)) try followPeriods(e, endpoint)
+  try followLatest(e, endpoint)
+  if (s.nextCommittee !== null) return
+  const updates = try getUpdates(endpoint, syncPeriod(spec, s.finalized.beacon.slot), 1)
+  if (updates.length !== 1) return
+  const why = try refusal(e, updates[0]!)
+  if (why === null) applyVerified(e, updates[0]!)
+}
+/** Moves to the current slot, at most once per slot; returns the reason of a failure. */
+export effect function advanceSync(e: SyncEngine): string | null {
+  const now = slotNow(e.network)
+  if (e.lastSlot === now && e.failures === 0) return null
+  for (let attempt = 0; ; attempt++) {
+    let why: string | null = null
+    advanceAt(e, e.endpoints[e.active]!, now) catch (x) => { why = x.reason }
+    if (why === null) { e.failures = 0; e.lastSlot = now; return null }
+    if (!nextEndpoint(e, "advance", why, attempt)) { e.failures++; return why }
+  }
+}

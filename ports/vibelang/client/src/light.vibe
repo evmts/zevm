@@ -1,0 +1,103 @@
+// Runs the official light-client vectors, unpacked by test/light-vectors.mjs.
+//   build/light DIR [--spec]     --spec: consensus-specs rules instead of zevm's stricter ones
+// Each step is also tried with a damaged signature, state root and period,
+// which must be refused, so an accepting verifier cannot pass.
+import { type BeaconSpec, type LightHeader, type LightStore, type LightUpdate, CAPELLA_LC, applyUpdate, beaconRoot, executionRoot, forceUpdate, forkAtEpoch, forkDataRoot, isBetterUpdate, openStore, participants, verifyBootstrap, verifyUpdate } from "./light_client.vibe"
+import { decodeBootstrap, decodeUpdate } from "./light_ssz.vibe"
+import { bytesToHexRaw, hexToBytesOrNull } from "./bytes.vibe"
+import { exitWith, listDirectory, numbersText, parseFixtureFile, programArguments, toBig, writeOut } from "./platform.ts"
+
+interface LightCheck { readonly slot: string; readonly beaconRoot: string; readonly executionRoot: string }
+interface LightStep { readonly type: string; readonly slot: string; readonly digest: string; readonly update: string; readonly finalized: LightCheck; readonly optimistic: LightCheck }
+interface LightCase {
+  readonly name: string; readonly kind: string; readonly trusted: string; readonly digest: string; readonly bootstrap: string; readonly fork: number
+  readonly spec: { readonly committee: number, readonly slotsPerEpoch: number, readonly epochsPerPeriod: number, readonly genesisRoot: string, readonly forks: readonly { readonly epoch: string, readonly version: string }[] }
+  readonly steps: readonly LightStep[]; readonly updates: readonly string[]
+}
+const tally = { cases: 0, passed: 0, failed: 0, steps: 0, refusals: 0, comparisons: 0 }
+function hexBytes(s: string): Uint8Array { return hexToBytesOrNull("0x" + s)! }
+const STRICT_LC = !programArguments().includes("--spec")
+function specOf(c: LightCase): BeaconSpec {
+  const s = c.spec
+  return { committee: s.committee, slotsPerEpoch: toBig(s.slotsPerEpoch), epochsPerPeriod: toBig(s.epochsPerPeriod), genesisRoot: hexBytes(s.genesisRoot), forks: s.forks.map((f) => ({ epoch: toBig(f.epoch), version: hexBytes(f.version) })), strict: STRICT_LC }
+}
+function forkOfDigest(spec: BeaconSpec, digest: string): number { return spec.forks.findIndex((f) => bytesToHexRaw(forkDataRoot(f.version, spec.genesisRoot).subarray(0, 4)) === digest) }
+function headerFault(spec: BeaconSpec, what: string, h: LightHeader, want: LightCheck): string {
+  if (String(h.beacon.slot) !== want.slot) return what + " slot " + String(h.beacon.slot) + ", expected " + want.slot
+  if (bytesToHexRaw(beaconRoot(h.beacon)) !== want.beaconRoot) return what + " beacon root"
+  const hf = forkAtEpoch(spec, h.beacon.slot / spec.slotsPerEpoch)
+  return want.executionRoot !== "" && hf >= CAPELLA_LC && bytesToHexRaw(executionRoot(h.execution, hf)) !== want.executionRoot ? what + " execution root" : ""
+}
+effect function refusal(spec: BeaconSpec, s: LightStore, u: LightUpdate, slot: bigint): string {
+  const why = verifyUpdate(spec, s, u, slot) catch (e) => e.reason
+  return typeof why === "string" ? why : ""
+}
+function flipped(b: Uint8Array, at: number): Uint8Array { const out = new Uint8Array(b); out[at] = out[at]! ^ 1; return out }
+function spoiled(spec: BeaconSpec, u: LightUpdate): (readonly [string, LightUpdate])[] {
+  const b = u.attested.beacon
+  // Before Capella only the signature covers the body root.
+  const body = forkAtEpoch(spec, b.slot / spec.slotsPerEpoch) >= CAPELLA_LC ? "InvalidExecutionPayloadProof" : "InvalidSignature"
+  return [
+    ["InvalidSignature", { ...u, signature: flipped(u.signature, 95) }], ["InvalidSignature", { ...u, attested: { ...u.attested, beacon: { ...b, proposer: b.proposer + 1n } } }],
+    ["InsufficientParticipation", { ...u, bits: new Uint8Array(u.bits.length) }], ["InvalidTimestamp", { ...u, signatureSlot: b.slot }], [body, { ...u, attested: { ...u.attested, beacon: { ...b, bodyRoot: flipped(b.bodyRoot, 0) } } }],
+    ["InvalidFinalityProof", { ...u, finalized: null, finalityBranch: u.finalityBranch === null ? [] : u.finalityBranch }]
+  ]
+}
+effect function runSyncCase(c: LightCase): string {
+  const spec = specOf(c)
+  const boot = decodeBootstrap(hexBytes(c.bootstrap), forkOfDigest(spec, c.digest), spec.committee) catch (_e) => null
+  if (boot === null) return "bootstrap does not decode"
+  const fault = verifyBootstrap(spec, boot, hexBytes(c.trusted)) catch (e) => e.reason
+  if (typeof fault === "string") return "bootstrap refused: " + fault
+  const s = openStore(boot)
+  let at = 0
+  for (const step of c.steps) {
+    at++
+    tally.steps++
+    const slot = toBig(step.slot)
+    if (step.type === "force_update") forceUpdate(spec, s, slot)
+    else if (step.type === "process_update") {
+      const u = decodeUpdate(hexBytes(step.update), forkOfDigest(spec, step.digest), spec.committee) catch (_e) => null
+      if (u === null) return "step " + String(at) + ": update does not decode"
+      for (const [want, bad] of spoiled(spec, u)) {
+        const got = try refusal(spec, s, bad, slot)
+        tally.refusals++
+        if (got !== want) return "step " + String(at) + ": damaged update gave '" + got + "', expected " + want
+      }
+      const why = try refusal(spec, s, u, slot)
+      if (why !== "") return "step " + String(at) + " refused: " + why
+      applyUpdate(spec, s, u)
+    }
+    const wrong = headerFault(spec, "finalized", s.finalized, step.finalized) || headerFault(spec, "optimistic", s.optimistic, step.optimistic)
+    if (wrong !== "") return "step " + String(at) + " " + step.type + ": " + wrong
+  }
+  return ""
+}
+/** The updates come best first: each must beat every later one, and not the reverse. */
+effect function runRanking(c: LightCase): string {
+  const spec = specOf(c)
+  const updates: LightUpdate[] = []
+  for (const text of c.updates) {
+    const u = decodeUpdate(hexBytes(text), c.fork, spec.committee) catch (_e) => null
+    if (u === null) return "update does not decode"
+    updates.push(u)
+  }
+  for (let i = 0; i < updates.length; i++) for (let j = i + 1; j < updates.length; j++) {
+    tally.comparisons++
+    if (!isBetterUpdate(spec, updates[i]!, updates[j]!) || isBetterUpdate(spec, updates[j]!, updates[i]!)) return "updates " + String(i) + " and " + String(j) + " (" + String(participants(updates[i]!)) + ", " + String(participants(updates[j]!)) + " signers)"
+  }
+  return ""
+}
+function caseFault(c: LightCase): string { return runSync(c.kind === "sync" ? runSyncCase(c) : runRanking(c)) }
+function runLightVectors(dir: string): void {
+  for (const f of listDirectory(dir)) {
+    const c = parseFixtureFile(dir + "/" + f) as LightCase
+    const fault = caseFault(c)
+    tally.cases++
+    if (fault === "") tally.passed++
+    else { tally.failed++; writeOut("FAIL " + c.name + ": " + fault) }
+  }
+  writeOut("SUMMARY " + numbersText(tally))
+  exitWith(tally.failed === 0 && tally.cases > 0 ? 0 : 1)
+}
+runLightVectors(programArguments()[0] ?? ".")

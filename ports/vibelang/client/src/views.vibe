@@ -1,0 +1,229 @@
+// JSON forms of blocks, transactions, receipts, logs and pool entries:
+// src/rpc/handlers/block_query_handlers.zig and txpool.zig.
+import { type DevNode, type LogFilter, type LogQuery } from "./node.vibe"
+import { type StoredBlock } from "./chain.vibe"
+import { type Receipt } from "./processor.vibe"
+import { type PoolEntry } from "./txpool.vibe"
+import { type Header } from "./header.vibe"
+import { type Transaction, type AccessEntry, type Authorization, TX_ACCESS_LIST, TX_BLOB, TX_DYNAMIC_FEE, TX_LEGACY, TX_SET_CODE } from "./transaction.vibe"
+import { addressHex, bytesToHex, hash32, quantity } from "./bytes.vibe"
+import { checksumAddress, optionalAddress, rpcFailure, RpcError, type JsonObject } from "./rpc_values.vibe"
+import { toBig } from "./platform.ts"
+
+export const MAX_LOG_RESULTS = 10000
+
+function qn(n: number): string { return quantity(toBig(n)) }
+export function headerFields(o: JsonObject, h: Header): void {
+  o.set("parentHash", bytesToHex(h.parentHash))
+  o.set("sha3Uncles", bytesToHex(h.ommersHash))
+  o.set("miner", addressHex(h.coinbase))
+  o.set("stateRoot", bytesToHex(h.stateRoot))
+  o.set("transactionsRoot", bytesToHex(h.transactionsRoot))
+  o.set("receiptsRoot", bytesToHex(h.receiptsRoot))
+  o.set("logsBloom", bytesToHex(h.bloom))
+  o.set("number", quantity(h.number))
+  o.set("gasLimit", quantity(h.gasLimit))
+  o.set("gasUsed", quantity(h.gasUsed))
+  o.set("timestamp", quantity(h.timestamp))
+  o.set("extraData", bytesToHex(h.extraData))
+  o.set("mixHash", bytesToHex(h.mixHash))
+  o.set("nonce", bytesToHex(h.nonce))
+}
+export function blockView(b: StoredBlock, hydrated: boolean): JsonObject {
+  const h = b.block.header
+  const o: JsonObject = new Map()
+  o.set("hash", bytesToHex(b.hash))
+  headerFields(o, h)
+  o.set("size", qn(b.block.size))
+  o.set("transactions", b.block.transactions.map((t, i) => hydrated ? transactionView(b, i) : bytesToHex(t.hash)))
+  o.set("uncles", [])
+  o.set("difficulty", quantity(h.difficulty))
+  if (h.baseFee !== null) o.set("baseFeePerGas", quantity(h.baseFee))
+  if (h.withdrawalsRoot !== null) {
+    o.set("withdrawalsRoot", bytesToHex(h.withdrawalsRoot))
+    o.set("withdrawals", (b.block.withdrawals === null ? [] : b.block.withdrawals).map((w) => new Map<string, unknown>([["index", quantity(w.index)], ["validatorIndex", quantity(w.validator)], ["address", addressHex(w.address)], ["amount", quantity(w.amount)]])))
+  }
+  if (h.blobGasUsed !== null) o.set("blobGasUsed", quantity(h.blobGasUsed))
+  if (h.excessBlobGas !== null) o.set("excessBlobGas", quantity(h.excessBlobGas))
+  if (h.parentBeaconRoot !== null) o.set("parentBeaconBlockRoot", bytesToHex(h.parentBeaconRoot))
+  if (h.requestsHash !== null) o.set("requestsHash", bytesToHex(h.requestsHash))
+  return o
+}
+function accessListView(l: readonly AccessEntry[], address: (a: bigint) => string): JsonObject[] { return l.map((e) => new Map<string, unknown>([["address", address(e.address)], ["storageKeys", e.slots.map((s) => hash32(s))]])) }
+function authorizationsView(l: readonly Authorization[], address: (a: bigint) => string): JsonObject[] {
+  return l.map((a) => new Map<string, unknown>([["chainId", quantity(a.chainId)], ["address", address(a.address)], ["nonce", quantity(a.nonce)], ["yParity", quantity(a.parity)], ["r", quantity(a.r)], ["s", quantity(a.s)]]))
+}
+function signatureFields(o: JsonObject, t: Transaction): void {
+  if (t.type !== TX_LEGACY) o.set("yParity", quantity(t.v))
+  o.set("v", quantity(t.v))
+  o.set("r", quantity(t.r))
+  o.set("s", quantity(t.s))
+}
+export function transactionView(b: StoredBlock, i: number): JsonObject {
+  const s = b.block.transactions[i]!
+  const t = s.tx
+  const o: JsonObject = new Map()
+  o.set("type", qn(t.type))
+  o.set("hash", bytesToHex(s.hash))
+  o.set("nonce", quantity(t.nonce))
+  o.set("blockHash", bytesToHex(b.hash))
+  o.set("blockNumber", quantity(b.block.header.number))
+  o.set("transactionIndex", qn(i))
+  o.set("from", addressHex(s.sender))
+  o.set("to", optionalAddress(t.to))
+  o.set("value", quantity(t.value))
+  o.set("gas", quantity(t.gasLimit))
+  o.set("input", bytesToHex(t.data))
+  o.set("gasPrice", quantity(t.type >= TX_DYNAMIC_FEE ? b.receipts[i]!.effectiveGasPrice : t.gasPrice))
+  if (t.type >= TX_DYNAMIC_FEE) {
+    o.set("maxPriorityFeePerGas", quantity(t.maxPriorityFee))
+    o.set("maxFeePerGas", quantity(t.maxFee))
+  }
+  if (t.type === TX_BLOB) o.set("maxFeePerBlobGas", quantity(t.maxBlobFee))
+  if (t.type >= TX_ACCESS_LIST) o.set("accessList", accessListView(t.accessList, addressHex))
+  if (t.type === TX_BLOB) o.set("blobVersionedHashes", t.blobHashes.map((h) => hash32(h)))
+  if (t.chainId !== null) o.set("chainId", quantity(t.chainId))
+  if (t.type === TX_SET_CODE) o.set("authorizationList", authorizationsView(t.authorizations, addressHex))
+  signatureFields(o, t)
+  return o
+}
+export function logView(b: StoredBlock, tx: number, index: number, l: { readonly address: bigint, readonly topics: readonly bigint[], readonly data: Uint8Array }): JsonObject {
+  return new Map<string, unknown>([
+    ["removed", false], ["logIndex", qn(index)], ["transactionIndex", qn(tx)], ["transactionHash", bytesToHex(b.block.transactions[tx]!.hash)], ["blockHash", bytesToHex(b.hash)],
+    ["blockNumber", quantity(b.block.header.number)], ["address", addressHex(l.address)], ["data", bytesToHex(l.data)], ["topics", l.topics.map((t) => hash32(t))]
+  ])
+}
+export function receiptView(b: StoredBlock, i: number): JsonObject {
+  const r = b.receipts[i]!
+  const s = b.block.transactions[i]!
+  let first = 0
+  for (let k = 0; k < i; k++) first += b.receipts[k]!.logs.length
+  const o: JsonObject = new Map()
+  o.set("transactionHash", bytesToHex(s.hash))
+  o.set("transactionIndex", qn(i))
+  o.set("blockHash", bytesToHex(b.hash))
+  o.set("blockNumber", quantity(b.block.header.number))
+  o.set("from", addressHex(s.sender))
+  o.set("to", optionalAddress(s.tx.to))
+  o.set("cumulativeGasUsed", quantity(r.cumulativeGas))
+  o.set("gasUsed", quantity(r.gasUsed))
+  o.set("contractAddress", optionalAddress(r.contractAddress))
+  o.set("logs", r.logs.map((l, k) => logView(b, i, first + k, l)))
+  o.set("logsBloom", bytesToHex(r.bloom))
+  if (r.root === null) o.set("status", r.success ? "0x1" : "0x0")
+  else o.set("root", bytesToHex(r.root))
+  o.set("effectiveGasPrice", quantity(r.effectiveGasPrice))
+  o.set("type", qn(r.type))
+  if (r.type === TX_BLOB) {
+    o.set("blobGasUsed", quantity(r.blobGasUsed))
+    o.set("blobGasPrice", quantity(r.blobGasPrice))
+  }
+  return o
+}
+
+export function logMatches(q: LogFilter, l: { readonly address: bigint, readonly topics: readonly bigint[] }): boolean {
+  if (q.addresses.length > 0 && !q.addresses.includes(l.address)) return false
+  return q.topics.length <= l.topics.length && q.topics.every((want, k) => want === null || want.length === 0 || want.includes(l.topics[k]!))
+}
+/** A `newHeads` notice: the block without the fields that describe its body. */
+export function headView(b: StoredBlock): JsonObject {
+  const o = blockView(b, false)
+  for (const key of ["size", "transactions", "uncles", "withdrawals"]) o.delete(key)
+  return o
+}
+/** Logs of canonical blocks in order, as src/log_index.zig `query`. */
+export effect function logsView(n: DevNode, q: LogQuery): JsonObject[]!RpcError {
+  const head = n.head().number
+  let from = q.from
+  let to = q.to
+  if (q.blockId !== null) {
+    const b = n.chain.blocks.get(q.blockId)
+    if (b === undefined || !n.isCanonical(b)) return []
+    from = b.block.header.number
+    to = from
+  } else if (from > to || to > head) throw rpcFailure("InvalidParams")
+  const out: JsonObject[] = []
+  for (let number = from; number <= to; number += 1n) {
+    const b = n.blockAt(number)
+    if (b === undefined) continue
+    let index = 0
+    b.receipts.forEach((r, tx) => {
+      for (const l of r.logs) {
+        const at = index++
+        if (logMatches(q, l)) out.push(logView(b, tx, at, l))
+      }
+    })
+  }
+  if (out.length > MAX_LOG_RESULTS) throw rpcFailure("InvalidParams")
+  return out
+}
+
+export function poolView(e: PoolEntry): JsonObject {
+  const t = e.signed.tx
+  const o: JsonObject = new Map()
+  o.set("blockHash", null)
+  o.set("blockNumber", null)
+  o.set("from", checksumAddress(e.signed.sender))
+  o.set("gas", quantity(t.gasLimit))
+  o.set("hash", "0x" + e.id)
+  o.set("input", bytesToHex(t.data))
+  o.set("nonce", quantity(t.nonce))
+  o.set("to", t.to === null ? null : checksumAddress(t.to))
+  o.set("transactionIndex", null)
+  o.set("type", qn(t.type))
+  o.set("value", quantity(t.value))
+  o.set("gasPrice", quantity(t.maxFee))
+  if (t.type >= TX_DYNAMIC_FEE) {
+    o.set("maxPriorityFeePerGas", quantity(t.maxPriorityFee))
+    o.set("maxFeePerGas", quantity(t.maxFee))
+  }
+  if (t.chainId !== null) o.set("chainId", quantity(t.chainId))
+  if (t.type >= TX_ACCESS_LIST) o.set("accessList", accessListView(t.accessList, checksumAddress))
+  signatureFields(o, t)
+  if (t.type === TX_BLOB) {
+    o.set("maxFeePerBlobGas", quantity(t.maxBlobFee))
+    o.set("blobVersionedHashes", t.blobHashes.map((h) => hash32(h)))
+  }
+  if (t.type === TX_SET_CODE) o.set("authorizationList", authorizationsView(t.authorizations, checksumAddress))
+  return o
+}
+function poolSummary(e: PoolEntry): string {
+  const t = e.signed.tx
+  return (t.to === null ? "contract creation" : checksumAddress(t.to)) + ": " + String(t.value) + " wei + " + String(t.gasLimit) + " gas x " + String(t.maxFee) + " wei"
+}
+/** `txpool_content` and `txpool_inspect`: checksummed sender, then decimal nonce. */
+export function poolContent(n: DevNode, summary: boolean): JsonObject {
+  const pending: Map<string, JsonObject> = new Map()
+  const queued: Map<string, JsonObject> = new Map()
+  for (const e of n.pool.entries) {
+    const side = n.pool.isPending(e) ? pending : queued
+    const from = checksumAddress(e.signed.sender)
+    let group = side.get(from)
+    if (group === undefined) { group = new Map(); side.set(from, group) }
+    group.set(String(e.signed.tx.nonce), summary ? poolSummary(e) : poolView(e))
+  }
+  return new Map<string, unknown>([["pending", pending], ["queued", queued]])
+}
+export function poolContentFrom(n: DevNode, sender: bigint): JsonObject {
+  const pending: JsonObject = new Map()
+  const queued: JsonObject = new Map()
+  for (const e of n.pool.entries) if (e.signed.sender === sender) (n.pool.isPending(e) ? pending : queued).set(String(e.signed.tx.nonce), poolView(e))
+  const from = checksumAddress(sender)
+  const keyed = (side: JsonObject): JsonObject => side.size === 0 ? side : new Map<string, unknown>([[from, side]])
+  return new Map<string, unknown>([["pending", keyed(pending)], ["queued", keyed(queued)]])
+}
+/** Tips at the gas-weighted percentiles of a block. */
+export function rewardRow(receipts: readonly Receipt[], base: bigint, percentiles: readonly number[]): string[] {
+  if (receipts.length === 0) return percentiles.map(() => "0x0")
+  const samples = receipts.map((r) => ({ reward: r.effectiveGasPrice > base ? r.effectiveGasPrice - base : 0n, gas: r.gasUsed }))
+  samples.sort((x, y) => x.reward < y.reward ? -1 : x.reward > y.reward ? 1 : 0)
+  let total = 0n
+  for (const s of samples) total += s.gas
+  let at = 0
+  let sum = samples[0]!.gas
+  return percentiles.map((q) => {
+    const limit = toBig(Math.trunc(Number(total) * q / 100))
+    while (sum < limit && at < samples.length - 1) { at++; sum += samples[at]!.gas }
+    return quantity(samples[at]!.reward)
+  })
+}

@@ -1,0 +1,302 @@
+// eth_call, eth_estimateGas and eth_createAccessList: the trusted-mode part
+// of src/rpc/handlers/simulation.zig. Calls run the EVM directly, without
+// fees, on a state that is unwound afterwards.
+import { type EvmBlock, type EvmResult, type EvmTracer } from "./evm_interface.vibe"
+import { type WorldState } from "./state.vibe"
+import { type DevNode } from "./node.vibe"
+import { type AccessEntry, BLANK_TRANSACTION } from "./transaction.vibe"
+import { intrinsicGas, calldataFloor, MAX_TRANSACTION_GAS } from "./processor.vibe"
+import { createAddressOf } from "./interpreter.vibe"
+import { isPrecompile, lastPrecompile, P256_ADDRESS } from "./precompiles.vibe"
+import { evmBlockOf } from "./block.vibe"
+import { blobConfigFor } from "./blob_fee.vibe"
+import { BERLIN, OSAKA, SHANGHAI, SPURIOUS_DRAGON } from "./fork.vibe"
+import { EMPTY_BYTES, U64_MAX, bytesEqual, bytesToHex, addressHex, hash32, quantity } from "./bytes.vibe"
+import { checksumAddress, RpcError, rpcFailure, rpcFailureWith, asAddress, asBool, asData, asList, asObject, asU64, asU256, asWord, isObject, paramItems, type JsonObject } from "./rpc_values.vibe"
+import { toBig } from "./platform.ts"
+
+export interface CallRequest {
+  from: bigint
+  to: bigint | null
+  gas: bigint | null
+  gasPrice: bigint | null
+  maxFee: bigint | null
+  priorityFee: bigint | null
+  maxBlobFee: bigint | null
+  hasFees: boolean
+  value: bigint
+  nonce: bigint | null
+  accessList: AccessEntry[]
+  blobHashes: bigint[]
+  data: Uint8Array
+  chainId: bigint | null
+  type: bigint | null
+}
+
+export effect function parseAccessEntries(v: unknown): AccessEntry[]!RpcError {
+  const list = try asList(v)
+  const out: AccessEntry[] = []
+  for (const item of list) {
+    const o = try asObject(item)
+    const address = try asAddress(o.address)
+    const keys = try asList(o.storageKeys)
+    const slots: bigint[] = []
+    for (const k of keys) { const w = try asWord(k); slots.push(w) }
+    out.push({ address, slots })
+  }
+  return out
+}
+
+export effect function parseCallRequest(v: unknown): CallRequest!RpcError {
+  const o = try asObject(v)
+  const r: CallRequest = { from: 0n, to: null, gas: null, gasPrice: null, maxFee: null, priorityFee: null, maxBlobFee: null, hasFees: false, value: 0n, nonce: null, accessList: [], blobHashes: [], data: EMPTY_BYTES, chainId: null, type: null }
+  let data: Uint8Array | null = null
+  let input: Uint8Array | null = null
+  for (const key of Object.keys(o)) {
+    const f = o[key]
+    if (key === "from") r.from = try asAddress(f)
+    else if (key === "to") { if (f !== null) r.to = try asAddress(f) }
+    else if (key === "gas") r.gas = try asU64(f)
+    else if (key === "gasPrice") { r.gasPrice = try asU256(f); r.hasFees = true }
+    else if (key === "maxFeePerGas") { r.maxFee = try asU256(f); r.hasFees = true }
+    else if (key === "maxPriorityFeePerGas") { r.priorityFee = try asU256(f); r.hasFees = true }
+    else if (key === "maxFeePerBlobGas") r.maxBlobFee = try asU256(f)
+    else if (key === "value") r.value = try asU256(f)
+    else if (key === "nonce") r.nonce = try asU64(f)
+    else if (key === "chainId") r.chainId = try asU64(f)
+    else if (key === "type") { r.type = try asU256(f); if (r.type! > 255n) throw rpcFailure("InvalidParams") }
+    else if (key === "accessList") r.accessList = try parseAccessEntries(f)
+    else if (key === "blobVersionedHashes") {
+      const list = try asList(f)
+      for (const h of list) { const w = try asWord(h); r.blobHashes.push(w) }
+    } else if (key === "blobs" || key === "commitments" || key === "proofs" || key === "authorizationList") { try asList(f) }
+    else if (key === "data") data = try asData(f)
+    else if (key === "input") input = try asData(f)
+    else throw rpcFailure("InvalidParams")
+  }
+  if (data !== null && input !== null && !bytesEqual(data, input)) throw rpcFailure("InvalidParams")
+  r.data = data !== null ? data : input !== null ? input : EMPTY_BYTES
+  return r
+}
+
+/** `movePrecompileToAddress` requests so far, in order: source to target. */
+export type PrecompileMoves = Map<bigint, bigint>
+/** What each address touched by a move does now; the first move that names an address decides. */
+export function movedPrecompiles(moves: PrecompileMoves): ReadonlyMap<bigint, bigint | null> {
+  const out = new Map<bigint, bigint | null>()
+  for (const [source, target] of moves) {
+    if (!out.has(target)) out.set(target, source)
+    if (!out.has(source)) out.set(source, null)
+  }
+  return out
+}
+/** Applies geth-style state overrides. */
+export effect function applyStateOverrides(state: WorldState, v: unknown, moves: PrecompileMoves, hf: number): void!RpcError {
+  const accounts = try asObject(v)
+  for (const key of Object.keys(accounts)) {
+    const address = try asAddress(key)
+    const o = try asObject(accounts[key])
+    if (o.state !== undefined && o.stateDiff !== undefined) throw rpcFailure("InvalidParams")
+    for (const name of Object.keys(o)) {
+      const f = o[name]
+      if (name === "balance") { const b = try asU256(f); state.setBalance(address, b) }
+      else if (name === "nonce") { const c = try asU64(f); state.setNonce(address, c) }
+      else if (name === "code") { const c = try asData(f); state.setCode(address, c) }
+      else if (name === "storage" || name === "state" || name === "stateDiff") {
+        const slots = try asObject(f)
+        if (name === "state") state.clearStorage(address)
+        for (const k of Object.keys(slots)) {
+          const slot = try asWord(k)
+          const word = try asWord(slots[k])
+          state.setStorage(address, slot, word)
+        }
+      } else if (name === "movePrecompileToAddress") {
+        const target = try asAddress(f)
+        if (!isPrecompile(address, hf)) throw rpcFailureWith(-32000, "account " + checksumAddress(address) + " is not a precompile")
+        if (target === address) throw rpcFailureWith(-38022, "movePrecompileToAddress cannot reference itself")
+        moves.set(address, target)
+      } else throw rpcFailure("InvalidParams")
+    }
+  }
+}
+
+/** Block environment of a canonical block; pending overrides apply at the head. */
+export function contextAt(n: DevNode, number: bigint): EvmBlock {
+  const h = n.blockAt(number)!.block.header
+  const hf = n.forkAtBlock(h.number, h.timestamp)
+  const b = evmBlockOf(h, n.chainId, blobConfigFor(n.chain.config, hf, h.timestamp))
+  const s = n.settings
+  const blobPrice = h.excessBlobGas === null ? s.blobBaseFee : b.blobBaseFee
+  if (number !== n.head().number) return { ...b, blobBaseFee: blobPrice }
+  return { ...b, blobBaseFee: blobPrice, gasLimit: s.gasLimit, baseFee: s.nextBaseFee === null ? b.baseFee : s.nextBaseFee, timestamp: s.nextTimestamp === null ? b.timestamp : s.nextTimestamp, prevRandao: s.prevRandao === null ? b.prevRandao : s.prevRandao }
+}
+
+export interface CallOptions { /** Shows the base fee to a call without fees, as a light node does. */ readonly keepBaseFee?: boolean; readonly keepFailure: boolean; readonly observer: ((a: bigint, slot: bigint | null) => void) | null; readonly accessList: readonly AccessEntry[] | null; readonly tracer: EvmTracer | null; readonly settled: (() => void) | null; readonly moved?: ReadonlyMap<bigint, bigint | null> }
+export const PLAIN_CALL: CallOptions = { keepFailure: false, observer: null, accessList: null, tracer: null, settled: null }
+export interface CallResult { readonly success: boolean; readonly output: Uint8Array; readonly gasUsed: bigint; readonly gasLimit: bigint; readonly refund: bigint; readonly created: readonly bigint[] }
+
+function callIntrinsic(r: CallRequest, accessList: readonly AccessEntry[], hf: number): bigint {
+  return intrinsicGas({ ...BLANK_TRANSACTION, to: r.to, data: r.data, accessList: hf >= BERLIN ? accessList : [] }, hf)
+}
+function executionFailed(output: Uint8Array): RpcError { return new RpcError({ reason: "ExecutionFailed", code: 0, text: "", data: output.length <= 16383 ? bytesToHex(output) : null }) }
+
+/** One execution; the state is unwound whatever the outcome. */
+export effect function executeCall(n: DevNode, state: WorldState, r: CallRequest, ctx: EvmBlock, gasLimit: bigint, o: CallOptions): CallResult!RpcError {
+  const hf = n.forkAtBlock(ctx.number, ctx.timestamp)
+  const list = o.accessList === null ? r.accessList : o.accessList
+  const intrinsic = callIntrinsic(r, list, hf)
+  if (intrinsic > gasLimit || gasLimit > ctx.gasLimit) throw new RpcError({ reason: "ExecutionFailed", code: 0, text: "", data: null })
+  const nonce = state.getNonce(r.from)
+  if ((r.nonce !== null && r.nonce !== nonce) || ((r.to === null || o.settled !== null) && nonce === U64_MAX)) throw new RpcError({ reason: "ExecutionFailed", code: 0, text: "", data: null })
+  const block = r.hasFees || o.keepBaseFee === true ? ctx : { ...ctx, baseFee: 0n }
+  const tip = block.baseFee + (r.priorityFee === null ? 0n : r.priorityFee)
+  const price = r.maxFee !== null ? (r.maxFee < tip ? r.maxFee : tip) : r.gasPrice === null ? 0n : r.gasPrice
+  const start = state.snapshot()
+  state.beginTransaction()
+  if (r.to === null || o.settled !== null) state.setNonce(r.from, nonce + 1n)
+  if (hf >= BERLIN) {
+    state.accessAddress(r.from)
+    if (r.to !== null) state.accessAddress(r.to)
+    if (hf >= SHANGHAI) state.accessAddress(ctx.coinbase)
+    for (let i = lastPrecompile(hf); i > 0; i--) state.accessAddress(toBig(i))
+    if (hf >= OSAKA) state.accessAddress(P256_ADDRESS)
+    for (const e of list) { state.accessAddress(e.address); for (const s of e.slots) state.accessSlot(e.address, s) }
+  }
+  const createAddress = r.to === null ? createAddressOf(r.from, nonce) : 0n
+  const gas = gasLimit - intrinsic
+  let result: EvmResult = { success: false, reverted: false, gasLeft: 0n, refund: 0n, output: EMPTY_BYTES, halt: "InsufficientBalance" }
+  state.observer = o.observer
+  state.deployed.clear()
+  if (state.getBalance(r.from) < r.value) {
+    if (o.tracer !== null) {
+      o.tracer.enter(r.to === null ? 0xf0 : 0xf1, r.from, r.to === null ? createAddress : r.to, r.value, gas, r.data)
+      o.tracer.exit(false, 0n, EMPTY_BYTES, "insufficient balance for transfer", null)
+    }
+    // A creation that cannot pay its value keeps its gas; a call does not.
+    if (r.to === null) result = { ...result, gasLeft: gas }
+  } else {
+    result = (n.options.simulationEvm ?? n.chain.evm).execute({ host: state, hf, block, caller: r.from, to: r.to, value: r.value, input: r.data, gas, gasPrice: price, blobHashes: r.blobHashes, createAddress, tracer: o.tracer, movedPrecompiles: o.moved === undefined ? null : o.moved })
+  }
+  state.observer = null
+  const output = r.to === null && result.success ? state.getCode(createAddress) : result.output
+  if (o.settled !== null) {
+    // As in Zig, a creation is traced without the end of its transaction, so what it destroys still shows.
+    if (r.to !== null) for (const a of state.destructed) state.deleteAccount(a)
+    if (hf >= SPURIOUS_DRAGON) state.clearTouchedEmpty()
+    o.settled()
+  }
+  const created: bigint[] = []
+  if (o.observer !== null) for (const a of state.deployed) created.push(a)
+  state.revertTo(start)
+  if (!result.success && !o.keepFailure) {
+    if (r.to !== null && result.halt === "OutOfGas") throw rpcFailureWith(-32000, "out of gas")
+    throw executionFailed(output)
+  }
+  return { success: result.success, output, gasUsed: gasLimit - result.gasLeft, gasLimit, refund: result.refund, created }
+}
+
+export type SelectBlock = (v: unknown) => bigint | null
+
+export interface PreparedCall { readonly state: WorldState; readonly request: CallRequest; readonly ctx: EvmBlock; readonly start: number; readonly options: CallOptions }
+/** Changes the block a call sees; a light node applies block overrides with it. */
+export type AlterBlock = (c: EvmBlock) => EvmBlock
+export effect function prepareCall(n: DevNode, params: unknown, most: number, select: SelectBlock, alter: AlterBlock | null = null): PreparedCall!RpcError {
+  const items = try paramItems(params)
+  if (items.length < 1 || items.length > most) throw rpcFailure("InvalidParams")
+  const request = try parseCallRequest(items[0])
+  const number = items.length >= 2 ? select(items[1]) : n.head().number
+  if (number === null || number > n.head().number) throw rpcFailure("InvalidParams")
+  if (n.upstream !== null && number !== n.head().number) throw rpcFailure("HistoricalStateUnavailable")
+  const state = n.stateAt(number)
+  const start = state.snapshot()
+  const seen = contextAt(n, number)
+  const ctx = alter === null ? seen : alter(seen)
+  const moves: PrecompileMoves = new Map()
+  if (items.length === 3) {
+    applyStateOverrides(state, items[2], moves, n.forkAtBlock(ctx.number, ctx.timestamp)) catch effect (e) => {
+      state.revertTo(start)
+      throw e
+    }
+  }
+  const plain = alter === null ? PLAIN_CALL : { ...PLAIN_CALL, keepBaseFee: true }
+  return { state, request, ctx, start, options: moves.size === 0 ? plain : { ...plain, moved: movedPrecompiles(moves) } }
+}
+
+export effect function ethCall(n: DevNode, params: unknown, select: SelectBlock, alter: AlterBlock | null = null): string!RpcError {
+  const p = try prepareCall(n, params, 3, select, alter)
+  const r = executeCall(n, p.state, p.request, p.ctx, p.request.gas === null ? p.ctx.gasLimit : p.request.gas, p.options) catch effect (e) => {
+    p.state.revertTo(p.start)
+    throw e
+  }
+  p.state.revertTo(p.start)
+  return bytesToHex(r.output)
+}
+
+effect function searchGas(n: DevNode, p: PreparedCall): bigint!RpcError {
+  const r = p.request
+  const hf = n.forkAtBlock(p.ctx.number, p.ctx.timestamp)
+  const floor = calldataFloor(r.data, hf)
+  const intrinsic = callIntrinsic(r, r.accessList, hf)
+  let low = intrinsic > floor ? intrinsic : floor
+  let high = r.gas === null ? p.ctx.gasLimit : r.gas
+  if (high > p.ctx.gasLimit) throw rpcFailure("ExecutionFailed")
+  if (hf >= OSAKA && high > MAX_TRANSACTION_GAS) high = MAX_TRANSACTION_GAS
+  if (high < low) throw rpcFailure("ExecutionFailed")
+  try executeCall(n, p.state, r, p.ctx, high, p.options)
+  while (low < high) {
+    const mid = low + (high - low) / 2n
+    const ok = executeCall(n, p.state, r, p.ctx, mid, p.options) catch (_e) => null
+    if (ok === null) low = mid + 1n
+    else high = mid
+  }
+  return high
+}
+export effect function estimateGas(n: DevNode, params: unknown, select: SelectBlock, alter: AlterBlock | null = null): bigint!RpcError {
+  const p = try prepareCall(n, params, 3, select, alter)
+  const g = searchGas(n, p) catch effect (e) => {
+    p.state.revertTo(p.start)
+    throw e
+  }
+  p.state.revertTo(p.start)
+  return g
+}
+
+function sameAccessList(a: readonly AccessEntry[], b: readonly AccessEntry[]): boolean {
+  return a.length === b.length && a.every((x, i) => x.address === b[i]!.address && x.slots.length === b[i]!.slots.length && x.slots.every((s, j) => s === b[i]!.slots[j]))
+}
+function bigOrder(a: bigint, b: bigint): number { return a < b ? -1 : a > b ? 1 : 0 }
+
+export effect function createAccessList(n: DevNode, params: unknown, select: SelectBlock, alter: AlterBlock | null = null): JsonObject!RpcError {
+  const p = try prepareCall(n, params, alter === null ? 2 : 3, select, alter)
+  const r = p.request
+  const hf = n.forkAtBlock(p.ctx.number, p.ctx.timestamp)
+  // As in Zig, a creation leaves out only the accounts it creates: its caller and the precompiles stay in.
+  let list: readonly AccessEntry[] = r.accessList
+  let used = callIntrinsic(r, list, hf)
+  let failed = false
+  for (let round = 0; round < 8; round++) {
+    const seen = new Map<bigint, Set<bigint>>()
+    const observer = (a: bigint, slot: bigint | null): void => {
+      let s = seen.get(a)
+      if (s === undefined) { s = new Set(); seen.set(a, s) }
+      if (slot !== null) s.add(slot)
+    }
+    const out = executeCall(n, p.state, r, p.ctx, r.gas === null ? p.ctx.gasLimit : r.gas, { ...p.options, keepFailure: true, observer, accessList: list }) catch (_e) => null
+    if (out === null) { failed = true; break }
+    used = out.gasUsed
+    failed = !out.success
+    const next: AccessEntry[] = []
+    for (const a of [...seen.keys()].sort(bigOrder)) {
+      const slots = [...seen.get(a)!].sort(bigOrder)
+      if (slots.length > 0 || !((r.to !== null && (a === r.from || a === r.to || isPrecompile(a, hf))) || out.created.includes(a))) next.push({ address: a, slots })
+    }
+    if (sameAccessList(list, next)) break
+    list = next
+  }
+  const least = callIntrinsic(r, list, hf)
+  const result: JsonObject = new Map()
+  result.set("accessList", list.map((e) => new Map<string, unknown>([["address", addressHex(e.address)], ["storageKeys", e.slots.map((s) => hash32(s))]])))
+  result.set("gasUsed", quantity(used < least ? least : used))
+  if (failed) result.set("error", "execution reverted")
+  return result
+}

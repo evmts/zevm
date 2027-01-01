@@ -1,0 +1,195 @@
+// The Beacon API calls a light client makes (src/beacon_api.zig) and the constants
+// of each consensus network (src/consensus_sync.zig `NetworkConfig`).
+import { type BeaconFork, type BeaconHeader, type BeaconSpec, type ExecutionHeader, type LightBootstrap, type LightHeader, type LightUpdate, type SyncCommittee, BELLATRIX_LC, CAPELLA_LC, DENEB_LC, ELECTRA_LC, LightClientError } from "./light_client.vibe"
+import { EMPTY_BYTES, U64_MAX, U256_MAX, bytesToHex, hexToBytesOrNull } from "./bytes.vibe"
+import { parseJsonText } from "./json.vibe"
+import { type Fields, isObject } from "./rpc_values.vibe"
+import { fetchAndWait, toBig } from "./platform.ts"
+
+export const SECONDS_PER_SLOT = 12n
+const MAX_BEACON_RESPONSE = 16777216
+const BEACON_TIMEOUT_MS = 30000
+export const MAX_UPDATES = 128
+
+export interface BeaconNetwork { readonly name: string; readonly chainId: bigint; readonly genesisTime: bigint; readonly checkpoint: string; readonly spec: BeaconSpec }
+/** `epochs` and `versions` run from Altair to Fulu; genesis comes first in `versions`. */
+function beaconNetwork(name: string, chainId: bigint, genesisTime: bigint, root: string, checkpoint: string, versions: readonly string[], epochs: readonly bigint[]): BeaconNetwork {
+  const forks: BeaconFork[] = versions.map((v, i) => ({ epoch: i === 0 ? 0n : epochs[i - 1]!, version: hexToBytesOrNull("0x" + v)! }))
+  return { name, chainId, genesisTime, checkpoint: "0x" + checkpoint, spec: { committee: 512, slotsPerEpoch: 32n, epochsPerPeriod: 256n, genesisRoot: hexToBytesOrNull("0x" + root)!, forks, strict: true } }
+}
+export const BEACON_NETWORKS: readonly BeaconNetwork[] = [
+  beaconNetwork("mainnet", 1n, 1606824023n, "4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95", "33999601073fab82073b4f847272d76c57bdc8dbf98c5aefa9dcfcd10fa63281",
+    ["00000000", "01000000", "02000000", "03000000", "04000000", "05000000", "06000000"], [74240n, 144896n, 194048n, 269568n, 364032n, 411392n]),
+  beaconNetwork("sepolia", 11155111n, 1655733600n, "d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078", "f5b28e298dd501661fed8a0146d95a4394547d36540ae26d4d2c476c274cccb8",
+    ["90000069", "90000070", "90000071", "90000072", "90000073", "90000074", "90000075", "90000076"], [50n, 100n, 56832n, 132608n, 222464n, 272640n, 353024n]),
+  beaconNetwork("holesky", 17000n, 1695902400n, "9143aa7c615a7f7115e2b6aac319c03529df8242ae705fba9df39b79c59fa8b1", "e1f575f0b691404fe82cce68a09c2c98af197816de14ce53c0fe9f9bd02d2399",
+    ["01017000", "02017000", "03017000", "04017000", "05017000", "06017000", "07017000"], [0n, 0n, 256n, 29696n, 115968n, 165120n]),
+  beaconNetwork("hoodi", 560048n, 1742213400n, "212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f", "f7c6d77e0dd1457a1b849574cc3c50a186e4ab9d0d9abdec30beda7625d04d7f",
+    ["10000910", "20000910", "30000910", "40000910", "50000910", "60000910", "70000910"], [0n, 0n, 0n, 0n, 2048n, 50688n])
+]
+export function beaconNetworkNamed(name: string): BeaconNetwork | null { return BEACON_NETWORKS.find((n) => n.name === name) ?? null }
+
+function beaconFailure(reason: string): LightClientError { return new LightClientError({ reason }) }
+/** `buildUrl`: the endpoint may carry a query, which goes last. */
+export function beaconUrl(endpoint: string, path: string): string {
+  const cut = endpoint.indexOf("?")
+  const base = (cut < 0 ? endpoint : endpoint.slice(0, cut)).replace(/\/+$/, "")
+  const query = cut < 0 ? "" : endpoint.slice(cut + 1)
+  return base + "/eth/v1/beacon/" + path + (query === "" ? "" : (path.includes("?") ? "&" : "?") + query)
+}
+/** The fork a response is written in; the default is Deneb. */
+effect function responseFork(name: string): number!LightClientError {
+  const hf = new Map([["bellatrix", BELLATRIX_LC], ["capella", CAPELLA_LC], ["deneb", DENEB_LC], ["electra", ELECTRA_LC], ["fulu", ELECTRA_LC]]).get(name.toLowerCase())
+  if (hf === undefined) throw beaconFailure("UnsupportedConsensusFork")
+  return hf
+}
+interface Versioned { readonly data: unknown; readonly hf: number | null }
+effect function versioned(v: unknown, hint: number | null): Versioned!LightClientError {
+  let hf = hint
+  if (isObject(v)) {
+    if (v.version !== undefined) { const name = try textOf(v.version); hf = try responseFork(name) }
+    if (v.data !== undefined) return { data: v.data, hf }
+  }
+  return { data: v, hf }
+}
+effect function beaconGet(endpoint: string, path: string): Versioned!LightClientError {
+  if (endpoint === "") throw beaconFailure("InvalidEndpointUrl")
+  const r = fetchAndWait(beaconUrl(endpoint, path), null, BEACON_TIMEOUT_MS, MAX_BEACON_RESPONSE)
+  if (r === null) throw beaconFailure("NetworkFailed")
+  if (r.status === 0) throw beaconFailure("BeaconResponseTooLarge")
+  if (r.status !== 200) throw beaconFailure("UnexpectedHttpStatus")
+  const hint = r.version === null ? null : try responseFork(r.version)
+  const parsed = parseJsonText(r.text)
+  if (parsed === null) throw beaconFailure("SyntaxError")
+  return try versioned(parsed.value, hint)
+}
+
+effect function textOf(v: unknown): string!LightClientError { if (typeof v !== "string") throw beaconFailure("InvalidJsonType"); return v }
+effect function listOf(v: unknown): unknown[]!LightClientError { if (!Array.isArray(v)) throw beaconFailure("InvalidJsonType"); return v }
+effect function fieldOf(v: unknown, key: string): unknown!LightClientError {
+  if (!isObject(v)) throw beaconFailure("InvalidJsonType")
+  if (v[key] === undefined) throw beaconFailure("MissingJsonField")
+  return v[key]
+}
+effect function sized(v: unknown, size: number): Uint8Array!LightClientError {
+  const s = try textOf(v)
+  if (!s.startsWith("0x")) throw beaconFailure("InvalidHexPrefix")
+  if (s.length !== 2 + size * 2) throw beaconFailure("InvalidHexLength")
+  const b = hexToBytesOrNull(s)
+  if (b === null) throw beaconFailure("InvalidHexValue")
+  return b
+}
+effect function sizedAt(v: unknown, key: string, size: number): Uint8Array!LightClientError { const f = try fieldOf(v, key); return try sized(f, size) }
+effect function decimalAt(v: unknown, key: string, most: bigint): bigint!LightClientError {
+  const f = try fieldOf(v, key)
+  const s = try textOf(f)
+  if (!/^[0-9]{1,78}$/.test(s) || toBig(s) > most) throw beaconFailure("InvalidDecimalValue")
+  return toBig(s)
+}
+effect function branchAt(v: unknown, key: string, depth: number): Uint8Array[]!LightClientError {
+  const f = try fieldOf(v, key)
+  const items = try listOf(f)
+  if (items.length !== depth) throw beaconFailure("InvalidArrayLength")
+  const out: Uint8Array[] = []
+  for (const x of items) { const node = try sized(x, 32); out.push(node) }
+  return out
+}
+effect function committeeAt(v: unknown, key: string): SyncCommittee!LightClientError {
+  const c = try fieldOf(v, key)
+  const f = try fieldOf(c, "pubkeys")
+  const items = try listOf(f)
+  if (items.length !== 512) throw beaconFailure("InvalidArrayLength")
+  const pubkeys: Uint8Array[] = []
+  for (const x of items) { const k = try sized(x, 48); pubkeys.push(k) }
+  const aggregate = try sizedAt(c, "aggregate_pubkey", 48)
+  return { pubkeys, aggregate }
+}
+effect function beaconHeaderOf(v: unknown): BeaconHeader!LightClientError {
+  const slot = try decimalAt(v, "slot", U64_MAX)
+  const proposer = try decimalAt(v, "proposer_index", U64_MAX)
+  const parentRoot = try sizedAt(v, "parent_root", 32)
+  const stateRoot = try sizedAt(v, "state_root", 32)
+  const bodyRoot = try sizedAt(v, "body_root", 32)
+  return { slot, proposer, parentRoot, stateRoot, bodyRoot }
+}
+effect function executionOf(v: unknown, hf: number): ExecutionHeader!LightClientError {
+  if (!isObject(v)) throw beaconFailure("InvalidJsonType")
+  const extra = v.extra_data === undefined ? "0x" : try textOf(v.extra_data)
+  const extraData = extra === "0x" ? EMPTY_BYTES : hexToBytesOrNull(extra)
+  if (extraData === null || extraData.length > 32) throw beaconFailure("InvalidHexLength")
+  const withdrawalsRoot = hf >= CAPELLA_LC || v.withdrawals_root !== undefined ? try sizedAt(v, "withdrawals_root", 32) : new Uint8Array(32)
+  const blobGasUsed = hf >= DENEB_LC || v.blob_gas_used !== undefined ? try decimalAt(v, "blob_gas_used", U64_MAX) : 0n
+  const excessBlobGas = hf >= DENEB_LC || v.excess_blob_gas !== undefined ? try decimalAt(v, "excess_blob_gas", U64_MAX) : 0n
+  const parentHash = try sizedAt(v, "parent_hash", 32)
+  const feeRecipient = try sizedAt(v, "fee_recipient", 20)
+  const stateRoot = try sizedAt(v, "state_root", 32)
+  const receiptsRoot = try sizedAt(v, "receipts_root", 32)
+  const bloom = try sizedAt(v, "logs_bloom", 256)
+  const prevRandao = try sizedAt(v, "prev_randao", 32)
+  const number = try decimalAt(v, "block_number", U64_MAX)
+  const gasLimit = try decimalAt(v, "gas_limit", U64_MAX)
+  const gasUsed = try decimalAt(v, "gas_used", U64_MAX)
+  const timestamp = try decimalAt(v, "timestamp", U64_MAX)
+  const baseFee = try decimalAt(v, "base_fee_per_gas", U256_MAX)
+  const blockHash = try sizedAt(v, "block_hash", 32)
+  const transactionsRoot = try sizedAt(v, "transactions_root", 32)
+  return { parentHash, feeRecipient, stateRoot, receiptsRoot, bloom, prevRandao, number, gasLimit, gasUsed, timestamp, extraData, baseFee, blockHash, transactionsRoot, withdrawalsRoot, blobGasUsed, excessBlobGas }
+}
+effect function lightHeaderAt(v: unknown, key: string, hf: number): LightHeader!LightClientError {
+  const h = try fieldOf(v, key)
+  const b = try fieldOf(h, "beacon")
+  const beacon = try beaconHeaderOf(b)
+  const e = try fieldOf(h, "execution")
+  const execution = try executionOf(e, hf)
+  const executionBranch = try branchAt(h, "execution_branch", 4)
+  return { beacon, execution, executionBranch }
+}
+
+/** One update of the API; `kind` names the parts it must have. */
+effect function updateOf(r: Versioned, kind: "update" | "finality" | "optimistic"): LightUpdate!LightClientError {
+  const hf = r.hf === null ? DENEB_LC : r.hf
+  const later = hf >= ELECTRA_LC ? 1 : 0
+  const v = r.data
+  const aggregate = try fieldOf(v, "sync_aggregate")
+  const bits = try sizedAt(aggregate, "sync_committee_bits", 64)
+  const signature = try sizedAt(aggregate, "sync_committee_signature", 96)
+  const attested = try lightHeaderAt(v, "attested_header", hf)
+  const nextCommittee = kind === "update" ? try committeeAt(v, "next_sync_committee") : null
+  const nextBranch = kind === "update" ? try branchAt(v, "next_sync_committee_branch", 5 + later) : null
+  const finalized = kind === "optimistic" ? null : try lightHeaderAt(v, "finalized_header", hf)
+  const finalityBranch = kind === "optimistic" ? null : try branchAt(v, "finality_branch", 6 + later)
+  const signatureSlot = try decimalAt(v, "signature_slot", U64_MAX)
+  return { attested, nextCommittee, nextBranch, finalized, finalityBranch, bits, signature, signatureSlot }
+}
+export effect function getBootstrap(endpoint: string, checkpoint: Uint8Array): LightBootstrap!LightClientError {
+  const r = try beaconGet(endpoint, "light_client/bootstrap/" + bytesToHex(checkpoint))
+  const hf = r.hf === null ? DENEB_LC : r.hf
+  const header = try lightHeaderAt(r.data, "header", hf)
+  const committee = try committeeAt(r.data, "current_sync_committee")
+  const branch = try branchAt(r.data, "current_sync_committee_branch", hf >= ELECTRA_LC ? 6 : 5)
+  return { header, committee, branch }
+}
+export effect function getUpdates(endpoint: string, start: bigint, count: number): LightUpdate[]!LightClientError {
+  const r = try beaconGet(endpoint, "light_client/updates?start_period=" + String(start) + "&count=" + String(count))
+  const items = try listOf(r.data)
+  if (items.length > MAX_UPDATES) throw beaconFailure("TooManyLightClientUpdates")
+  const out: LightUpdate[] = []
+  for (const item of items) { const one = try versioned(item, r.hf); const u = try updateOf(one, "update"); out.push(u) }
+  return out
+}
+export effect function getFinalityUpdate(endpoint: string): LightUpdate!LightClientError { const r = try beaconGet(endpoint, "light_client/finality_update"); return try updateOf(r, "finality") }
+export effect function getOptimisticUpdate(endpoint: string): LightUpdate!LightClientError { const r = try beaconGet(endpoint, "light_client/optimistic_update"); return try updateOf(r, "optimistic") }
+export effect function getGenesisRoot(endpoint: string): Uint8Array!LightClientError {
+  const r = try beaconGet(endpoint, "genesis")
+  try decimalAt(r.data, "genesis_time", U64_MAX)
+  return try sizedAt(r.data, "genesis_validators_root", 32)
+}
+export interface BeaconBlockRef { readonly root: Uint8Array; readonly slot: bigint }
+export effect function getBeaconHeader(endpoint: string, blockRoot: Uint8Array): BeaconBlockRef!LightClientError {
+  const r = try beaconGet(endpoint, "headers/" + bytesToHex(blockRoot))
+  const root = try sizedAt(r.data, "root", 32)
+  const h = try fieldOf(r.data, "header")
+  const m = try fieldOf(h, "message")
+  const slot = try decimalAt(m, "slot", U64_MAX)
+  return { root, slot }
+}

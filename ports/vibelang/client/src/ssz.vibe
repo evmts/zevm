@@ -1,0 +1,51 @@
+// The SSZ hash-tree roots the light client needs (consensus-specs ssz/simple-serialize.md).
+import { sha256 } from "@noble/hashes/sha2.js"
+import { bytesEqual, concatBytes } from "./bytes.vibe"
+import { toBig } from "./platform.ts"
+
+export const ZERO_CHUNK = new Uint8Array(32)
+export function hashPair(a: Uint8Array, b: Uint8Array): Uint8Array { return sha256(concatBytes([a, b])) }
+export function uintChunk(v: bigint): Uint8Array {
+  const out = new Uint8Array(32)
+  let rest = v
+  for (let i = 0; i < 32 && rest > 0n; i++) { out[i] = Number(rest & 255n); rest >>= 8n }
+  return out
+}
+export function readUint(b: Uint8Array, at: number, size: number): bigint {
+  let v = 0n
+  for (let i = size - 1; i >= 0; i--) v = v * 256n + toBig(b[at + i]!)
+  return v
+}
+/** Root of `chunks` padded with zero chunks to `width`, a power of two. */
+export function merkleize(chunks: readonly Uint8Array[], width: number): Uint8Array {
+  let layer: Uint8Array[] = [...chunks]
+  let empty: Uint8Array = ZERO_CHUNK
+  for (let n = width; n > 1; n /= 2) {
+    const next: Uint8Array[] = []
+    for (let i = 0; i < layer.length; i += 2) next.push(hashPair(layer[i]!, i + 1 < layer.length ? layer[i + 1]! : empty))
+    empty = hashPair(empty, empty)
+    layer = next
+  }
+  return layer.length === 0 ? empty : layer[0]!
+}
+/** Root of a fixed byte string. */
+export function bytesRoot(b: Uint8Array): Uint8Array {
+  const chunks: Uint8Array[] = []
+  for (let i = 0; i < b.length; i += 32) { const c = new Uint8Array(32); c.set(b.subarray(i, i + 32)); chunks.push(c) }
+  let width = 1
+  while (width < chunks.length) width *= 2
+  return merkleize(chunks, width)
+}
+/** Root of a byte list with a limit of 32 bytes (`extra_data`). */
+export function shortListRoot(b: Uint8Array): Uint8Array { return hashPair(bytesRoot(b), uintChunk(toBig(b.length))) }
+/** Proof of the node with generalized index `gindex`; the branch must have exactly its depth. */
+export function branchHolds(leaf: Uint8Array, branch: readonly Uint8Array[], gindex: number, root: Uint8Array): boolean {
+  let at = gindex
+  let node = leaf
+  for (const sibling of branch) {
+    if (at < 2) return false
+    node = at % 2 === 1 ? hashPair(sibling, node) : hashPair(node, sibling)
+    at = Math.floor(at / 2)
+  }
+  return at === 1 && bytesEqual(node, root)
+}

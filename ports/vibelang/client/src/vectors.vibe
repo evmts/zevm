@@ -1,0 +1,222 @@
+// Runs the small public vector sets against the modules they describe:
+//   vectors [--verbose] FILE|DIR...
+//   vectors --eof-names FILE        "r HEX" or "i HEX" per line; prints each verdict
+// RLPTests, TrieTests, DifficultyTests, TransactionTests, BasicTests and EOFTests
+// of ethereum/tests, and transaction_tests of execution-spec-tests. The set is
+// told from the path. Files of no known set are counted as "unknown"; so are the
+// difficultyCustom* files of BasicTests, made for chains without the difficulty
+// bomb, and difficultyRopsten, whose schedule the client does not carry.
+import { bytesEqual, bytesToHex, bytesToHexRaw, hexToBytesOrNull, addressHex, bigToBytes, EMPTY_BYTES, U64_MAX } from "./bytes.vibe"
+import { addressOfKey, keccakBytes, recoverAddress } from "./crypto.vibe"
+import { type RlpItem, rlpDecode, rlpEncode, rlpEncodeBig } from "./rlp.vibe"
+import { genesisBlockHeader, loadGenesis } from "./genesis.vibe"
+import { encodeBlock } from "./block.vibe"
+import { MerkleTrie, StateTrie, hexPrefix } from "./trie.vibe"
+import { calcDifficulty, decodeHeader, encodeHeader, headerHash, EMPTY_OMMERS_HASH } from "./header.vibe"
+import { BLANK_TRANSACTION, decodeSigned, encodeTransaction, signTransaction } from "./transaction.vibe"
+import { STRICT_OPTIONS, intrinsicGas, transactionTypeSupported, validateTransaction } from "./processor.vibe"
+import { WorldState } from "./state.vibe"
+import { validateEof } from "./eof.vibe"
+import { FRONTIER, HOMESTEAD, MAINNET_CONFIG, SPURIOUS_DRAGON, resolveHardfork } from "./fork.vibe"
+import { networkByName } from "./networks.vibe"
+import { exitWith, guarded, isDirectory, listDirectory, numbersText, parseFixtureFile, programArguments, readTextOrNull, toBig, writeOut } from "./platform.ts"
+
+type Json = Record<string, unknown>
+const vectorArgs = programArguments()
+const vectorVerbose = vectorArgs.includes("--verbose")
+const vectorTally = { files: 0, cases: 0, passed: 0, failed: 0, unknown: 0 }
+function record(path: string, name: string, f: () => string): void {
+  vectorTally.cases++
+  const r = guarded(f)
+  if (r === "") vectorTally.passed++
+  else { vectorTally.failed++; writeOut("FAIL " + path + " :: " + name + " :: " + r) }
+}
+function octets(s: string): Uint8Array { const b = hexToBytesOrNull(s.startsWith("0x") || s.startsWith("0X") ? s : "0x" + s); return b === null ? EMPTY_BYTES : b }
+function text(s: string): Uint8Array { return s.startsWith("0x") ? octets(s) : new TextEncoder().encode(s) }
+function same(got: string, want: string): string { return got === want ? "" : "got " + got + ", want " + want }
+
+// ---- RLP ----
+function itemOf(v: unknown): RlpItem {
+  if (Array.isArray(v)) return v.map((x) => itemOf(x))
+  if (typeof v === "number") { const b = rlpEncodeBig(toBig(v)); return b.length === 1 && b[0]! < 128 ? b : b.subarray(1) }
+  const s = String(v)
+  if (!s.startsWith("#")) return new TextEncoder().encode(s)
+  const b = rlpEncodeBig(toBig(s.slice(1)))
+  return b.length === 1 && b[0]! < 128 ? b : b.subarray(b[0]! > 183 ? 1 + b[0]! - 183 : 1)
+}
+effect function decodedOrNull(raw: Uint8Array): RlpItem | null { return rlpDecode(raw) catch (_e) => null }
+// The compiler joins the lines of a plain function that runs an effect, so each such call has its own.
+function decodeNow(raw: Uint8Array): RlpItem | null { return runSync(decodedOrNull(raw)) }
+function rlpCase(c: Json): string {
+  const out = octets(String(c.out))
+  const back = decodeNow(out)
+  if (c.in === "INVALID") return back === null ? "" : "accepted"
+  if (back === null) return "refused"
+  const again = same(bytesToHex(rlpEncode(back)), bytesToHex(out))
+  return again !== "" || c.in === "VALID" ? again : same(bytesToHex(rlpEncode(itemOf(c.in))), bytesToHex(out))
+}
+
+// ---- tries ----
+function trieCase(c: Json, secure: boolean): string {
+  const pairs = Array.isArray(c.in) ? c.in as [string, string | null][] : Object.entries(c.in as Record<string, string | null>)
+  const build = (list: readonly [string, string | null][]): string => {
+    const t = new MerkleTrie()
+    for (const [k, v] of list) {
+      const key = secure ? keccakBytes(text(k)) : text(k)
+      if (v === null) t.remove(key); else t.put(key, text(v))
+    }
+    return bytesToHex(t.root())
+  }
+  const r = same(build(pairs), String(c.root))
+  // An object lists its pairs in no particular order, so the reverse must agree.
+  return r !== "" || Array.isArray(c.in) ? r : same(build([...pairs].reverse()), String(c.root))
+}
+
+// ---- difficulty ----
+function difficultyCase(c: Json, hf: number | null): string {
+  const n = (k: string): bigint => toBig(String(c[k]))
+  const uncles = c.parentUncles === undefined ? false : String(c.parentUncles).length > 10 ? String(c.parentUncles) !== bytesToHex(EMPTY_OMMERS_HASH) : n("parentUncles") !== 0n
+  const number = n("currentBlockNumber")
+  return same(calcDifficulty(hf === null ? resolveHardfork(MAINNET_CONFIG, number, 0n) : hf, n("parentTimestamp"), n("currentTimestamp"), n("parentDifficulty"), number, uncles).toString(), n("currentDifficulty").toString())
+}
+
+// ---- transactions ----
+effect function admit(raw: Uint8Array, hf: number): string {
+  let reason = ""
+  const t = decodeSigned(raw, hf >= HOMESTEAD) catch (e) => { reason = e.reason; return null }
+  if (t === null) return "refused " + reason
+  if (!transactionTypeSupported(t.tx.type, hf)) return "refused type"
+  if (t.tx.chainId !== null && (t.tx.chainId !== 1n || (t.tx.type === 0 && hf < SPURIOUS_DRAGON))) return "refused chain id"
+  // A sender able to pay any amount leaves only the checks on the transaction itself;
+  // the value is left out because no balance covers the largest one plus gas.
+  const state = new WorldState()
+  state.setBalance(t.sender, 1n << 600n)
+  state.setNonce(t.sender, t.tx.nonce)
+  const block = { chainId: 1n, number: 1n, timestamp: 1n, coinbase: 0n, gasLimit: U64_MAX, baseFee: 0n, blobBaseFee: 1n, difficulty: 0n, prevRandao: 0n }
+  const gas = validateTransaction(state, { ...t.tx, value: 0n }, t.sender, block, hf, STRICT_OPTIONS) catch (e) => { reason = e.reason; return null }
+  if (gas === null) return "refused " + reason
+  if (bytesToHex(encodeTransaction(t.tx)) !== bytesToHex(raw)) return "encodes differently"
+  return bytesToHex(t.hash) + " " + addressHex(t.sender) + " " + intrinsicGas(t.tx, hf).toString()
+}
+function admitNow(raw: Uint8Array, hf: number): string { return runSync(admit(raw, hf)) }
+function transactionCase(raw: Uint8Array, network: string, want: Json): string {
+  // ethereum/tests ttWrongRLP/RLPgasLimitWithFirstZeros spells Cancun "Cancnun".
+  const n = networkByName(network === "Merge" ? "Paris" : network === "Cancnun" ? "Cancun" : network)
+  if (n === null) return "no network " + network
+  const got = admitNow(raw, resolveHardfork(n.config, 1n, 1n))
+  if (want.exception !== undefined) return got.startsWith("refused ") ? "" : "accepted, want " + String(want.exception)
+  return same(got, String(want.hash) + " " + String(want.sender).toLowerCase() + " " + toBig(String(want.intrinsicGas)).toString())
+}
+
+// ---- BasicTests ----
+effect function genesisCase(c: Json): string {
+  const block = rlpDecode(octets(String(c.genesis_rlp_hex))) catch (_e) => null
+  if (block === null || block instanceof Uint8Array) return "genesis does not decode"
+  const h = decodeHeader(block[0]!) catch (_e) => null
+  if (h === null) return "header does not decode"
+  if (bytesToHex(encodeHeader(h)) !== bytesToHex(rlpEncode(block[0]!))) return "header encodes differently"
+  return same(bytesToHexRaw(headerHash(h)), String(c.genesis_hash))
+}
+effect function allocationCase(c: Json): string {
+  const state = new WorldState()
+  const loaded = loadGenesis(state, c) catch (_e) => null
+  if (loaded === null || loaded.header.gasLimit === null) return "invalid genesis"
+  const header = genesisBlockHeader(loaded.header, new StateTrie(state).root(), 0n, loaded.header.gasLimit, FRONTIER)
+  return same(bytesToHexRaw(encodeBlock({ header, size: 0, transactions: [], ommers: [], withdrawals: null })), String(c.result))
+}
+function allocationNow(c: Json): string { return runSync(allocationCase(c)) }
+function keyCase(c: Json): string {
+  const key = toBig("0x" + String(c.key))
+  const r = same(addressHex(addressOfKey(key)), "0x" + String(c.addr))
+  if (r !== "") return r
+  const want = c.sig_of_emptystring as Record<string, string>
+  if (bytesToHexRaw(keccakBytes(text(String(c.seed)))) !== c.key) return "key differs"
+  // The historical vectors omit the signed digest. Like the Zig runner,
+  // check the given signature's structure and that recovery succeeds.
+  return recoverAddress(keccakBytes(EMPTY_BYTES), Number(want.v) - 27, toBig(want.r!), toBig(want.s!)) === null ? "invalid signature" : ""
+}
+function senderNow(raw: Uint8Array): string { return runSync(senderOf(raw)) }
+function genesisNow(c: Json): string { return runSync(genesisCase(c)) }
+function signingCase(c: Json): string {
+  const n = (k: string): bigint => toBig(String(c[k]))
+  const to = String(c.to)
+  const tx = { ...BLANK_TRANSACTION, nonce: n("nonce"), gasPrice: n("gasprice"), gasLimit: n("startgas"), to: to === "" ? null : toBig("0x" + to), value: n("value"), data: octets(String(c.data)) }
+  const signed = encodeTransaction(signTransaction(tx, toBig("0x" + String(c.key))))
+  const back = senderNow(signed)
+  return same(back, addressHex(addressOfKey(toBig("0x" + String(c.key))))) !== "" ? "signature does not recover" : same(senderNow(octets(String(c.signed))), back)
+}
+effect function senderOf(raw: Uint8Array): string { const t = decodeSigned(raw, false) catch (_e) => null; return t === null ? "refused" : addressHex(t.sender) }
+
+// ---- EOF containers ----
+effect function eofVerdict(code: Uint8Array, initcode: boolean, allowNop: boolean): string {
+  const why = validateEof(code, initcode, allowNop) catch (e) => e.reason
+  return typeof why === "string" ? why : "ok"
+}
+function eofNow(code: Uint8Array, initcode: boolean, allowNop: boolean): string { return runSync(eofVerdict(code, initcode, allowNop)) }
+/** The fixtures allow 0x5b, which the client API refuses, so they run with it allowed. */
+function eofCase(v: Json, want: Json): string {
+  const got = eofNow(octets(String(v.code)), String(v.containerKind ?? "RUNTIME") === "INITCODE", true)
+  return (got === "ok") === (want.result === true) ? "" : "got " + got + ", want " + String(want.exception ?? "ok")
+}
+function eofNames(path: string): void { for (const line of (readTextOrNull(path) ?? "").split("\n")) if (line !== "") writeOut(eofNow(octets(line.slice(2)), line.startsWith("i"), false)) }
+
+function vectorFile(path: string): void {
+  const file = path.slice(path.lastIndexOf("/") + 1)
+  const doc = parseFixtureFile(path) as Record<string, Json>
+  vectorTally.files++
+  if (vectorVerbose) writeOut("FILE " + path)
+  if (path.includes("RLPTests")) { for (const [k, c] of Object.entries(doc)) record(path, k, () => rlpCase(c)); return }
+  if (file === "trietestnextprev.json") {
+    for (const [name, c] of Object.entries(doc)) {
+      const trie = new MerkleTrie()
+      for (const k of c.in as string[]) trie.put(text(k), text(k))
+      const keys = trie.keys().map((v) => bytesToHexRaw(v))
+      for (const [query, prev, next] of c.tests as [string, string, string][]) record(path, name + " " + query, () => {
+        const k = bytesToHexRaw(text(query))
+        const lower = keys.filter((v) => v < k)
+        return same((lower[lower.length - 1] ?? "") + "/" + (keys.find((v) => v > k) ?? ""),
+          bytesToHexRaw(text(prev)) + "/" + bytesToHexRaw(text(next)))
+      })
+    }
+    return
+  }
+  if (path.includes("TrieTests")) { for (const [k, c] of Object.entries(doc)) record(path, k, () => trieCase(c, /secure/i.test(file))); return }
+  if (path.includes("DifficultyTests")) {
+    for (const g of Object.values(doc)) for (const [network, cases] of Object.entries(g)) {
+      if (network === "_info") continue
+      const n = networkByName(network === "ConstantinopleFix" ? "ConstantinopleFix" : network)
+      for (const [k, c] of Object.entries(cases as Record<string, Json>)) record(path, k, () => n === null ? "no network " + network : difficultyCase(c, resolveHardfork(n.config, toBig(String(c.currentBlockNumber)), 0n)))
+    }
+    return
+  }
+  if (path.includes("TransactionTests") || path.includes("transaction_tests")) {
+    for (const [k, c] of Object.entries(doc)) for (const [network, want] of Object.entries(c.result as Record<string, Json>)) record(path, k + " " + network, () => transactionCase(octets(String(c.txbytes)), network, want))
+    return
+  }
+  if (path.includes("EOFTests")) {
+    for (const [k, c] of Object.entries(doc)) for (const [name, v] of Object.entries(c.vectors as Record<string, Json>)) for (const [network, want] of Object.entries(v.results as Record<string, Json>)) record(path, k + " " + name + " " + network, () => eofCase(v, want))
+    return
+  }
+  if (path.includes("BasicTests") && /^difficulty(MainNetwork)?\.json$/.test(file)) { for (const [k, c] of Object.entries(doc)) record(path, k, () => difficultyCase(c, null)); return }
+  if (file === "basic_genesis_tests.json") { for (const [k, c] of Object.entries(doc)) record(path, k, () => allocationNow(c)); return }
+  if (file === "hexencodetest.json") {
+    for (const [k, c] of Object.entries(doc)) record(path, k, () => {
+      const seq = new Uint8Array(c.seq as number[])
+      return same(bytesToHexRaw(hexPrefix(seq, 0, seq.length, c.term === true)), String(c.out))
+    })
+    return
+  }
+  if (file === "genesishashestest.json") { record(path, "mainnet genesis", () => genesisNow(doc as unknown as Json)); return }
+  if (file === "keyaddrtest.json") { for (const c of Object.values(doc)) record(path, String(c.seed), () => keyCase(c)); return }
+  if (file === "txtest.json") { for (const c of Object.values(doc)) record(path, String(c.signed).slice(0, 16), () => signingCase(c)); return }
+  vectorTally.unknown++
+  writeOut("UNKNOWN " + path)
+}
+function walk(path: string): void {
+  if (!isDirectory(path)) { if (path.endsWith(".json")) vectorFile(path); return }
+  for (const f of listDirectory(path).sort()) walk(path + "/" + f)
+}
+if (vectorArgs[0] === "--eof-names") { eofNames(vectorArgs[1] ?? ""); exitWith(0) }
+for (const a of vectorArgs) if (!a.startsWith("--")) walk(a)
+writeOut("SUMMARY " + numbersText(vectorTally))
+exitWith(vectorTally.failed === 0 && vectorTally.cases > 0 ? 0 : 1)

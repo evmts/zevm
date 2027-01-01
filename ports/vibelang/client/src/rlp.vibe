@@ -1,0 +1,144 @@
+// Canonical RLP. Counterpart of voltaire `primitives.Rlp` as the Zig client
+// uses it: decoding rejects every non-minimal form.
+import { EMPTY_BYTES, bytesToBig, bigToMinBytes, concatBytes } from "./bytes.vibe"
+
+export type RlpItem = Uint8Array | RlpItem[]
+export error RlpError { reason: string }
+
+export function rlpHeaderSize(payload: number): number {
+  if (payload < 56) return 1
+  if (payload < 256) return 2
+  if (payload < 65536) return 3
+  if (payload < 16777216) return 4
+  return 5
+}
+function writeRlpHeader(out: Uint8Array, pos: number, payload: number, base: number): number {
+  if (payload < 56) { out[pos] = base + payload; return pos + 1 }
+  const n = rlpHeaderSize(payload) - 1
+  out[pos] = base + 55 + n
+  let v = payload
+  for (let i = n; i > 0; i--) { out[pos + i] = v % 256; v = Math.floor(v / 256) }
+  return pos + 1 + n
+}
+export function rlpEncodeBytes(b: Uint8Array): Uint8Array {
+  if (b.length === 1 && b[0]! < 0x80) return b
+  const out = new Uint8Array(rlpHeaderSize(b.length) + b.length)
+  out.set(b, writeRlpHeader(out, 0, b.length, 0x80))
+  return out
+}
+export function rlpEncodeBig(v: bigint): Uint8Array { return rlpEncodeBytes(bigToMinBytes(v)) }
+/** Wraps already encoded items in a list. */
+export function rlpEncodeList(items: Uint8Array[]): Uint8Array {
+  let n = 0
+  for (const it of items) n += it.length
+  const out = new Uint8Array(rlpHeaderSize(n) + n)
+  let p = writeRlpHeader(out, 0, n, 0xc0)
+  for (const it of items) { out.set(it, p); p += it.length }
+  return out
+}
+export function rlpEncode(item: RlpItem): Uint8Array {
+  if (item instanceof Uint8Array) return rlpEncodeBytes(item)
+  return rlpEncodeList(item.map((x) => rlpEncode(x)))
+}
+
+const RLP_MAX_DEPTH = 1024
+
+/** Cursor over one buffer. A failure sets `bad` and stops all progress. */
+class RlpReader {
+  bad = ""
+  pos = 0
+  isList = false
+  start = 0
+  end = 0
+  constructor(readonly buf: Uint8Array) {}
+  header(limit: number): boolean {
+    if (this.pos >= limit) { this.bad = "InputTooShort"; return false }
+    const b = this.buf[this.pos]!
+    if (b < 0x80) { this.isList = false; this.start = this.pos; this.end = this.pos + 1; this.pos = this.end; return true }
+    this.isList = b >= 0xc0
+    const short = b - (this.isList ? 0xc0 : 0x80)
+    let len = short
+    let p = this.pos + 1
+    if (short > 55) {
+      const n = short - 55
+      if (p + n > limit) { this.bad = "InputTooShort"; return false }
+      if (this.buf[p] === 0) { this.bad = "LeadingZeros"; return false }
+      len = 0
+      for (let i = 0; i < n; i++) len = len * 256 + this.buf[p + i]!
+      if (len < 56) { this.bad = "NonCanonicalSize"; return false }
+      p += n
+    }
+    if (len > limit - p) { this.bad = "InputTooShort"; return false }
+    if (!this.isList && len === 1 && this.buf[p]! < 0x80) { this.bad = "NonCanonicalSize"; return false }
+    this.start = p
+    this.end = p + len
+    this.pos = this.end
+    return true
+  }
+  item(limit: number, depth: number): RlpItem {
+    if (depth > RLP_MAX_DEPTH) { this.bad = "RecursionDepthExceeded"; return EMPTY_BYTES }
+    if (!this.header(limit)) return EMPTY_BYTES
+    if (!this.isList) return this.buf.subarray(this.start, this.end)
+    const end = this.end
+    const out: RlpItem[] = []
+    this.pos = this.start
+    while (this.pos < end) {
+      out.push(this.item(end, depth + 1))
+      if (this.bad !== "") return out
+    }
+    return out
+  }
+}
+
+export effect function rlpDecode(buf: Uint8Array): RlpItem!RlpError {
+  const r = new RlpReader(buf)
+  const item = r.item(buf.length, 0)
+  if (r.bad !== "") throw new RlpError({ reason: r.bad })
+  if (r.pos !== buf.length) throw new RlpError({ reason: "InvalidRemainder" })
+  return item
+}
+
+export effect function rlpAsBytes(item: RlpItem | undefined): Uint8Array!RlpError {
+  if (!(item instanceof Uint8Array)) throw new RlpError({ reason: "ExpectedString" })
+  return item
+}
+export effect function rlpAsList(item: RlpItem | undefined): RlpItem[]!RlpError {
+  if (item === undefined || item instanceof Uint8Array) throw new RlpError({ reason: "ExpectedList" })
+  return item
+}
+export effect function rlpAsFixed(item: RlpItem | undefined, size: number): Uint8Array!RlpError {
+  const b = try rlpAsBytes(item)
+  if (b.length !== size) throw new RlpError({ reason: "InvalidLength" })
+  return b
+}
+/** Integer of at most `maxBytes` bytes without leading zeros. */
+export effect function rlpAsBig(item: RlpItem | undefined, maxBytes: number): bigint!RlpError {
+  const b = try rlpAsBytes(item)
+  if (b.length > maxBytes) throw new RlpError({ reason: "IntegerOverflow" })
+  if (b.length > 0 && b[0] === 0) throw new RlpError({ reason: "LeadingZeros" })
+  return bytesToBig(b)
+}
+
+/** The encoding of the item `buf` starts with. */
+export effect function rlpFirstItem(buf: Uint8Array): Uint8Array!RlpError {
+  const r = new RlpReader(buf)
+  if (!r.header(buf.length)) throw new RlpError({ reason: r.bad })
+  return buf.subarray(0, r.pos)
+}
+/** Splits a list into the raw encodings of its items (block transactions). */
+export effect function rlpSplitList(buf: Uint8Array): Uint8Array[]!RlpError {
+  const r = new RlpReader(buf)
+  if (!r.header(buf.length)) throw new RlpError({ reason: r.bad })
+  if (!r.isList) throw new RlpError({ reason: "ExpectedList" })
+  if (r.end !== buf.length) throw new RlpError({ reason: "InvalidRemainder" })
+  const end = r.end
+  const out: Uint8Array[] = []
+  r.pos = r.start
+  while (r.pos < end) {
+    const at = r.pos
+    if (!r.header(end)) throw new RlpError({ reason: r.bad })
+    out.push(buf.subarray(at, r.pos))
+  }
+  return out
+}
+export function rlpConcatList(items: Uint8Array[]): Uint8Array { return rlpEncodeList([concatBytes(items)]) }

@@ -1,0 +1,55 @@
+// Fixture network names to chain schedules: the fork tables of
+// tools/blockchain_tests.zig.
+import { type ChainConfig, type BlobConfig, type BlobScheduleEntry, chainConfigForHardfork, UNSCHEDULED, FRONTIER, HOMESTEAD, DAO, TANGERINE_WHISTLE,
+  SPURIOUS_DRAGON, BYZANTIUM, CONSTANTINOPLE, PETERSBURG, ISTANBUL, BERLIN, LONDON, ARROW_GLACIER, GRAY_GLACIER, MERGE, SHANGHAI, CANCUN, PRAGUE, OSAKA,
+  MAINNET_BPO1, MAINNET_BPO2 } from "./fork.vibe"
+import { toBig } from "./platform.ts"
+
+const NETWORK_FORKS: Record<string, number> = {
+  Frontier: FRONTIER, Homestead: HOMESTEAD, Dao: DAO, DAOFork: DAO, EIP150: TANGERINE_WHISTLE, TangerineWhistle: TANGERINE_WHISTLE, EIP158: SPURIOUS_DRAGON,
+  SpuriousDragon: SPURIOUS_DRAGON, Byzantium: BYZANTIUM, Constantinople: CONSTANTINOPLE, ConstantinopleFix: PETERSBURG,
+  Istanbul: ISTANBUL, Berlin: BERLIN, London: LONDON, ArrowGlacier: ARROW_GLACIER, GrayGlacier: GRAY_GLACIER, Merge: MERGE, Paris: MERGE,
+  Shanghai: SHANGHAI, Cancun: CANCUN, Prague: PRAGUE, Osaka: OSAKA
+}
+export interface Network { readonly config: ChainConfig; readonly terminalDifficulty: bigint | null }
+
+function parseCount(s: string): bigint { return s.endsWith("k") ? toBig(s.slice(0, -1)) * 1000n : toBig(s) }
+
+/** Null for a network this client does not know. */
+export function networkByName(name: string): Network | null {
+  const bpo = /^BPO([12])$/.exec(name)
+  if (bpo !== null) return { config: { ...chainConfigForHardfork(OSAKA), blobSchedule: [MAINNET_BPO1, MAINNET_BPO2].slice(0, Number(bpo[1])).map((e) => ({ ...e, timestamp: 0n })) }, terminalDifficulty: null }
+  const at = /^(\w+?)To(\w+?)At(Time|Diff)?(\w+)$/.exec(name)
+  if (at === null) {
+    const f = NETWORK_FORKS[name]
+    return f === undefined ? null : { config: chainConfigForHardfork(f), terminalDifficulty: null }
+  }
+  if (at[2]!.startsWith("BPO")) {
+    const time = parseCount(at[4]!)
+    const entries: BlobScheduleEntry[] = at[2] === "BPO1" ? [{ ...MAINNET_BPO1, timestamp: time }] : [{ ...MAINNET_BPO1, timestamp: 0n }, { ...MAINNET_BPO2, timestamp: time }]
+    return { config: { ...chainConfigForHardfork(OSAKA), blobSchedule: entries }, terminalDifficulty: null }
+  }
+  const from = NETWORK_FORKS[at[1]!]
+  const to = NETWORK_FORKS[at[2]!]
+  if (from === undefined || to === undefined) return null
+  const a = chainConfigForHardfork(from)
+  if (at[3] === "Diff") return { config: a, terminalDifficulty: toBig("0x" + at[4]!) }
+  const when = parseCount(at[4]!)
+  // Only a transition into the DAO fork schedules its irregular state change.
+  const blocks = a.blocks.map((b, i) => HOMESTEAD + i === DAO && to !== DAO ? UNSCHEDULED : b === UNSCHEDULED && HOMESTEAD + i <= to ? when : b)
+  const times = a.times.map((t, i) => t === UNSCHEDULED && SHANGHAI + i <= to ? when : t)
+  return { config: { ...a, blocks, times }, terminalDifficulty: null }
+}
+
+interface FixtureBlob { readonly target: string; readonly max: string; readonly baseFeeUpdateFraction: string }
+/** Applies a fixture's own `config.blobSchedule`. */
+export function withFixtureBlobs(n: Network, schedule: Record<string, FixtureBlob> | undefined): Network {
+  if (schedule === undefined) return n
+  const pick = (k: string, d: BlobConfig): BlobConfig => {
+    const s = schedule[k]
+    return s === undefined ? d : { target: toBig(s.target), max: toBig(s.max), fraction: toBig(s.baseFeeUpdateFraction) }
+  }
+  const c = n.config
+  return { config: { ...c, cancunBlobs: pick("Cancun", c.cancunBlobs), pragueBlobs: pick("Prague", c.pragueBlobs), osakaBlobs: pick("Osaka", c.osakaBlobs),
+    blobSchedule: c.blobSchedule.map((e, i) => ({ ...pick("BPO" + String(i + 1), e), timestamp: e.timestamp })) }, terminalDifficulty: n.terminalDifficulty }
+}

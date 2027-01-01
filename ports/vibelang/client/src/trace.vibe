@@ -1,0 +1,330 @@
+// Tracers over `EvmTracer`: the struct logger (src/rpc/handlers/struct_trace.zig),
+// callTracer (guillotine-mini src/tracers.zig) and prestateTracer
+// (src/rpc/handlers/prestate_trace.zig).
+import { type EvmLog, type EvmStep, type EvmTracer } from "./evm_interface.vibe"
+import { ADDRESS_MASK, addressHex, bytesToBig, bytesToHex, hash32, quantity } from "./bytes.vibe"
+import { type JsonObject } from "./rpc_values.vibe"
+import { type WorldState } from "./state.vibe"
+import { decodeUtf8OrNull, toBig } from "./platform.ts"
+
+const OPCODE_NAMES = new Map<number, string>([
+  [0x0, "STOP"], [0x1, "ADD"], [0x2, "MUL"], [0x3, "SUB"], [0x4, "DIV"], [0x5, "SDIV"], [0x6, "MOD"], [0x7, "SMOD"], [0x8, "ADDMOD"], [0x9, "MULMOD"], [0xa, "EXP"],
+  [0xb, "SIGNEXTEND"], [0x10, "LT"], [0x11, "GT"], [0x12, "SLT"], [0x13, "SGT"], [0x14, "EQ"], [0x15, "ISZERO"], [0x16, "AND"], [0x17, "OR"], [0x18, "XOR"],
+  [0x19, "NOT"], [0x1a, "BYTE"], [0x1b, "SHL"], [0x1c, "SHR"], [0x1d, "SAR"], [0x1e, "CLZ"], [0x20, "KECCAK256"], [0x30, "ADDRESS"], [0x31, "BALANCE"], [0x32, "ORIGIN"],
+  [0x33, "CALLER"], [0x34, "CALLVALUE"], [0x35, "CALLDATALOAD"], [0x36, "CALLDATASIZE"], [0x37, "CALLDATACOPY"], [0x38, "CODESIZE"], [0x39, "CODECOPY"],
+  [0x3a, "GASPRICE"], [0x3b, "EXTCODESIZE"], [0x3c, "EXTCODECOPY"], [0x3d, "RETURNDATASIZE"], [0x3e, "RETURNDATACOPY"], [0x3f, "EXTCODEHASH"], [0x40, "BLOCKHASH"],
+  [0x41, "COINBASE"], [0x42, "TIMESTAMP"], [0x43, "NUMBER"], [0x44, "DIFFICULTY"], [0x45, "GASLIMIT"], [0x46, "CHAINID"], [0x47, "SELFBALANCE"], [0x48, "BASEFEE"],
+  [0x49, "BLOBHASH"], [0x4a, "BLOBBASEFEE"], [0x4b, "SLOTNUM"], [0x50, "POP"], [0x51, "MLOAD"], [0x52, "MSTORE"], [0x53, "MSTORE8"], [0x54, "SLOAD"], [0x55, "SSTORE"],
+  [0x56, "JUMP"], [0x57, "JUMPI"], [0x58, "PC"], [0x59, "MSIZE"], [0x5a, "GAS"], [0x5b, "JUMPDEST"], [0x5c, "TLOAD"], [0x5d, "TSTORE"], [0x5e, "MCOPY"], [0x5f, "PUSH0"],
+  [0xaa, "APPROVE"], [0xb0, "TXPARAMLOAD"], [0xb1, "TXPARAMSIZE"], [0xb2, "TXPARAMCOPY"], [0xb3, "FRAMEDATALOAD"], [0xb4, "FRAMEDATACOPY"], [0xb5, "FRAMEPARAM"],
+  [0xe6, "DUPN"], [0xe7, "SWAPN"], [0xe8, "EXCHANGE"], [0xf0, "CREATE"], [0xf1, "CALL"], [0xf2, "CALLCODE"], [0xf3, "RETURN"], [0xf4, "DELEGATECALL"], [0xf5, "CREATE2"],
+  [0xfa, "STATICCALL"], [0xfd, "REVERT"], [0xfe, "INVALID"], [0xff, "SELFDESTRUCT"]
+])
+function opcodeName(op: number): string {
+  if (op >= 0x60 && op <= 0x7f) return "PUSH" + String(op - 0x5f)
+  if (op >= 0x80 && op <= 0x8f) return "DUP" + String(op - 0x7f)
+  if (op >= 0x90 && op <= 0x9f) return "SWAP" + String(op - 0x8f)
+  if (op >= 0xa0 && op <= 0xa4) return "LOG" + String(op - 0xa0)
+  const n = OPCODE_NAMES.get(op)
+  return n === undefined ? "UNKNOWN" : n
+}
+
+export interface StructOptions { readonly stack: boolean; readonly memory: boolean; readonly storage: boolean; readonly returnData: boolean }
+export const DEFAULT_STRUCT_OPTIONS: StructOptions = { stack: true, memory: false, storage: true, returnData: false }
+export const MAX_TRACE_STEPS = 100000
+/** Bytes one trace may retain; approximates the allocator budget of src/rpc/handlers/simulation.zig. */
+export const MAX_TRACE_BYTES = 33554432
+
+interface TraceSlot { readonly slot: bigint; readonly value: bigint }
+interface TraceStep {
+  readonly pc: number
+  readonly op: number
+  readonly gas: bigint
+  readonly depth: number
+  readonly refund: number
+  readonly stack: readonly bigint[]
+  readonly memory: Uint8Array | null
+  readonly returnData: Uint8Array | null
+  cost: bigint
+  error: string
+  storage: readonly TraceSlot[]
+}
+export type ReadSlot = (address: bigint, slot: bigint) => bigint
+/**
+ * With `live` null this is the logger of debug_traceTransaction, whose slots
+ * are undone with their frame. debug_traceCall keeps every slot it has seen
+ * and shows its current value, read through `live`.
+ */
+export class StructLogger implements EvmTracer {
+  readonly steps: TraceStep[] = []
+  truncated = false
+  bytes = 0
+  private open: (TraceStep | null)[] = []
+  private slots = new Map<bigint, Map<bigint, bigint>>()
+  private marks: number[] = []
+  private undo: { readonly address: bigint; readonly slot: bigint; readonly old: bigint | undefined }[] = []
+  readonly historical: boolean
+  constructor(readonly o: StructOptions, readonly live: ReadSlot | null) { this.historical = live === null }
+
+  enter(_kind: number, _from: bigint, _to: bigint, _value: bigint, _gas: bigint, _input: Uint8Array): void { this.marks.push(this.undo.length) }
+  /** Return data of the outermost frame, or the code it deployed. */
+  output: Uint8Array = new Uint8Array(0)
+  exit(success: boolean, _gasLeft: bigint, output: Uint8Array, _error: string, _created: bigint | null): void {
+    const mark = this.marks.pop()!
+    if (this.marks.length === 0) this.output = output
+    if (success || !this.historical) return
+    while (this.undo.length > mark) {
+      const u = this.undo.pop()!
+      const m = this.slots.get(u.address)!
+      if (u.old === undefined) m.delete(u.slot)
+      else m.set(u.slot, u.old)
+    }
+  }
+  step(s: EvmStep): void {
+    if (this.steps.length >= MAX_TRACE_STEPS) { this.truncated = true; this.open.push(null); return }
+    const stack = this.o.stack ? s.stack.slice(0, s.stackSize) : []
+    const memory = this.o.memory ? s.memory.slice(0, s.memorySize) : null
+    const returnData = this.o.returnData ? s.returnData : null
+    const storage = this.o.storage && !this.historical ? this.view(s.address) : []
+    this.bytes += 200 + 32 * stack.length + 64 * storage.length + (memory === null ? 0 : memory.length) + (returnData === null ? 0 : returnData.length)
+    const e: TraceStep = { pc: s.pc, op: s.op, gas: s.gas, depth: s.depth, refund: s.refund, stack, memory, returnData, cost: 0n, error: "", storage }
+    if (this.bytes <= MAX_TRACE_BYTES) this.steps.push(e)
+    this.open.push(e)
+  }
+  stepEnd(op: number, address: bigint, cost: bigint, error: string): void {
+    const e = this.open.pop()!
+    if (e === null) return
+    e.cost = cost
+    e.error = error
+    if (this.historical && this.o.storage && error === "" && (op === 0x54 || op === 0x55)) e.storage = this.view(address)
+  }
+  private view(address: bigint): TraceSlot[] {
+    const m = this.slots.get(address)
+    if (m === undefined) return []
+    const live = this.live
+    if (live === null) return [...m].map((e) => ({ slot: e[0], value: e[1] }))
+    return [...m.keys()].sort((a, b) => a < b ? -1 : 1).map((k) => ({ slot: k, value: live(address, k) }))
+  }
+  storage(address: bigint, slot: bigint, value: bigint): void {
+    let m = this.slots.get(address)
+    if (m === undefined) { m = new Map(); this.slots.set(address, m) }
+    this.undo.push({ address, slot, old: m.get(slot) })
+    m.set(slot, value)
+  }
+  log(_l: EvmLog): void {}
+  selfDestruct(_address: bigint, _beneficiary: bigint, _balance: bigint): void {}
+
+  result(gas: bigint, success: boolean): JsonObject {
+    const o: JsonObject = new Map()
+    o.set("gas", gas)
+    o.set("failed", !success)
+    o.set("returnValue", bytesToHex(this.output))
+    if (!this.historical || this.truncated) o.set("truncated", this.truncated)
+    o.set("structLogs", this.steps.map((e) => this.stepView(e)))
+    return o
+  }
+  private stepView(e: TraceStep): JsonObject {
+    const word = (v: bigint): string => this.historical ? quantity(v) : hash32(v).slice(2)
+    const o: JsonObject = new Map()
+    o.set("pc", e.pc)
+    o.set("op", opcodeName(e.op))
+    o.set("gas", e.gas)
+    o.set("gasCost", e.cost)
+    o.set("depth", e.depth)
+    if (e.refund !== 0) o.set("refund", e.refund)
+    if (this.o.stack) o.set("stack", e.stack.map(word))
+    if (e.memory !== null && (!this.historical || e.memory.length > 0)) {
+      const words: string[] = []
+      for (let i = 0; i < e.memory.length; i += 32) { const t = bytesToHex(e.memory.subarray(i, i + 32)); words.push(this.historical ? t : t.slice(2)) }
+      o.set("memory", words)
+    }
+    if (e.returnData !== null && (!this.historical || e.returnData.length > 0)) o.set("returnData", bytesToHex(e.returnData))
+    if (e.storage.length > 0 || (this.o.storage && !this.historical)) {
+      const slots: JsonObject = new Map()
+      for (const s of e.storage) slots.set(this.historical ? hash32(s.slot) : hash32(s.slot).slice(2), this.historical ? hash32(s.value) : hash32(s.value).slice(2))
+      o.set("storage", slots)
+    }
+    if (e.error !== "") o.set("error", e.error)
+    return o
+  }
+}
+
+const FRAME_NAMES = new Map<number, string>([[0xf0, "CREATE"], [0xf1, "CALL"], [0xf2, "CALLCODE"], [0xf4, "DELEGATECALL"], [0xf5, "CREATE2"], [0xfa, "STATICCALL"], [0xff, "SELFDESTRUCT"]])
+const PANIC_REASONS = new Map<bigint, string>([
+  [0x00n, "generic compiler panic"], [0x01n, "assertion failed"], [0x11n, "arithmetic underflow or overflow"], [0x12n, "division or modulo by zero"], [0x21n, "invalid enum conversion"],
+  [0x22n, "incorrectly encoded storage byte array"], [0x31n, "pop on an empty array"], [0x32n, "array index out of bounds"], [0x41n, "memory allocation overflow"],
+  [0x51n, "call to an uninitialized internal function"]
+])
+/** Solidity `Error(string)` and `Panic(uint256)` data; null for anything else. */
+export function revertReason(data: Uint8Array): string | null {
+  if (data.length < 36) return null
+  const selector = bytesToBig(data.subarray(0, 4))
+  const payload = data.subarray(4)
+  const word = bytesToBig(payload.subarray(0, 32))
+  if (selector === 0x4e487b71n) {
+    const text = PANIC_REASONS.get(word)
+    return "panic " + quantity(word) + (text === undefined ? "" : ": " + text)
+  }
+  if (selector !== 0x08c379a0n || word < 32n || word % 32n !== 0n || word > toBig(payload.length - 32)) return null
+  const at = Number(word)
+  const len = bytesToBig(payload.subarray(at, at + 32))
+  const rest = payload.subarray(at + 32)
+  if ((len + 31n) / 32n * 32n > toBig(rest.length)) return null
+  return decodeUtf8OrNull(rest.slice(0, Number(len)))
+}
+
+/** The text of `Error(string)` as `decodeRevertReason` in src/rpc/handlers/simulation.zig reads it: without padding checks. */
+export function revertText(data: Uint8Array): string | null {
+  if (data.length < 68 || bytesToBig(data.subarray(0, 4)) !== 0x08c379a0n) return null
+  const offset = bytesToBig(data.subarray(4, 36))
+  if (offset > toBig(data.length - 36)) return null
+  const at = 4 + Number(offset)
+  const len = bytesToBig(data.subarray(at, at + 32))
+  if (len > toBig(data.length - at - 32)) return null
+  return decodeUtf8OrNull(data.slice(at + 32, at + 32 + Number(len)))
+}
+
+export class TraceFrame {
+  gasUsed = 0n
+  output: Uint8Array = new Uint8Array(0)
+  error = ""
+  failed = false
+  created: bigint | null = null
+  readonly calls: TraceFrame[] = []
+  readonly logs: { readonly log: EvmLog; readonly position: number }[] = []
+  constructor(readonly kind: number, readonly from: bigint, readonly to: bigint, readonly value: bigint, public gas: bigint, readonly input: Uint8Array) {}
+}
+export interface CallOptionsView { readonly onlyTopCall: boolean; readonly withLog: boolean }
+export class CallTracer implements EvmTracer {
+  root: TraceFrame | null = null
+  private open: TraceFrame[] = []
+  private skipped = 0
+  constructor(readonly o: CallOptionsView) {}
+  enter(kind: number, from: bigint, to: bigint, value: bigint, gas: bigint, input: Uint8Array): void {
+    if (this.skipped > 0 || (this.o.onlyTopCall && this.open.length > 0)) { this.skipped++; return }
+    const f = new TraceFrame(kind, from, to, value, gas, input)
+    if (this.open.length > 0) this.open[this.open.length - 1]!.calls.push(f)
+    else this.root = f
+    this.open.push(f)
+  }
+  exit(success: boolean, gasLeft: bigint, output: Uint8Array, error: string, created: bigint | null): void {
+    if (this.skipped > 0) { this.skipped--; return }
+    const f = this.open.pop()!
+    f.gasUsed = f.gas - gasLeft
+    f.failed = !success
+    f.created = created
+    f.output = output
+    f.error = error
+  }
+  step(_s: EvmStep): void {}
+  stepEnd(_op: number, _address: bigint, _cost: bigint, _error: string): void {}
+  storage(_address: bigint, _slot: bigint, _value: bigint): void {}
+  log(l: EvmLog): void {
+    if (!this.o.withLog || this.skipped > 0 || this.open.length === 0) return
+    const f = this.open[this.open.length - 1]!
+    f.logs.push({ log: l, position: f.calls.length })
+  }
+  selfDestruct(address: bigint, beneficiary: bigint, balance: bigint): void {
+    if (this.skipped > 0 || this.o.onlyTopCall || this.open.length === 0) return
+    this.open[this.open.length - 1]!.calls.push(new TraceFrame(0xff, address, beneficiary, balance, 0n, new Uint8Array(0)))
+  }
+  view(f: TraceFrame, undone: boolean): JsonObject {
+    const lost = undone || f.failed
+    const o: JsonObject = new Map()
+    o.set("type", FRAME_NAMES.get(f.kind)!)
+    o.set("from", addressHex(f.from))
+    o.set("gas", quantity(f.gas))
+    o.set("gasUsed", quantity(f.gasUsed))
+    if (!((f.kind === 0xf0 || f.kind === 0xf5) && f.failed && f.created === null)) o.set("to", addressHex(f.created === null ? f.to : f.created))
+    o.set("input", bytesToHex(f.input))
+    if (f.output.length > 0) o.set("output", bytesToHex(f.output))
+    if (f.error !== "") o.set("error", f.error)
+    const reason = f.failed ? revertReason(f.output) : null
+    if (reason !== null) o.set("revertReason", reason)
+    if (f.kind !== 0xfa) o.set("value", quantity(f.value))
+    if (this.o.withLog && !lost && f.logs.length > 0) {
+      o.set("logs", f.logs.map((l) => new Map<string, unknown>([["address", addressHex(l.log.address)], ["topics", l.log.topics.map((t) => hash32(t))], ["data", bytesToHex(l.log.data)], ["position", quantity(toBig(l.position))]])))
+    }
+    if (f.calls.length > 0) o.set("calls", f.calls.map((c) => this.view(c, lost)))
+    return o
+  }
+}
+
+export interface PrestateOptions { readonly diffMode: boolean; readonly disableCode: boolean }
+class TouchedAccount { readonly slots = new Set<bigint>(); destructed = false }
+interface AccountImage { readonly balance: bigint; readonly nonce: bigint; readonly code: Uint8Array; readonly slots: ReadonlyMap<bigint, bigint> }
+/** Collects the accounts and slots a transaction may read or write. */
+export class PrestateCollector implements EvmTracer {
+  readonly accounts = new Map<bigint, TouchedAccount>()
+  touchAccount(a: bigint): TouchedAccount {
+    let t = this.accounts.get(a)
+    if (t === undefined) { t = new TouchedAccount(); this.accounts.set(a, t) }
+    return t
+  }
+  enter(kind: number, _from: bigint, to: bigint, _value: bigint, _gas: bigint, _input: Uint8Array): void { if (kind === 0xf0 || kind === 0xf5) this.touchAccount(to) }
+  exit(_success: boolean, _gasLeft: bigint, _output: Uint8Array, _error: string, _created: bigint | null): void {}
+  step(s: EvmStep): void {
+    const n = s.stackSize
+    if (n === 0) return
+    const top = s.stack[n - 1]!
+    const op = s.op
+    if (op === 0x54 || op === 0x55) this.touchAccount(s.address).slots.add(top)
+    else if (op === 0x31 || op === 0x3b || op === 0x3c || op === 0x3f) this.touchAccount(top & ADDRESS_MASK)
+    else if (op === 0xff) { this.touchAccount(top & ADDRESS_MASK); this.touchAccount(s.address).destructed = true }
+    else if ((op === 0xf1 || op === 0xf2 || op === 0xf4 || op === 0xfa) && n >= 5) this.touchAccount(s.stack[n - 2]! & ADDRESS_MASK)
+  }
+  stepEnd(_op: number, _address: bigint, _cost: bigint, _error: string): void {}
+  storage(_address: bigint, _slot: bigint, _value: bigint): void {}
+  log(_l: EvmLog): void {}
+  selfDestruct(_address: bigint, _beneficiary: bigint, _balance: bigint): void {}
+
+  images(s: WorldState): Map<bigint, AccountImage> {
+    const out = new Map<bigint, AccountImage>()
+    for (const [a, t] of this.accounts) {
+      const slots = new Map<bigint, bigint>()
+      for (const k of [...t.slots].sort((x, y) => x < y ? -1 : 1)) slots.set(k, s.getStorage(a, k))
+      out.set(a, { balance: s.getBalance(a), nonce: s.getNonce(a), code: s.getCode(a), slots })
+    }
+    return out
+  }
+}
+function isBlank(v: AccountImage): boolean { return v.balance === 0n && v.nonce === 0n && v.code.length === 0 }
+type PrestateSection = "prestate" | "pre" | "post"
+export function prestateView(c: PrestateCollector, pre: Map<bigint, AccountImage>, post: Map<bigint, AccountImage>, o: PrestateOptions, codeHash: (code: Uint8Array) => string): JsonObject {
+  const order = [...c.accounts.keys()].sort((x, y) => x < y ? -1 : 1)
+  const section = (which: PrestateSection): JsonObject => {
+    const out: JsonObject = new Map()
+    for (const a of order) {
+      const x = pre.get(a)!
+      const y = post.get(a)!
+      if (which !== "post" && isBlank(x)) continue
+      const deleted = c.accounts.get(a)!.destructed && isBlank(y)
+      const sameCode = x.code.length === y.code.length && x.code.every((b, i) => b === y.code[i])
+      const sameSlots = [...x.slots].every((e) => y.slots.get(e[0]) === e[1])
+      if (which !== "prestate") {
+        if (deleted && which === "post") continue
+        if (!deleted && x.balance === y.balance && x.nonce === y.nonce && sameCode && sameSlots) continue
+      }
+      const all = which !== "post"
+      const v = which === "post" ? y : x
+      const fields: JsonObject = new Map()
+      if (all || x.balance !== y.balance) fields.set("balance", quantity(v.balance))
+      if ((all || !sameCode) && (v.code.length !== 0 || which === "post")) {
+        fields.set("codeHash", codeHash(v.code))
+        if (!o.disableCode) fields.set("code", bytesToHex(v.code))
+      }
+      if ((all || x.nonce !== y.nonce) && v.nonce !== 0n) fields.set("nonce", v.nonce)
+      if (all || !sameSlots) {
+        const slots: JsonObject = new Map()
+        for (const [k, before] of x.slots) {
+          const after = y.slots.get(k)!
+          if (which === "prestate" || (which === "pre" ? deleted || (before !== 0n && before !== after) : after !== 0n && before !== after)) slots.set(hash32(k), hash32(which === "post" ? after : before))
+        }
+        if (slots.size > 0) fields.set("storage", slots)
+      }
+      out.set(addressHex(a), fields)
+    }
+    return out
+  }
+  return o.diffMode ? new Map<string, unknown>([["post", section("post")], ["pre", section("pre")]]) : section("prestate")
+}
