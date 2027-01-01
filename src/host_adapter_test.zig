@@ -217,6 +217,35 @@ test "host adapter accountExists follows EIP-161 non-emptiness, not cache presen
     try std.testing.expectEqual(@as(?host_adapter.HostAdapter.HostError, null), adapter.getHostError());
 }
 
+test "host adapter accountExists includes empty accounts before EIP-161" {
+    var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+    defer sm.deinit();
+
+    var adapter = host_adapter.HostAdapter{ .state = &sm, .empty_accounts_exist = true };
+    const host = adapter.hostInterface();
+    const absent = primitives.Address{ .bytes = [_]u8{0x99} ++ [_]u8{0} ** 19 };
+    const empty = primitives.Address{ .bytes = [_]u8{0xaa} ++ [_]u8{0} ** 19 };
+
+    // Reading an absent account does not create it.
+    try std.testing.expectEqual(@as(u256, 0), host.getBalance(absent));
+    try std.testing.expectEqual(@as(u64, 0), host.getNonce(absent));
+    try std.testing.expectEqual(@as(usize, 0), host.getCode(absent).len);
+    try std.testing.expectEqual(@as(u256, 0), host.getStorage(absent, 7));
+    try std.testing.expect(!host.accountExists(absent));
+
+    try sm.checkpoint();
+    host.setBalance(empty, 0);
+    try std.testing.expect(host.accountExists(empty));
+    try std.testing.expect(try adapter.accountIsEmpty(empty));
+    sm.revert();
+    try std.testing.expect(!host.accountExists(empty));
+
+    host.setBalance(empty, 0);
+    host.deleteAccount(empty);
+    try std.testing.expect(!host.accountExists(empty));
+    try std.testing.expectEqual(@as(?host_adapter.HostAdapter.HostError, null), adapter.getHostError());
+}
+
 test "host adapter deleteAccount clears the account and is undone by revert" {
     var sm = try state_manager.StateManager.init(std.testing.allocator, null);
     defer sm.deinit();

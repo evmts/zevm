@@ -393,6 +393,24 @@ test "eth_estimateGas keeps the minimum when a child CALL can fail" {
     try std.testing.expectEqual(@as(u256, 0), try rt.getStorage(child, 0));
 }
 
+test "eth_estimateGas skips the new-account charge for an empty account before EIP-161" {
+    var rt = try runtime.NodeRuntime.init(std.testing.allocator, .{
+        .hardfork_config = hardfork_schedule.chainConfigForHardfork(.HOMESTEAD),
+    });
+    defer rt.deinit();
+    const callee = primitives.Address.fromU256(0x1234);
+    // CALL the callee with no gas or value, then STOP.
+    try rt.setCode(try parseAddress(TARGET), &.{
+        0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x61, 0x12, 0x34, 0x60, 0, 0xf1, 0x00,
+    });
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 40 + 25_000);
+    // The estimate itself must not create the account.
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 40 + 25_000);
+
+    try rt.state.setBalance(callee, 0);
+    try expectCallEstimate(&rt, 21_000 + 7 * 3 + 40);
+}
+
 test "eth_estimateGas respects the Prague floor above execution gas spent" {
     var cfg = runtime.DEFAULT_DEV_HARDFORK_CONFIG;
     cfg.prague_timestamp = 0;

@@ -111,6 +111,48 @@ test "EIP-3860 rejects oversized creation transactions from Shanghai" {
     }
 }
 
+test "EIP-161: repeated zero-value CALL pays at most one new-account charge" {
+    const sender = primitives.Address.fromU256(0x100);
+    const contract = primitives.Address.fromU256(0x300);
+    const target = primitives.Address.fromU256(0x400);
+    // CALL(50000, 0x400, 0, 0, 0, 0, 0) twice. Before EIP-161 the first
+    // call creates the empty target, so the second call only pays base gas.
+    const call = [_]u8{ 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0, 0x61, 0x04, 0x00, 0x61, 0xc3, 0x50, 0xf1 };
+    const code = call ++ call ++ [_]u8{0x00};
+    const cases = [_]struct { fork: guillotine_mini.Hardfork, extra: u64 }{
+        .{ .fork = .FRONTIER, .extra = 25_000 },
+        .{ .fork = .HOMESTEAD, .extra = 25_000 },
+        .{ .fork = .TANGERINE_WHISTLE, .extra = 25_000 },
+        // EIP-161 charges only when the call also transfers value.
+        .{ .fork = .SPURIOUS_DRAGON, .extra = 0 },
+        .{ .fork = .BYZANTIUM, .extra = 0 },
+    };
+    for (cases) |case| {
+        const call_gas: u64 = if (case.fork.isBefore(.TANGERINE_WHISTLE)) 40 else 700;
+        const base = 21_000 + 2 * (7 * 3 + call_gas);
+        for ([_]bool{ false, true }) |target_exists| {
+            var sm = try state_manager.StateManager.init(std.testing.allocator, null);
+            defer sm.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            try sm.setBalance(sender, 1_000_000);
+            try sm.setCode(contract, &code);
+            if (target_exists) try sm.setBalance(target, 0);
+            var receipt = try tx_processor.processTransactionWithOptions(
+                std.testing.allocator,
+                &sm,
+                adapter.hostInterface(),
+                sender,
+                makeLegacyTx(.{ .to = contract, .value = 0, .data = &.{}, .gas_limit = 200_000, .gas_price = 1, .nonce = 0 }),
+                defaultBlockContext(),
+                .{ .hardfork_override = case.fork },
+            );
+            defer receipt.deinit(std.testing.allocator);
+            const extra: u64 = if (target_exists) 0 else case.extra;
+            try std.testing.expectEqual(base + extra, receipt.gas_used);
+        }
+    }
+}
+
 test "resolveHardfork follows block number and timestamp schedule" {
     var ctx = defaultBlockContext();
 
