@@ -1,7 +1,7 @@
 {
   "name": "ZEVM",
   "theme": "quill",
-  "favicon": "favicon.svg",
+  "favicon": "public/favicon.svg",
   "colors": {
     "primary": "#0f766e",
     "light": "#99f6e4",
