@@ -18,7 +18,7 @@ This page defines trusted-mode core reads and marks the subset that is also avai
 | Selector | Meaning |
 | --- | --- |
 | `latest` | current canonical local head |
-| `pending` | alias of `latest` |
+| `pending` | alias of `latest`, except that `eth_getTransactionCount` also counts the sender's consecutive pending pool transactions |
 | `safe` | alias of `latest` |
 | `finalized` | alias of `latest` |
 | `earliest` | block `0` |
@@ -47,7 +47,7 @@ Trusted-mode state-backed read selectors follow the rule above.
 
 ## Trusted-Only Read Extensions
 
-These methods are trusted-mode only and return `-32010` in light mode.
+Except for `eth_feeHistory` and the other methods listed as available in light mode under [Mode Gating](#mode-gating), these methods are trusted-mode only and return `-32010` in light mode.
 
 | Method | Exact params | Exact result | Errors |
 | --- | --- | --- | --- |

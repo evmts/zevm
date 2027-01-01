@@ -17,6 +17,7 @@ Fork config union:
 - `null`
 - `{ "url": "https://..." }`
 - `{ "url": "https://...", "blockNumber": <u64> }`
+- `{ "url": "https://...", "blockNumber": <u64>, "follow": <bool> }`
 
 ## Snapshot Boundary
 

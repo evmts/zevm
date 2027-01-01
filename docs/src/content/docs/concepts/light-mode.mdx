@@ -87,10 +87,10 @@ In light mode:
 | `safe` | consensus-anchored safe head |
 | `finalized` | consensus-finalized head |
 | `earliest` | block `0` |
-| numeric quantity | block `0` or retained verified-history block |
+| numeric quantity | block `0`, retained verified-history block, or, for `eth_getBlockByNumber`, an older block verified by an EIP-2935 proof |
 | `pending` | unsupported |
 
-Numeric selector acceptance is bounded to retained verified history plus genesis (`0`).
+Numeric selectors accept retained verified history plus genesis (`0`); `eth_getBlockByNumber` also accepts a block outside retained history when an EIP-2935 proof against the latest verified state verifies its hash.
 For exact accepted-set and error behavior, see [Retained-history numeric selector contract](../reference/json-rpc/verified-light-mode-reads#retained-history-numeric-selector-contract).
 
 ## Checkpoint Selection (Startup)

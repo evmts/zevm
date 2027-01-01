@@ -47,7 +47,7 @@ The authoritative declarations are in [`include/zevm.h`](https://github.com/evmt
 | `zevm_node_rpc` | Execute one JSON-RPC request or batch exactly once and return a caller-owned response buffer. |
 | `zevm_node_free_response` | Release a buffer returned by `zevm_node_rpc`. |
 | `zevm_node_destroy` | Release a node and all of its state. |
-| `zevm_light_init` | Allocate a mainnet, Sepolia, or Holesky light-client handle. |
+| `zevm_light_init` | Allocate a mainnet, Sepolia, Holesky, or Hoodi light-client handle. |
 | `zevm_light_shutdown` | Release a handle. |
 | `zevm_light_sync_step` | Advance bootstrap or consensus sync by one blocking step. |
 | `zevm_light_get_balance` | Read a proof-verified balance. |
