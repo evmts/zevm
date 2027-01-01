@@ -1,0 +1,15 @@
+[
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"| `pending` | alias of `latest` |","request":{"method":"eth_getBalance","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","pending"]},"expect":{"result":"0x21e19e0c9bab2400000"}},
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"| `safe` | alias of `latest` |","request":{"method":"eth_getBalance","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","safe"]},"expect":{"result":"0x21e19e0c9bab2400000"}},
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"| `finalized` | alias of `latest` |","request":{"method":"eth_getBalance","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","finalized"]},"expect":{"result":"0x21e19e0c9bab2400000"}},
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"A selector above the head returns `-32602`.","request":{"method":"eth_getBalance","params":["0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266","0x5"]},"expect":{"error":{"code":-32602,"message":"..."}}},
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"`blockCount` must decode as `QuantityHex` and be `>= 1`","request":{"method":"eth_feeHistory","params":["0x0","latest"]},"expect":{"error":{"code":-32602,"message":"..."}}},
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"percentile values must be non-decreasing","request":{"method":"eth_feeHistory","params":["0x1","latest",[75,25]]},"expect":{"error":{"code":-32602,"message":"..."}}},
+  {"page":"reference/json-rpc/core-reads.mdx","quote":"truncation does not produce an error","request":{"method":"eth_feeHistory","params":["0x400","latest"]},"expect":{"result":{"oldestBlock":"0x0","baseFeePerGas":["0x...","0x..."],"gasUsedRatio":[0]}}},
+  {"page":"reference/json-rpc/simulation.mdx","quote":"any field not listed above returns `-32602`","request":{"method":"eth_call","params":[{"to":"0x0000000000000000000000000000000000000001","color":"0x1"},"latest"]},"expect":{"error":{"code":-32602,"message":"..."}}},
+  {"page":"reference/json-rpc/simulation.mdx","quote":"a revert returns error code `3` with message `execution reverted`","request":{"method":"eth_call","params":[{"data":"0x60006000fd"},"latest"]},"expect":{"error":{"code":3,"message":"execution reverted"}}},
+  {"page":"reference/json-rpc/simulation.mdx","quote":"rejects upper bounds below intrinsic gas or above the selected block gas limit with `-32603`","request":{"method":"eth_estimateGas","params":[{"to":"0x70997970C51812dc3A010C7d01b50e0d17dc79C8","gas":"0x1"}]},"expect":{"error":{"code":-32603,"message":"..."}}},
+  {"page":"quickstart/run-trusted-mode.mdx","quote":"`eth_chainId` returns `0x7a69` (`31337`)","request":{"method":"eth_chainId","params":[]},"expect":{"result":"0x7a69"}},
+  {"page":"quickstart/run-trusted-mode.mdx","quote":"`eth_subscribe` over HTTP returns `-32601`.","request":{"method":"eth_subscribe","params":["newHeads"]},"expect":{"error":{"code":-32601,"message":"..."}}},
+  {"page":"quickstart/troubleshooting.mdx","quote":"`zevm_lightSyncStatus` succeeds only in light mode (`-32010` in trusted mode)","request":{"method":"zevm_lightSyncStatus","params":[]},"expect":{"error":{"code":-32010,"message":"..."}}}
+]
