@@ -238,7 +238,7 @@ pub fn hashSlices4(slices: [4][]const u8) [4][32]u8 {
         return out;
     }
     inline for (0..4) |lane| {
-        std.crypto.hash.sha3.Keccak256.hash(slices[lane], &out[lane], .{});
+        out[lane] = hashScalar(slices[lane]);
     }
     return out;
 }

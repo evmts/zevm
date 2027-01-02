@@ -36,9 +36,7 @@ pub const ecrecover = struct {
         ) catch return &.{};
 
         var digest: [32]u8 = undefined;
-        crypto.keccak_asm.keccak256(&pubkey, &digest) catch {
-            std.crypto.hash.sha3.Keccak256.hash(&pubkey, &digest, .{});
-        };
+        crypto.keccak_fast.keccak256Bytes(&pubkey, &digest);
         @memset(out[0..12], 0);
         @memcpy(out[12..32], digest[12..32]);
         return out[0..32];

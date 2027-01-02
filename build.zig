@@ -1245,7 +1245,7 @@ fn createGuillotineModule(
         .optimize = optimize,
         .imports = &.{
             .{ .name = "primitives", .module = primitives_mod },
-            .{ .name = "crypto", .module = crypto_mod },
+            .{ .name = "crypto", .module = g_crypto_mod },
             .{ .name = "precompiles", .module = precompiles_mod },
             .{ .name = "guillotine_mini", .module = guillotine_mini_mod },
         },

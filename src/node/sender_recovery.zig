@@ -394,7 +394,8 @@ pub const StreamingRecovery = struct {
     precomputed_hashes: bool = false,
     main_thread_helps: bool = true,
     first_batch_size: usize = 8,
-    batch_ready: []std.atomic.Value(u8),
+    batch_ready: []std.atomic.Value(u32),
+    batch_waiters: std.atomic.Value(u32) = .init(0),
     batch_failure: []?Failure,
     batch_size: usize,
     num_batches: usize,
@@ -439,9 +440,9 @@ pub const StreamingRecovery = struct {
         errdefer if (owned_tx_hashes) |b| allocator.free(b);
         const tx_hashes: []const [32]u8 = if (use_precomputed) precomputed_tx_hashes.?[0..inputs.len] else owned_tx_hashes.?;
 
-        const batch_ready = try allocator.alloc(std.atomic.Value(u8), num_batches);
+        const batch_ready = try allocator.alloc(std.atomic.Value(u32), num_batches);
         errdefer allocator.free(batch_ready);
-        for (batch_ready) |*flag| flag.* = std.atomic.Value(u8).init(0);
+        for (batch_ready) |*flag| flag.* = std.atomic.Value(u32).init(0);
         const batch_failure = try allocator.alloc(?Failure, num_batches);
         errdefer allocator.free(batch_failure);
         @memset(batch_failure, null);
@@ -526,13 +527,27 @@ pub const StreamingRecovery = struct {
             self.consumer_batch.store(batch_idx, .release);
         }
         if (self.batch_ready[batch_idx].load(.acquire) == 0) {
+            var spins: u32 = 0;
             while (self.batch_ready[batch_idx].load(.acquire) == 0) {
-                if (self.main_thread_helps) {
+                if (self.main_thread_helps and self.next_batch.load(.monotonic) < self.num_batches) {
                     const claimed = self.next_batch.fetchAdd(1, .monotonic);
                     if (claimed < self.num_batches) {
                         self.recoverBatch(claimed);
-                    } else {
+                        spins = 0;
+                        continue;
+                    }
+                }
+                if (comptime threads_available) {
+                    if (spins < 2048) {
+                        spins += 1;
                         std.atomic.spinLoopHint();
+                    } else {
+                        _ = self.batch_waiters.fetchAdd(1, .acq_rel);
+                        if (self.batch_ready[batch_idx].load(.acquire) == 0) {
+                            std.Thread.Futex.wait(&self.batch_ready[batch_idx], 0);
+                        }
+                        _ = self.batch_waiters.fetchSub(1, .release);
+                        spins = 0;
                     }
                 } else {
                     std.atomic.spinLoopHint();
@@ -594,6 +609,9 @@ pub const StreamingRecovery = struct {
             start_idx,
         );
         self.batch_ready[batch_idx].store(1, .release);
+        if (comptime threads_available) {
+            if (self.batch_waiters.load(.acquire) != 0) std.Thread.Futex.wake(&self.batch_ready[batch_idx], 1);
+        }
     }
 
     fn markWarmAddress(self: *StreamingRecovery, addr: *const [20]u8) bool {

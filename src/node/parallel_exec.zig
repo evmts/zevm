@@ -462,13 +462,13 @@ fn executeBlockParallelPipelined(
         tx_light_chunk[idx] = @intCast(pos / chunk_size);
     }
 
-    const light_chunk_ready = try allocator.alloc(std.atomic.Value(u8), total_rec_chunks);
+    const light_chunk_ready = try allocator.alloc(std.atomic.Value(u32), total_rec_chunks);
     defer allocator.free(light_chunk_ready);
-    for (light_chunk_ready) |*f| f.* = std.atomic.Value(u8).init(0);
+    for (light_chunk_ready) |*f| f.* = std.atomic.Value(u32).init(0);
 
-    const heavy_done = try allocator.alloc(std.atomic.Value(u8), heavy_indices.len);
+    const heavy_done = try allocator.alloc(std.atomic.Value(u32), heavy_indices.len);
     defer allocator.free(heavy_done);
-    for (heavy_done) |*f| f.* = std.atomic.Value(u8).init(0);
+    for (heavy_done) |*f| f.* = std.atomic.Value(u32).init(0);
 
     const heavy_outcomes = try allocator.alloc(TxOutcome, heavy_indices.len);
     defer allocator.free(heavy_outcomes);
@@ -489,14 +489,16 @@ fn executeBlockParallelPipelined(
         heavy_indices: []const u32,
         light_indices: []const u32,
         heavy_outcomes: []TxOutcome,
-        heavy_done: []std.atomic.Value(u8),
-        light_chunk_ready: []std.atomic.Value(u8),
+        heavy_done: []std.atomic.Value(u32),
+        light_chunk_ready: []std.atomic.Value(u32),
         light_tx_hashes: [][32]u8,
         cfg: *const ParallelConfig,
         total_rec_chunks: usize,
         next_heavy: std.atomic.Value(usize) align(64) = .init(0),
         next_rec_chunk: std.atomic.Value(usize) align(64) = .init(0),
         cancel: std.atomic.Value(bool) align(64) = .init(false),
+        heavy_waiters: std.atomic.Value(u32) align(64) = .init(0),
+        light_waiters: std.atomic.Value(u32) align(64) = .init(0),
         fail_mutex: std.Thread.Mutex = .{},
         rec_failure: ?sender_recovery.Failure = null,
 
@@ -523,6 +525,9 @@ fn executeBlockParallelPipelined(
             else
                 tx_encoding.transactionHash(self.inputs[idx].raw);
             self.heavy_done[slot].store(1, .release);
+            if (comptime !@import("builtin").single_threaded) {
+                if (self.heavy_waiters.load(.acquire) != 0) std.Thread.Futex.wake(&self.heavy_done[slot], 1);
+            }
         }
 
         fn runLightChunk(self: *@This(), c: usize) void {
@@ -559,11 +564,17 @@ fn executeBlockParallelPipelined(
                 }
                 self.fail_mutex.unlock();
                 self.light_chunk_ready[c].store(2, .release);
+                if (comptime !@import("builtin").single_threaded) {
+                    if (self.light_waiters.load(.acquire) != 0) std.Thread.Futex.wake(&self.light_chunk_ready[c], 1);
+                }
             } else {
                 for (slice) |idx| {
                     if (self.rec_inputs[idx].recover) self.inputs[idx].sender = self.senders[idx];
                 }
                 self.light_chunk_ready[c].store(1, .release);
+                if (comptime !@import("builtin").single_threaded) {
+                    if (self.light_waiters.load(.acquire) != 0) std.Thread.Futex.wake(&self.light_chunk_ready[c], 1);
+                }
             }
         }
     };
@@ -671,10 +682,29 @@ fn executeBlockParallelPipelined(
             // Light transaction: wait for its recovery chunk, helping recover if needed.
             const c = tx_light_chunk[tx_index];
             var st = light_chunk_ready[c].load(.acquire);
+            var l_spins: u32 = 0;
             while (st == 0) {
-                const claimed = shared.next_rec_chunk.fetchAdd(1, .monotonic);
-                if (claimed < total_rec_chunks) {
-                    shared.runLightChunk(claimed);
+                if (shared.next_rec_chunk.load(.monotonic) < total_rec_chunks) {
+                    const claimed = shared.next_rec_chunk.fetchAdd(1, .monotonic);
+                    if (claimed < total_rec_chunks) {
+                        shared.runLightChunk(claimed);
+                        l_spins = 0;
+                        st = light_chunk_ready[c].load(.acquire);
+                        continue;
+                    }
+                }
+                if (comptime !@import("builtin").single_threaded) {
+                    if (l_spins < 2048) {
+                        l_spins += 1;
+                        std.atomic.spinLoopHint();
+                    } else {
+                        _ = shared.light_waiters.fetchAdd(1, .acq_rel);
+                        if (light_chunk_ready[c].load(.acquire) == 0) {
+                            std.Thread.Futex.wait(&light_chunk_ready[c], 0);
+                        }
+                        _ = shared.light_waiters.fetchSub(1, .release);
+                        l_spins = 0;
+                    }
                 } else {
                     std.atomic.spinLoopHint();
                 }
@@ -737,12 +767,30 @@ fn executeBlockParallelPipelined(
             reexecuted_serial += 1;
         } else {
             // Heavy transaction: wait for worker outcome (helping claim any unclaimed heavy work).
+            var h_spins: u32 = 0;
             while (heavy_done[h_slot].load(.acquire) == 0) {
-                const claimed_h = shared.next_heavy.fetchAdd(1, .monotonic);
-                if (claimed_h < heavy_indices.len) {
-                    const sprof = telemetry.suspendBlockProfile();
-                    shared.runHeavySlot(0, claimed_h);
-                    telemetry.resumeBlockProfile(sprof);
+                if (shared.next_heavy.load(.monotonic) < heavy_indices.len) {
+                    const claimed_h = shared.next_heavy.fetchAdd(1, .monotonic);
+                    if (claimed_h < heavy_indices.len) {
+                        const sprof = telemetry.suspendBlockProfile();
+                        shared.runHeavySlot(0, claimed_h);
+                        telemetry.resumeBlockProfile(sprof);
+                        h_spins = 0;
+                        continue;
+                    }
+                }
+                if (comptime !@import("builtin").single_threaded) {
+                    if (h_spins < 2048) {
+                        h_spins += 1;
+                        std.atomic.spinLoopHint();
+                    } else {
+                        _ = shared.heavy_waiters.fetchAdd(1, .acq_rel);
+                        if (heavy_done[h_slot].load(.acquire) == 0) {
+                            std.Thread.Futex.wait(&heavy_done[h_slot], 0);
+                        }
+                        _ = shared.heavy_waiters.fetchSub(1, .release);
+                        h_spins = 0;
+                    }
                 } else {
                     std.atomic.spinLoopHint();
                 }
@@ -2131,7 +2179,7 @@ fn computeSpecLogsBloom(logs: []const SpecLog) [256]u8 {
 }
 
 fn addBloom(bloom: *[256]u8, value: []const u8) void {
-    const digest = primitives.Hash.keccak256(value);
+    const digest = fast_keccak.hashScalar(value);
     inline for (.{ 0, 2, 4 }) |off| {
         const bit = std.mem.readInt(u16, digest[off..][0..2], .big) & 0x07ff;
         bloom[255 - (bit / 8)] |= @as(u8, 1) << @intCast(bit & 0x07);

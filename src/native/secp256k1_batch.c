@@ -719,10 +719,10 @@ static int zevm_bmi2_adx_supported(void) {
         "adcq %%rbx, %%r9\n\t" \
         "adcq $0, %%r10\n\t" \
         "adcq $0, %%r11\n\t" \
-        "sbbq %%rcx, %%rcx\n\t" \
-        "andq %%rdx, %%rcx\n\t" \
-        "addq %%rcx, %%r8\n\t" \
+        "jnc 1f\n\t" \
+        "addq %%rdx, %%r8\n\t" \
         "adcq $0, %%r9\n\t" \
+        "1:\n\t" \
         "movq %%r8, 0(%[r])\n\t" \
         "movq %%r9, 8(%[r])\n\t" \
         "movq %%r10, 16(%[r])\n\t" \
@@ -734,9 +734,9 @@ static int zevm_bmi2_adx_supported(void) {
 } while (0)
 
 #define ZEVM_FE4_SQR_ASM(r_ptr, a_ptr) do { \
-    const uint64_t *_a = (a_ptr)->d; \
-    uint64_t *_r = (r_ptr)->d; \
-    __asm__ __volatile__( \
+    const zevm_fe4 *_a_s = (a_ptr); \
+    zevm_fe4 *_r_s = (r_ptr); \
+    __asm__( \
         "xorl %%eax, %%eax\n\t" \
         "movq 0(%[a]), %%rdx\n\t" \
         "mulx 8(%[a]), %%r9, %%r10\n\t" \
@@ -802,17 +802,17 @@ static int zevm_bmi2_adx_supported(void) {
         "adcq %%rbx, %%r9\n\t" \
         "adcq $0, %%r10\n\t" \
         "adcq $0, %%r11\n\t" \
-        "sbbq %%rcx, %%rcx\n\t" \
-        "andq %%rdx, %%rcx\n\t" \
-        "addq %%rcx, %%r8\n\t" \
+        "jnc 1f\n\t" \
+        "addq %%rdx, %%r8\n\t" \
         "adcq $0, %%r9\n\t" \
+        "1:\n\t" \
         "movq %%r8, 0(%[r])\n\t" \
         "movq %%r9, 8(%[r])\n\t" \
         "movq %%r10, 16(%[r])\n\t" \
         "movq %%r11, 24(%[r])\n\t" \
-        : \
-        : [r] "r" (_r), [a] "r" (_a) \
-        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc", "memory" \
+        : "=m" (*_r_s) \
+        : [r] "r" (_r_s->d), [a] "r" (_a_s->d), "m" (*_a_s) \
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc" \
     ); \
 } while (0)
 
@@ -855,9 +855,9 @@ BMI2_INLINE void zevm_fe4_add(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b)
         "adcq $0, %[r1]\n\t"
         "adcq $0, %[r2]\n\t"
         "adcq $0, %[r3]\n\t"
-        "sbbq %[c], %[c]\n\t"
-        "andq %%rdx, %[c]\n\t"
-        "addq %[c], %[r0]\n\t"
+        "jnc 1f\n\t"
+        "addq %%rdx, %[r0]\n\t"
+        "1:\n\t"
         : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
         : [a] "r" (a->d), [b] "r" (b->d), "m" (*a), "m" (*b)
         : "rdx", "cc"
@@ -883,9 +883,9 @@ BMI2_INLINE void zevm_fe4_sub(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b)
         "sbbq $0, %[r1]\n\t"
         "sbbq $0, %[r2]\n\t"
         "sbbq $0, %[r3]\n\t"
-        "sbbq %[c], %[c]\n\t"
-        "andq %%rdx, %[c]\n\t"
-        "subq %[c], %[r0]\n\t"
+        "jnc 1f\n\t"
+        "subq %%rdx, %[r0]\n\t"
+        "1:\n\t"
         : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
         : [a] "r" (a->d), [b] "r" (b->d), "m" (*a), "m" (*b)
         : "rdx", "cc"
@@ -911,9 +911,9 @@ BMI2_INLINE void zevm_fe4_dbl(zevm_fe4 *r, const zevm_fe4 *a) {
         "adcq $0, %[r1]\n\t"
         "adcq $0, %[r2]\n\t"
         "adcq $0, %[r3]\n\t"
-        "sbbq %[c], %[c]\n\t"
-        "andq %%rdx, %[c]\n\t"
-        "addq %[c], %[r0]\n\t"
+        "jnc 1f\n\t"
+        "addq %%rdx, %[r0]\n\t"
+        "1:\n\t"
         : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
         : [a] "r" (a->d), "m" (*a)
         : "rdx", "cc"
@@ -1113,25 +1113,397 @@ BMI2_FN void zevm_fe4_sqrt_x2(
     *ok1 = zevm_fe4_is_zero(&d1);
 }
 
+/* Fused M = half(3 * a^2) mod p in one asm block (zero stack round-trip for A). */
+#define ZEVM_FE4_SQR_MUL3_HALF_ASM(r_ptr, a_ptr) do { \
+    const zevm_fe4 *_a_s = (a_ptr); \
+    zevm_fe4 *_r_s = (r_ptr); \
+    __asm__( \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[a]), %%rdx\n\t" \
+        "mulx 8(%[a]), %%r9, %%r10\n\t" \
+        "mulx 16(%[a]), %%rcx, %%r11\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "mulx 24(%[a]), %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 8(%[a]), %%rdx\n\t" \
+        "mulx 16(%[a]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 24(%[a]), %%rcx, %%r13\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rax, %%r13\n\t" \
+        "adcx %%rax, %%r13\n\t" \
+        "movq 16(%[a]), %%rdx\n\t" \
+        "mulx 24(%[a]), %%rcx, %%r14\n\t" \
+        "addq %%rcx, %%r13\n\t" \
+        "adcq $0, %%r14\n\t" \
+        "xorl %%r15d, %%r15d\n\t" \
+        "addq %%r9, %%r9\n\t" \
+        "adcq %%r10, %%r10\n\t" \
+        "adcq %%r11, %%r11\n\t" \
+        "adcq %%r12, %%r12\n\t" \
+        "adcq %%r13, %%r13\n\t" \
+        "adcq %%r14, %%r14\n\t" \
+        "adcq $0, %%r15\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%r8, %%rbx\n\t" \
+        "adcx %%rbx, %%r9\n\t" \
+        "movq 8(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adcx %%rbx, %%r11\n\t" \
+        "movq 16(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adcx %%rbx, %%r13\n\t" \
+        "movq 24(%[a]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r14\n\t" \
+        "adcx %%rbx, %%r15\n\t" \
+        "movabsq $0x1000003d1, %%rdx\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r8\n\t" \
+        "adox %%rbx, %%r9\n\t" \
+        "mulx %%r13, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx %%r14, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx %%r15, %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rax, %%r12\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq %%rbx, %%r9\n\t" \
+        "adcq $0, %%r10\n\t" \
+        "adcq $0, %%r11\n\t" \
+        "jnc 1f\n\t" \
+        "addq %%rdx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "1:\n\t" \
+        "movq %%r8, %%r12\n\t" \
+        "movq %%r9, %%r13\n\t" \
+        "movq %%r10, %%r14\n\t" \
+        "movq %%r11, %%r15\n\t" \
+        "xorl %%ecx, %%ecx\n\t" \
+        "addq %%r8, %%r8\n\t" \
+        "adcq %%r9, %%r9\n\t" \
+        "adcq %%r10, %%r10\n\t" \
+        "adcq %%r11, %%r11\n\t" \
+        "adcq $0, %%rcx\n\t" \
+        "addq %%r12, %%r8\n\t" \
+        "adcq %%r13, %%r9\n\t" \
+        "adcq %%r14, %%r10\n\t" \
+        "adcq %%r15, %%r11\n\t" \
+        "adcq $0, %%rcx\n\t" \
+        "imulq %%rdx, %%rcx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "adcq $0, %%r10\n\t" \
+        "adcq $0, %%r11\n\t" \
+        "jnc 2f\n\t" \
+        "addq %%rdx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "2:\n\t" \
+        "movq %%r8, %%rcx\n\t" \
+        "andq $1, %%rcx\n\t" \
+        "negq %%rcx\n\t" \
+        "movq %%rcx, %%rbx\n\t" \
+        "andq %%rdx, %%rbx\n\t" \
+        "subq %%rbx, %%r8\n\t" \
+        "sbbq $0, %%r9\n\t" \
+        "sbbq $0, %%r10\n\t" \
+        "sbbq $0, %%r11\n\t" \
+        "sbbq $0, %%rcx\n\t" \
+        "shrdq $1, %%r9, %%r8\n\t" \
+        "shrdq $1, %%r10, %%r9\n\t" \
+        "shrdq $1, %%r11, %%r10\n\t" \
+        "shrdq $1, %%rcx, %%r11\n\t" \
+        "movq %%r8, 0(%[r])\n\t" \
+        "movq %%r9, 8(%[r])\n\t" \
+        "movq %%r10, 16(%[r])\n\t" \
+        "movq %%r11, 24(%[r])\n\t" \
+        : "=m" (*_r_s) \
+        : [r] "r" (_r_s->d), [a] "r" (_a_s->d), "m" (*_a_s) \
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc" \
+    ); \
+} while (0)
+
+/* Fused X3 = M^2 - 2*S, T = S - X3 in one asm block. */
+#define ZEVM_FE4_SQR_X3_AND_T_ASM(x3_ptr, t_ptr, m_ptr, s_ptr) do { \
+    const uint64_t *_m = (m_ptr)->d; \
+    const uint64_t *_s = (s_ptr)->d; \
+    uint64_t *_x3 = (x3_ptr)->d; \
+    uint64_t *_t = (t_ptr)->d; \
+    __asm__ __volatile__( \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[m]), %%rdx\n\t" \
+        "mulx 8(%[m]), %%r9, %%r10\n\t" \
+        "mulx 16(%[m]), %%rcx, %%r11\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "mulx 24(%[m]), %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 8(%[m]), %%rdx\n\t" \
+        "mulx 16(%[m]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 24(%[m]), %%rcx, %%r13\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rax, %%r13\n\t" \
+        "adcx %%rax, %%r13\n\t" \
+        "movq 16(%[m]), %%rdx\n\t" \
+        "mulx 24(%[m]), %%rcx, %%r14\n\t" \
+        "addq %%rcx, %%r13\n\t" \
+        "adcq $0, %%r14\n\t" \
+        "xorl %%r15d, %%r15d\n\t" \
+        "addq %%r9, %%r9\n\t" \
+        "adcq %%r10, %%r10\n\t" \
+        "adcq %%r11, %%r11\n\t" \
+        "adcq %%r12, %%r12\n\t" \
+        "adcq %%r13, %%r13\n\t" \
+        "adcq %%r14, %%r14\n\t" \
+        "adcq $0, %%r15\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[m]), %%rdx\n\t" \
+        "mulx %%rdx, %%r8, %%rbx\n\t" \
+        "adcx %%rbx, %%r9\n\t" \
+        "movq 8(%[m]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adcx %%rbx, %%r11\n\t" \
+        "movq 16(%[m]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adcx %%rbx, %%r13\n\t" \
+        "movq 24(%[m]), %%rdx\n\t" \
+        "mulx %%rdx, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r14\n\t" \
+        "adcx %%rbx, %%r15\n\t" \
+        "movabsq $0x1000003d1, %%rdx\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r8\n\t" \
+        "adox %%rbx, %%r9\n\t" \
+        "mulx %%r13, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx %%r14, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx %%r15, %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rax, %%r12\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq %%rbx, %%r9\n\t" \
+        "adcq $0, %%r10\n\t" \
+        "adcq $0, %%r11\n\t" \
+        "jnc 1f\n\t" \
+        "addq %%rdx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "1:\n\t" \
+        "movq 0(%[s]), %%r12\n\t" \
+        "movq 8(%[s]), %%r13\n\t" \
+        "movq 16(%[s]), %%r14\n\t" \
+        "movq 24(%[s]), %%r15\n\t" \
+        "subq %%r12, %%r8\n\t" \
+        "sbbq %%r13, %%r9\n\t" \
+        "sbbq %%r14, %%r10\n\t" \
+        "sbbq %%r15, %%r11\n\t" \
+        "sbbq %%rcx, %%rcx\n\t" \
+        "andq %%rdx, %%rcx\n\t" \
+        "subq %%rcx, %%r8\n\t" \
+        "sbbq $0, %%r9\n\t" \
+        "sbbq $0, %%r10\n\t" \
+        "sbbq $0, %%r11\n\t" \
+        "jnc 2f\n\t" \
+        "subq %%rdx, %%r8\n\t" \
+        "2:\n\t" \
+        "subq %%r12, %%r8\n\t" \
+        "sbbq %%r13, %%r9\n\t" \
+        "sbbq %%r14, %%r10\n\t" \
+        "sbbq %%r15, %%r11\n\t" \
+        "sbbq %%rcx, %%rcx\n\t" \
+        "andq %%rdx, %%rcx\n\t" \
+        "subq %%rcx, %%r8\n\t" \
+        "sbbq $0, %%r9\n\t" \
+        "sbbq $0, %%r10\n\t" \
+        "sbbq $0, %%r11\n\t" \
+        "jnc 3f\n\t" \
+        "subq %%rdx, %%r8\n\t" \
+        "3:\n\t" \
+        "movq %%r8, 0(%[x3])\n\t" \
+        "movq %%r9, 8(%[x3])\n\t" \
+        "movq %%r10, 16(%[x3])\n\t" \
+        "movq %%r11, 24(%[x3])\n\t" \
+        "subq %%r8, %%r12\n\t" \
+        "sbbq %%r9, %%r13\n\t" \
+        "sbbq %%r10, %%r14\n\t" \
+        "sbbq %%r11, %%r15\n\t" \
+        "sbbq %%rcx, %%rcx\n\t" \
+        "andq %%rdx, %%rcx\n\t" \
+        "subq %%rcx, %%r12\n\t" \
+        "sbbq $0, %%r13\n\t" \
+        "sbbq $0, %%r14\n\t" \
+        "sbbq $0, %%r15\n\t" \
+        "jnc 4f\n\t" \
+        "subq %%rdx, %%r12\n\t" \
+        "4:\n\t" \
+        "movq %[t], %%rax\n\t" \
+        "movq %%r12, 0(%%rax)\n\t" \
+        "movq %%r13, 8(%%rax)\n\t" \
+        "movq %%r14, 16(%%rax)\n\t" \
+        "movq %%r15, 24(%%rax)\n\t" \
+        : \
+        : [x3] "r" (_x3), [m] "r" (_m), [s] "r" (_s), [t] "m" (_t) \
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc", "memory" \
+    ); \
+} while (0)
+
+/* Fused r = a * b - c mod p in one asm block. */
+#define ZEVM_FE4_MUL_SUB_ASM(r_ptr, a_ptr, b_ptr, c_ptr) do { \
+    const uint64_t *_a = (a_ptr)->d; \
+    const uint64_t *_b = (b_ptr)->d; \
+    const uint64_t *_c = (c_ptr)->d; \
+    uint64_t *_r = (r_ptr)->d; \
+    __asm__ __volatile__( \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 0(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%r8, %%r9\n\t" \
+        "mulx 8(%[b]), %%rcx, %%r10\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "mulx 16(%[b]), %%rcx, %%r11\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 8(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx 8(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx 16(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r13\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rax, %%r13\n\t" \
+        "adcx %%rax, %%r13\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 16(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx 8(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 16(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rbx, %%r13\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r14\n\t" \
+        "adcx %%rcx, %%r13\n\t" \
+        "adox %%rax, %%r14\n\t" \
+        "adcx %%rax, %%r14\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "movq 24(%[a]), %%rdx\n\t" \
+        "mulx 0(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rbx, %%r12\n\t" \
+        "mulx 8(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r12\n\t" \
+        "adox %%rbx, %%r13\n\t" \
+        "mulx 16(%[b]), %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r13\n\t" \
+        "adox %%rbx, %%r14\n\t" \
+        "mulx 24(%[b]), %%rcx, %%r15\n\t" \
+        "adcx %%rcx, %%r14\n\t" \
+        "adox %%rax, %%r15\n\t" \
+        "adcx %%rax, %%r15\n\t" \
+        "movabsq $0x1000003d1, %%rdx\n\t" \
+        "xorl %%eax, %%eax\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r8\n\t" \
+        "adox %%rbx, %%r9\n\t" \
+        "mulx %%r13, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r9\n\t" \
+        "adox %%rbx, %%r10\n\t" \
+        "mulx %%r14, %%rcx, %%rbx\n\t" \
+        "adcx %%rcx, %%r10\n\t" \
+        "adox %%rbx, %%r11\n\t" \
+        "mulx %%r15, %%rcx, %%r12\n\t" \
+        "adcx %%rcx, %%r11\n\t" \
+        "adox %%rax, %%r12\n\t" \
+        "adcx %%rax, %%r12\n\t" \
+        "mulx %%r12, %%rcx, %%rbx\n\t" \
+        "addq %%rcx, %%r8\n\t" \
+        "adcq %%rbx, %%r9\n\t" \
+        "adcq $0, %%r10\n\t" \
+        "adcq $0, %%r11\n\t" \
+        "jnc 1f\n\t" \
+        "addq %%rdx, %%r8\n\t" \
+        "adcq $0, %%r9\n\t" \
+        "1:\n\t" \
+        "movq %[c], %%rax\n\t" \
+        "subq 0(%%rax), %%r8\n\t" \
+        "sbbq 8(%%rax), %%r9\n\t" \
+        "sbbq 16(%%rax), %%r10\n\t" \
+        "sbbq 24(%%rax), %%r11\n\t" \
+        "sbbq %%rcx, %%rcx\n\t" \
+        "andq %%rdx, %%rcx\n\t" \
+        "subq %%rcx, %%r8\n\t" \
+        "sbbq $0, %%r9\n\t" \
+        "sbbq $0, %%r10\n\t" \
+        "sbbq $0, %%r11\n\t" \
+        "jnc 2f\n\t" \
+        "subq %%rdx, %%r8\n\t" \
+        "2:\n\t" \
+        "movq %%r8, 0(%[r])\n\t" \
+        "movq %%r9, 8(%[r])\n\t" \
+        "movq %%r10, 16(%[r])\n\t" \
+        "movq %%r11, 24(%[r])\n\t" \
+        : \
+        : [r] "r" (_r), [a] "r" (_a), [b] "r" (_b), [c] "m" (_c) \
+        : "rax", "rbx", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "cc", "memory" \
+    ); \
+} while (0)
+
 BMI2_NOINLINE void zevm_gej4_double(zevm_gej4 *r, const zevm_gej4 *a) {
-    zevm_fe4 A, B, C, D, M, S, T, X3, Y3, Z3;
+    zevm_fe4 B, C, M, S, T, X3, Y3, Z3;
     if (a->inf) { r->inf = 1; return; }
-    ZEVM_FE4_SQR_ASM(&A, &a->x);
+    ZEVM_FE4_SQR_MUL3_HALF_ASM(&M, &a->x);
     ZEVM_FE4_SQR_ASM(&B, &a->y);
-    ZEVM_FE4_SQR_ASM(&C, &B);
-    ZEVM_FE4_MUL_ASM(&D, &a->x, &B);
-    zevm_fe4_mul4(&D, &D);
-    zevm_fe4_mul3(&M, &A);
-    ZEVM_FE4_SQR_ASM(&X3, &M);
-    zevm_fe4_dbl(&S, &D);
-    zevm_fe4_sub(&X3, &X3, &S);
-    zevm_fe4_mul8(&T, &C);
-    zevm_fe4_sub(&S, &D, &X3);
-    ZEVM_FE4_MUL_ASM(&Y3, &M, &S);
-    zevm_fe4_sub(&Y3, &Y3, &T);
     ZEVM_FE4_MUL_ASM(&Z3, &a->y, &a->z);
-    zevm_fe4_dbl(&Z3, &Z3);
+    ZEVM_FE4_MUL_ASM(&S, &a->x, &B);
+    ZEVM_FE4_SQR_ASM(&C, &B);
+    ZEVM_FE4_SQR_X3_AND_T_ASM(&X3, &T, &M, &S);
+    ZEVM_FE4_MUL_SUB_ASM(&Y3, &M, &T, &C);
     r->x = X3; r->y = Y3; r->z = Z3; r->inf = 0;
+}
+
+BMI2_NOINLINE void zevm_gej4_double_n(zevm_gej4 *r, int n) {
+    zevm_fe4 B, C, M, S, T;
+    if (r->inf) return;
+    for (; n > 0; n--) {
+        ZEVM_FE4_SQR_MUL3_HALF_ASM(&M, &r->x);
+        ZEVM_FE4_SQR_ASM(&B, &r->y);
+        ZEVM_FE4_MUL_ASM(&r->z, &r->y, &r->z);
+        ZEVM_FE4_MUL_ASM(&S, &r->x, &B);
+        ZEVM_FE4_SQR_ASM(&C, &B);
+        ZEVM_FE4_SQR_X3_AND_T_ASM(&r->x, &T, &M, &S);
+        ZEVM_FE4_MUL_SUB_ASM(&r->y, &M, &T, &C);
+    }
 }
 
 BMI2_NOINLINE void zevm_gej4_add_ge_var(zevm_gej4 *r, const zevm_gej4 *a, const zevm_ge4 *b) {
@@ -1159,9 +1531,8 @@ BMI2_NOINLINE void zevm_gej4_add_ge_var(zevm_gej4 *r, const zevm_gej4 *a, const 
     zevm_fe4_dbl(&t, &v);
     zevm_fe4_sub(&X3, &X3, &t);
     zevm_fe4_sub(&t, &v, &X3);
-    ZEVM_FE4_MUL_ASM(&Y3, &R, &t);
-    ZEVM_FE4_MUL_ASM(&t, &a->y, &hhh);
-    zevm_fe4_sub(&Y3, &Y3, &t);
+    ZEVM_FE4_MUL_ASM(&hh, &a->y, &hhh);
+    ZEVM_FE4_MUL_SUB_ASM(&Y3, &R, &t, &hh);
     ZEVM_FE4_MUL_ASM(&Z3, &a->z, &h);
     r->x = X3; r->y = Y3; r->z = Z3; r->inf = 0;
 }
@@ -1199,9 +1570,8 @@ BMI2_NOINLINE void zevm_gej4_add_zinv_var(
     zevm_fe4_dbl(&t, &v);
     zevm_fe4_sub(&X3, &X3, &t);
     zevm_fe4_sub(&t, &v, &X3);
-    ZEVM_FE4_MUL_ASM(&Y3, &R, &t);
-    ZEVM_FE4_MUL_ASM(&t, &a->y, &hhh);
-    zevm_fe4_sub(&Y3, &Y3, &t);
+    ZEVM_FE4_MUL_ASM(&hh, &a->y, &hhh);
+    ZEVM_FE4_MUL_SUB_ASM(&Y3, &R, &t, &hh);
     ZEVM_FE4_MUL_ASM(&Z3, &a->z, &h);
     r->x = X3; r->y = Y3; r->z = Z3; r->inf = 0;
 }
@@ -1306,11 +1676,15 @@ BMI2_NOINLINE int zevm_build_odd_table_a(
     return 1;
 }
 
+typedef struct { int bit; int val; } zevm_wnaf_nz;
+
 BMI2_FN int zevm_ecmult4(
     zevm_gej4 *r, const zevm_ge4 *a, const secp256k1_scalar *na, const secp256k1_scalar *ng
 ) {
     secp256k1_scalar na_1, na_lam, ng_1, ng_128;
     int wnaf_na_1[129], wnaf_na_lam[129], wnaf_ng_1[129], wnaf_ng_128[129];
+    zevm_wnaf_nz g1_nz[24], g128_nz[24];
+    int n_g1 = 0, n_g128 = 0, p_g1 = 0, p_g128 = 0;
     int bits_na_1, bits_na_lam, bits_ng_1, bits_ng_128, bits, i;
     zevm_ge4 pre_a[ZEVM_TBL_A], pre_a_lam[ZEVM_TBL_A];
     zevm_fe4 Z;
@@ -1326,12 +1700,45 @@ BMI2_FN int zevm_ecmult4(
     if (bits_ng_1 > bits) bits = bits_ng_1;
     if (bits_ng_128 > bits) bits = bits_ng_128;
 
+    for (i = bits_ng_1 - 1; i >= 0; i--) {
+        if (wnaf_ng_1[i] != 0) { g1_nz[n_g1].bit = i; g1_nz[n_g1].val = wnaf_ng_1[i]; n_g1++; }
+    }
+    g1_nz[n_g1].bit = -1;
+    for (i = bits_ng_128 - 1; i >= 0; i--) {
+        if (wnaf_ng_128[i] != 0) { g128_nz[n_g128].bit = i; g128_nz[n_g128].val = wnaf_ng_128[i]; n_g128++; }
+    }
+    g128_nz[n_g128].bit = -1;
+
+    if (n_g1 > 0) {
+        int n = g1_nz[0].val;
+        __builtin_prefetch(&zevm_pre_g4[(n > 0 ? (n - 1) : (-n - 1)) >> 1], 0, 0);
+    }
+    if (n_g128 > 0) {
+        int n = g128_nz[0].val;
+        __builtin_prefetch(&zevm_pre_g4_128[(n > 0 ? (n - 1) : (-n - 1)) >> 1], 0, 0);
+    }
+
     if (!zevm_build_odd_table_a(pre_a, pre_a_lam, &Z, a)) return 0;
 
     r->inf = 1;
-    for (i = bits - 1; i >= 0; i--) {
+    i = bits - 1;
+    while (i >= 0) {
         int n;
-        if (!r->inf) zevm_gej4_double(r, r);
+        int dcnt = 0;
+        /* Batch consecutive doubling-only bits into a single call with zero call overhead. */
+        while (i >= 0 &&
+               !(i < bits_na_1 && wnaf_na_1[i] != 0) &&
+               !(i < bits_na_lam && wnaf_na_lam[i] != 0) &&
+               g1_nz[p_g1].bit != i &&
+               g128_nz[p_g128].bit != i) {
+            dcnt++;
+            i--;
+        }
+        if (i < 0) {
+            if (dcnt > 0 && !r->inf) zevm_gej4_double_n(r, dcnt);
+            break;
+        }
+        if (!r->inf) zevm_gej4_double_n(r, dcnt + 1);
         if (i < bits_na_1 && (n = wnaf_na_1[i]) != 0) {
             zevm_ge4 tmp = pre_a[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
             if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
@@ -1342,16 +1749,27 @@ BMI2_FN int zevm_ecmult4(
             if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
             zevm_gej4_add_ge_var(r, r, &tmp);
         }
-        if (i < bits_ng_1 && (n = wnaf_ng_1[i]) != 0) {
+        if (g1_nz[p_g1].bit == i) {
+            n = g1_nz[p_g1++].val;
+            if (p_g1 < n_g1) {
+                int nn = g1_nz[p_g1].val;
+                __builtin_prefetch(&zevm_pre_g4[(nn > 0 ? (nn - 1) : (-nn - 1)) >> 1], 0, 0);
+            }
             zevm_ge4 tmp = zevm_pre_g4[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
             if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
             zevm_gej4_add_zinv_var(r, r, &tmp, &Z);
         }
-        if (i < bits_ng_128 && (n = wnaf_ng_128[i]) != 0) {
+        if (g128_nz[p_g128].bit == i) {
+            n = g128_nz[p_g128++].val;
+            if (p_g128 < n_g128) {
+                int nn = g128_nz[p_g128].val;
+                __builtin_prefetch(&zevm_pre_g4_128[(nn > 0 ? (nn - 1) : (-nn - 1)) >> 1], 0, 0);
+            }
             zevm_ge4 tmp = zevm_pre_g4_128[(n > 0 ? (n - 1) : (-n - 1)) >> 1];
             if (n < 0) zevm_fe4_neg(&tmp.y, &tmp.y);
             zevm_gej4_add_zinv_var(r, r, &tmp, &Z);
         }
+        i--;
     }
     if (r->inf) return 0;
     zevm_fe4_mul(&r->z, &r->z, &Z);

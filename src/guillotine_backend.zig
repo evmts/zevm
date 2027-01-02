@@ -241,6 +241,10 @@ pub const HostDatabase = struct {
     snapshots: std.ArrayListUnmanaged(Snapshot) = .{},
     undo_log: std.ArrayListUnmanaged(UndoEntry) = .{},
     next_snapshot_id: u64 = 1,
+    borrowed_logs: std.ArrayListUnmanaged(guillotine_mini.Log) = .empty,
+    borrowed_topics: std.ArrayListUnmanaged(u256) = .empty,
+    borrowed_data: std.ArrayListUnmanaged(u8) = .empty,
+    borrowed_output: std.ArrayListUnmanaged(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) HostDatabase {
         return .{
@@ -264,6 +268,10 @@ pub const HostDatabase = struct {
         self.code_by_hash.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
         self.undo_log.deinit(self.allocator);
+        self.borrowed_logs.deinit(self.allocator);
+        self.borrowed_topics.deinit(self.allocator);
+        self.borrowed_data.deinit(self.allocator);
+        self.borrowed_output.deinit(self.allocator);
         self.code_arena.deinit();
     }
 
@@ -1615,9 +1623,58 @@ pub fn executeOnEvm(
         }
     }
 
-    // Copy logs from `evm.logs` (`StoredLog` indexing flat `log_topics`/`log_data`)
-    // into `result_allocator`. On failure `revertFrame` already rolled logs back.
     const raw_logs = if (call_result.success) evm.logs.items else &.{};
+    // Match guillotine-mini / EIP-211 semantics: a successful top-level CREATE
+    // installs the returned bytes as contract code and leaves `output` empty
+    // (reverted CREATE preserves revert data). Skip copying output altogether
+    // when the caller does not request it (`capture_output == false`).
+    const result_output: []const u8 = if (!request.capture_output or (request.to == null and call_result.success))
+        &.{}
+    else
+        call_result.output;
+    const failure: ?evm_backend.ExecutionFailure = if (call_result.success)
+        null
+    else if (call_result.reverted)
+        .revert
+    else
+        .other_halt;
+    const refund_counter: u64 = if (call_result.success) evm.gas_refund_counter else 0;
+
+    if (request.borrow_reusable_result) {
+        const borrowed_out: []const u8 = if (result_output.len > 0) blk: {
+            db.borrowed_output.clearRetainingCapacity();
+            try db.borrowed_output.appendSlice(db.allocator, result_output);
+            break :blk db.borrowed_output.items;
+        } else &.{};
+
+        db.borrowed_logs.clearRetainingCapacity();
+        if (raw_logs.len > 0) {
+            db.borrowed_topics.clearRetainingCapacity();
+            db.borrowed_data.clearRetainingCapacity();
+            try db.borrowed_topics.appendSlice(db.allocator, evm.log_topics.items);
+            try db.borrowed_data.appendSlice(db.allocator, evm.log_data.items);
+            try db.borrowed_logs.ensureTotalCapacity(db.allocator, raw_logs.len);
+            for (raw_logs) |entry| {
+                db.borrowed_logs.appendAssumeCapacity(.{
+                    .address = entry.address,
+                    .topics = db.borrowed_topics.items[entry.topics_start..][0..entry.topics_len],
+                    .data = db.borrowed_data.items[entry.data_start..][0..entry.data_len],
+                });
+            }
+        }
+        return .{
+            .success = call_result.success,
+            .failure = failure,
+            .evaluator = .guillotine,
+            .gas_left = call_result.gas_left,
+            .output = borrowed_out,
+            .refund_counter = refund_counter,
+            .logs = db.borrowed_logs.items,
+            .created_address = call_result.created_address,
+            .owned = false,
+        };
+    }
+
     const gm_logs = try result_allocator.alloc(guillotine_mini.Log, raw_logs.len);
     defer result_allocator.free(gm_logs);
     for (raw_logs, 0..) |entry, i| {
@@ -1628,21 +1685,13 @@ pub fn executeOnEvm(
         };
     }
 
-    // Match guillotine-mini / EIP-211 semantics: a successful top-level CREATE
-    // installs the returned bytes as contract code and leaves `output` empty
-    // (reverted CREATE preserves revert data).
-    const result_output: []const u8 = if (request.to == null and call_result.success)
-        &.{}
-    else
-        call_result.output;
-
     return evm_backend.ExecutionResult.initOwned(result_allocator, .{
         .success = call_result.success,
-        .failure = if (call_result.success) null else if (call_result.reverted) .revert else .other_halt,
+        .failure = failure,
         .evaluator = .guillotine,
         .gas_left = call_result.gas_left,
         .output = result_output,
-        .refund_counter = if (call_result.success) evm.gas_refund_counter else 0,
+        .refund_counter = refund_counter,
         .logs = gm_logs,
         .created_address = call_result.created_address,
     });
