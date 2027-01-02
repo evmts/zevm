@@ -953,7 +953,10 @@ pub fn executeBlockParallelOverlapped(
     const HeavySort = struct {
         inps: []const TxInput,
         pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
-            return ctx.inps[a].tx.gas_limit > ctx.inps[b].tx.gas_limit;
+            const ga = ctx.inps[a].tx.gas_limit;
+            const gb = ctx.inps[b].tx.gas_limit;
+            if (ga != gb) return ga > gb;
+            return ctx.inps[a].tx.data.len > ctx.inps[b].tx.data.len;
         }
     };
     std.mem.sortUnstable(u32, heavy_indices.items, HeavySort{ .inps = inputs }, HeavySort.lessThan);

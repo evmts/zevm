@@ -7059,7 +7059,51 @@ fn materializeImportedBlock(
 
         var serial_pending_coinbase: u256 = 0;
         var serial_coinbase_touched = false;
+        const PrepPtr = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) ?*@import("../fullnode/block_commit.zig").StateRootPrep else void;
+        var serial_prep: PrepPtr = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) null else {};
+        var serial_prep_started = false;
+        const SerialPrepCb = struct {
+            fn pushSlot(ctx: ?*anyopaque, addr: [20]u8, slot: u256) void {
+                if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+                    const prep: *@import("../fullnode/block_commit.zig").StateRootPrep = @ptrCast(@alignCast(ctx.?));
+                    prep.pushStorage(addr, slot);
+                }
+            }
+        };
+
         for (block.body.transactions, 0..) |transaction_data, tx_index| {
+            // Once StreamingRecovery finishes all signature batches on an EVM-bound
+            // serial block (e.g. defi_erc20), worker threads are idle — launch
+            // StateRootPrep with zero contention to overlap storage/account trie warming!
+            if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+                if (!serial_prep_started and !options.replay_only and options.state_root_hook != null and
+                    hardfork.isAtLeast(.BYZANTIUM) and options.trace == null)
+                {
+                    if (streaming_opt) |*sr| {
+                        if (!sr.main_thread_helps and sr.isRecoveryComplete() and tx_index + 32 < block.body.transactions.len) {
+                            serial_prep_started = true;
+                            sr.drain();
+                            if (options.prewarm_target) |pt| {
+                                if (pt.rt.full) |host| {
+                                    serial_prep = prep_guard.begin(host, block.header.parent_hash);
+                                    if (serial_prep) |prep| {
+                                        prep.pushAccount(block_ctx.block_coinbase.bytes);
+                                        var acc_it = sm.journaled_state.account_cache.cache.keyIterator();
+                                        while (acc_it.next()) |addr| prep.pushAccount(addr.bytes);
+                                        var st_it = sm.journaled_state.storage_cache.cache.iterator();
+                                        while (st_it.next()) |st_entry| {
+                                            var slot_it = st_entry.value_ptr.keyIterator();
+                                            while (slot_it.next()) |slot_ptr| prep.pushStorage(st_entry.key_ptr.bytes, slot_ptr.*);
+                                        }
+                                        prep.wakeWorker();
+
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             const t_dec = if (active_prof != null) telemetry.nowNs() else 0;
             if (prepared.decodeErrorAt(tx_index)) |err| return err;
             const decoded = prepared.inputs[tx_index].decoded;
@@ -7150,6 +7194,8 @@ fn materializeImportedBlock(
                     .pending_coinbase_tip = if (!trace_this and hardfork.isAtLeast(.SPURIOUS_DRAGON)) &serial_pending_coinbase else null,
                     .coinbase_touched = if (!trace_this and hardfork.isAtLeast(.SPURIOUS_DRAGON)) &serial_coinbase_touched else null,
                     .receipt_allocator = if (receipts_use_arena) options.receipt_logs_arena.?.allocator() else null,
+                    .dirty_slot_cb_ctx = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) (if (serial_prep) |prep| @ptrCast(prep) else null) else null,
+                    .dirty_slot_cb = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) (if (serial_prep != null) SerialPrepCb.pushSlot else null) else null,
                 },
             );
             var receipt_owned = true;
@@ -7203,6 +7249,13 @@ fn materializeImportedBlock(
 
             receipts.appendAssumeCapacity(receipt);
             receipt_owned = false;
+            if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
+                if (serial_prep) |prep| {
+                    prep.pushAccount(sender.bytes);
+                    if (tx.to) |to| prep.pushAccount(to.bytes);
+                    prep.wakeWorker();
+                }
+            }
 
         }
         if (serial_coinbase_touched) {

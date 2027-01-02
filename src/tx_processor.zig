@@ -128,6 +128,8 @@ pub const ProcessTransactionOptions = struct {
     pending_coinbase_tip: ?*u256 = null,
     coinbase_touched: ?*bool = null,
     receipt_allocator: ?std.mem.Allocator = null,
+    dirty_slot_cb_ctx: ?*anyopaque = null,
+    dirty_slot_cb: ?*const fn (?*anyopaque, [20]u8, u256) void = null,
     /// EIP-161 touch set. When set, a transaction that completes adds every
     /// account it touched outside nested EVM calls: the sender, the block
     /// beneficiary (fee settlement touches it even when the tip is zero),
@@ -1052,6 +1054,8 @@ pub fn processTransactionWithOptions(
             .borrow_reusable_result = options.reusable_evm != null,
             .pending_coinbase_tip = if (options.backend == .guillotine and options.inspector == null) options.pending_coinbase_tip else null,
             .coinbase_touched = if (options.backend == .guillotine and options.inspector == null) options.coinbase_touched else null,
+            .dirty_slot_cb_ctx = options.dirty_slot_cb_ctx,
+            .dirty_slot_cb = options.dirty_slot_cb,
         }) catch |err| return switch (err) {
             error.OutOfMemory => TxError.OutOfMemory,
             error.EvmInitError => TxError.EvmInitError,

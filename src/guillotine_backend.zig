@@ -249,6 +249,11 @@ pub const HostDatabase = struct {
     coinbase_accessed: bool = false,
     pending_coinbase_tip: ?*u256 = null,
     coinbase_touched: ?*bool = null,
+    accounts_dirty: bool = false,
+    last_slot_addr: [20]u8 = [_]u8{0} ** 20,
+    last_slot_group: ?*AccountSlots = null,
+    dirty_slot_cb_ctx: ?*anyopaque = null,
+    dirty_slot_cb: ?*const fn (?*anyopaque, [20]u8, u256) void = null,
 
     pub fn init(allocator: std.mem.Allocator) HostDatabase {
         return .{
@@ -411,6 +416,7 @@ pub const HostDatabase = struct {
         self.undo_log.clearRetainingCapacity();
         self.next_snapshot_id = 1;
         self.coinbase_accessed = false;
+        self.accounts_dirty = false;
         self.pending_coinbase_tip = null;
         self.coinbase_touched = null;
         self.bumpStorageEpoch();
@@ -664,6 +670,7 @@ pub const HostDatabase = struct {
             self.undo_log.append(self.allocator, .{ .account = .{ .address = address, .prev = prev } }) catch return self.noteOom();
         }
         self.accounts.put(self.allocator, address, account) catch return self.noteOom();
+        self.accounts_dirty = true;
         self.notePrecompileAccount(address);
         self.invalidateHotCode(address);
         if (account.delegated_address == null and !isEmptyCodeHash(account.code_hash)) {
@@ -682,6 +689,7 @@ pub const HostDatabase = struct {
             self.undo_log.append(self.allocator, .{ .account = .{ .address = address, .prev = prev } }) catch return self.noteOom();
         }
         self.accounts.put(self.allocator, address, null) catch return self.noteOom();
+        self.accounts_dirty = true;
         self.invalidateHotCode(address);
     }
 
@@ -745,6 +753,11 @@ pub const HostDatabase = struct {
     }
 
     fn clearSlots(self: *HostDatabase) void {
+        self.last_slot_group = null;
+        if (self.storage.count() == 0) {
+            if (self.dirty_slots.items.len != 0) self.dirty_slots.clearRetainingCapacity();
+            return;
+        }
         var groups = self.storage.valueIterator();
         while (groups.next()) |group| {
             if (self.free_slot_maps.items.len < 64) {
@@ -761,18 +774,23 @@ pub const HostDatabase = struct {
     }
 
     fn accountSlots(self: *HostDatabase, address: [20]u8) Error!*AccountSlots {
+        if (self.last_slot_group) |grp| {
+            if (std.mem.eql(u8, &self.last_slot_addr, &address)) return grp;
+        }
         const entry = self.storage.getOrPut(self.allocator, address) catch return self.noteOom();
         if (!entry.found_existing) {
             const recycled = self.free_slot_maps.pop() orelse SlotMap{};
             entry.value_ptr.* = .{ .slots = recycled };
         }
+        self.last_slot_addr = address;
+        self.last_slot_group = entry.value_ptr;
         return entry.value_ptr;
     }
 
     pub fn get_storage(self: *HostDatabase, address: [20]u8, key: u256) Error!u256 {
         const group = try self.accountSlots(address);
         if (group.slots.getPtr(key)) |slot| return slot.current;
-        if (self.cleared_storage_addrs.contains(address)) return 0;
+        if (self.cleared_storage_addrs.count() != 0 and self.cleared_storage_addrs.contains(address)) return 0;
         const host = self.host orelse return 0;
         const val = host.getStorage(.{ .bytes = address }, key);
         const cap_before = group.slots.capacity();
@@ -805,7 +823,7 @@ pub const HostDatabase = struct {
         if (group.slots.getPtr(key)) |slot| {
             return .{ .value = slot.current, .slot_ptr = &slot.current, .writable = true };
         }
-        if (self.cleared_storage_addrs.contains(address)) {
+        if (self.cleared_storage_addrs.count() != 0 and self.cleared_storage_addrs.contains(address)) {
             return .{ .value = 0, .slot_ptr = null, .writable = false };
         }
         const host = self.host orelse return .{ .value = 0, .slot_ptr = null, .writable = false };
@@ -1201,6 +1219,7 @@ pub const HostDatabase = struct {
     pub fn flushToHost(self: *HostDatabase) void {
         const host = self.host orelse return;
 
+        if (self.accounts_dirty) {
         var acc_it = self.accounts.iterator();
         while (acc_it.next()) |entry| {
             const addr_bytes = entry.key_ptr.*;
@@ -1256,6 +1275,8 @@ pub const HostDatabase = struct {
             }
         }
 
+        }
+
         var cursor = SlotCursor{};
         for (self.dirty_slots.items) |sk| {
             const slot = cursor.lookup(self, sk, false);
@@ -1264,6 +1285,7 @@ pub const HostDatabase = struct {
                 if (acc_opt == null) continue;
             }
             host.setStorage(.{ .bytes = sk.address }, sk.key, slot.current);
+            if (self.dirty_slot_cb) |cb| cb(self.dirty_slot_cb_ctx, sk.address, sk.key);
         }
     }
 };
@@ -1509,6 +1531,8 @@ fn prepareTxContextWithReuse(
     db.coinbase = request.block_context.block_coinbase.bytes;
     db.pending_coinbase_tip = request.pending_coinbase_tip;
     db.coinbase_touched = request.coinbase_touched;
+    db.dirty_slot_cb_ctx = request.dirty_slot_cb_ctx;
+    db.dirty_slot_cb = request.dirty_slot_cb;
 
     const recent = request.block_context.block_hashes;
     const hash_count = @min(recent.len, 256);

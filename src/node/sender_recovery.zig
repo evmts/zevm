@@ -404,6 +404,7 @@ pub const StreamingRecovery = struct {
     exec: ?executor_mod.Executor = null,
     active: bool = false,
     next_batch: std.atomic.Value(usize) align(64),
+    batches_done: std.atomic.Value(usize) align(64) = .init(0),
     consumer_batch: std.atomic.Value(usize) align(64),
     next_warm_batch: std.atomic.Value(usize) align(64),
     cancel: std.atomic.Value(bool) align(64),
@@ -559,6 +560,11 @@ pub const StreamingRecovery = struct {
         }
     }
 
+    /// Returns true once every signature-recovery batch has completed.
+    pub fn isRecoveryComplete(self: *const StreamingRecovery) bool {
+        return self.batches_done.load(.acquire) >= self.num_batches;
+    }
+
     /// Waits for all background workers to complete (without cancelling early).
     pub fn drain(self: *StreamingRecovery) void {
         if (!self.active) return;
@@ -608,6 +614,7 @@ pub const StreamingRecovery = struct {
             self.senders[start_idx..end_idx],
             start_idx,
         );
+        _ = self.batches_done.fetchAdd(1, .release);
         self.batch_ready[batch_idx].store(1, .release);
         if (comptime threads_available) {
             if (self.batch_waiters.load(.acquire) != 0) std.Thread.Futex.wake(&self.batch_ready[batch_idx], 1);

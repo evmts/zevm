@@ -110,6 +110,8 @@ pub const ExecutionRequest = struct {
     borrow_reusable_result: bool = false,
     pending_coinbase_tip: ?*u256 = null,
     coinbase_touched: ?*bool = null,
+    dirty_slot_cb_ctx: ?*anyopaque = null,
+    dirty_slot_cb: ?*const fn (?*anyopaque, [20]u8, u256) void = null,
 };
 
 /// Backend-neutral execution outcome. `output` and `logs` are owned by the
