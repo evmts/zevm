@@ -1143,11 +1143,24 @@ fn applySetCodeAuthorizations(
 /// EIP-161: delete `address` when it is in the state and empty (zero nonce,
 /// zero balance, no code). An address the state does not hold is left alone:
 /// this never creates an entry.
-fn deleteTouchedEmptyAccount(
+pub fn deleteTouchedEmptyAccount(
     sm: *state_manager.StateManager,
     adapter: ?*host_adapter.HostAdapter,
     address: primitives.Address,
 ) TxError!void {
+    // A persistent account may have no overlay entry. Delete only an
+    // existing empty account and leave a missing one untouched. Later
+    // transactions in this block already depend on that distinction.
+    if (!zevm_build_options.light_only_wasm and sm.hasBackend()) {
+        const presence = sm.accountPresence(address) catch |err| return stateError(err);
+        if (presence != .empty) return;
+        if (adapter) |a| {
+            a.deleteAccount(address) catch |err| return stateError(err);
+        } else {
+            sm.deleteAccount(address) catch |err| return stateError(err);
+        }
+        return;
+    }
     const journal = &sm.journaled_state;
     // Check presence before reading: a read may cache an absent account.
     if (!journal.account_cache.has(address) and
