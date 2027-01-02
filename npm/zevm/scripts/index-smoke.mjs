@@ -1,11 +1,21 @@
 // Checks the Node entry point against a recording stub, so no native build is needed.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { checkFullClientOptions } from "./full-client-options.mjs";
+
+// Isolate process.platform, arch, report and the native module cache.
+const selection = fileURLToPath(new URL("./platform-selection.mjs", import.meta.url));
+execFileSync(
+  process.execPath,
+  ["--no-addons", "--no-global-search-paths", selection, ...(process.argv.includes("--prove") ? ["--prove"] : [])],
+  { stdio: "inherit" },
+);
 
 const dir = await mkdtemp(join(tmpdir(), "zevm-index-smoke-"));
 try {
