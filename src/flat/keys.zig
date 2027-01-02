@@ -5,6 +5,7 @@
 //! lookups AND `snap/1` hashed ranges ingest directly with zero preimage gap.
 const std = @import("std");
 const crypto = @import("crypto");
+const fast_keccak = @import("../fast_keccak.zig");
 
 pub const account_key_len: usize = 32;
 pub const storage_key_len: usize = 64;
@@ -27,17 +28,20 @@ pub const meta_snap_cursor = "snap_cursor";
 pub const schema_version: u32 = 3;
 
 pub fn keccak256(bytes: []const u8) [32]u8 {
-    return crypto.keccak_arm64.digest(bytes);
+    if (comptime crypto.keccak_arm64.has_arm64_sha3) return crypto.keccak_arm64.digest(bytes);
+    return fast_keccak.hashScalar(bytes);
 }
 
 pub fn accountHash(address: [20]u8) [32]u8 {
-    return keccak256(&address);
+    if (comptime crypto.keccak_arm64.has_arm64_sha3) return crypto.keccak_arm64.digest(&address);
+    return fast_keccak.hash20(&address);
 }
 
 pub fn slotHash(slot: u256) [32]u8 {
     var be: [32]u8 = undefined;
     std.mem.writeInt(u256, &be, slot, .big);
-    return keccak256(&be);
+    if (comptime crypto.keccak_arm64.has_arm64_sha3) return crypto.keccak_arm64.digest(&be);
+    return fast_keccak.hash32(&be);
 }
 
 pub fn storageKey(account_hash: [32]u8, slot_hash: [32]u8) [64]u8 {

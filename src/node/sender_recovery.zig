@@ -88,6 +88,38 @@ fn groupSize() usize {
     return if (secp256k1_c.hasBatchRecovery()) secp256k1_c.batch_lanes else 4;
 }
 
+fn finishSignatureHashes(
+    comptime lanes: usize,
+    preimages: *[lanes]?[]const u8,
+    signatures: *[lanes]precompiles.secp256k1_c.Signature,
+    count: usize,
+) void {
+    if (comptime fast_keccak.simd4_beneficial) {
+        var batch_slices: [4][]const u8 = undefined;
+        var batch_slots: [4]usize = undefined;
+        var bcount: usize = 0;
+        for (0..count) |k| {
+            if (preimages[k]) |slice| {
+                batch_slices[bcount] = slice;
+                batch_slots[bcount] = k;
+                bcount += 1;
+                if (bcount == 4) {
+                    const digests = fast_keccak.hashSlices4(batch_slices);
+                    inline for (0..4) |lane| signatures[batch_slots[lane]].hash = digests[lane];
+                    bcount = 0;
+                }
+            }
+        }
+        for (0..bcount) |lane| {
+            signatures[batch_slots[lane]].hash = fast_keccak.hashScalar(batch_slices[lane]);
+        }
+    } else {
+        for (0..count) |k| {
+            if (preimages[k]) |slice| signatures[k].hash = primitives.Hash.keccak256(slice);
+        }
+    }
+}
+
 pub fn recoverSelectedIndices(
     inputs: []const Input,
     indices: []const u32,
@@ -99,19 +131,30 @@ pub fn recoverSelectedIndices(
     while (pos < indices.len) : (pos += lanes) {
         const end = @min(indices.len, pos + lanes);
         var signatures: [lanes]precompiles.secp256k1_c.Signature = undefined;
+        var pre_bufs: [lanes][1024]u8 = undefined;
+        var preimages: [lanes]?[]const u8 = [_]?[]const u8{null} ** lanes;
         var idx_buf: [lanes]usize = undefined;
         var count: usize = 0;
         var malformed: ?Failure = null;
         for (indices[pos..end]) |raw_idx| {
             const i: usize = raw_idx;
             if (!inputs[i].recover) continue;
-            signatures[count] = tx_encoding.envelopeSignature(inputs[i].decoded, fork) catch |err| {
+            const sp = tx_encoding.envelopeSigningPreimage(inputs[i].decoded, fork, &pre_bufs[count]) catch |err| {
                 malformed = .{ .index = i, .err = err };
                 break;
+            };
+            preimages[count] = sp.preimage;
+            signatures[count] = .{
+                .hash = sp.fallback_hash,
+                .r = sp.r,
+                .s = sp.s,
+                .recovery_id = sp.recovery_id,
+                .allow_high_s = sp.allow_high_s,
             };
             idx_buf[count] = i;
             count += 1;
         }
+        finishSignatureHashes(lanes, &preimages, &signatures, count);
         var senders: [lanes]precompiles.secp256k1_c.RecoverError!primitives.Address = undefined;
         precompiles.secp256k1_c.recoverAddresses(signatures[0..count], senders[0..count]);
         for (idx_buf[0..count], senders[0..count]) |i, sender| {
@@ -133,18 +176,29 @@ pub fn recoverRange(
     while (start < inputs.len) : (start += lanes) {
         const end = @min(inputs.len, start + lanes);
         var signatures: [lanes]precompiles.secp256k1_c.Signature = undefined;
+        var pre_bufs: [lanes][1024]u8 = undefined;
+        var preimages: [lanes]?[]const u8 = [_]?[]const u8{null} ** lanes;
         var indexes: [lanes]usize = undefined;
         var count: usize = 0;
         var malformed: ?Failure = null;
         for (inputs[start..end], start..) |input, i| {
             if (!input.recover) continue;
-            signatures[count] = tx_encoding.envelopeSignature(input.decoded, fork) catch |err| {
+            const sp = tx_encoding.envelopeSigningPreimage(input.decoded, fork, &pre_bufs[count]) catch |err| {
                 malformed = .{ .index = base_index + i, .err = err };
                 break;
+            };
+            preimages[count] = sp.preimage;
+            signatures[count] = .{
+                .hash = sp.fallback_hash,
+                .r = sp.r,
+                .s = sp.s,
+                .recovery_id = sp.recovery_id,
+                .allow_high_s = sp.allow_high_s,
             };
             indexes[count] = i;
             count += 1;
         }
+        finishSignatureHashes(lanes, &preimages, &signatures, count);
         var senders: [lanes]precompiles.secp256k1_c.RecoverError!primitives.Address = undefined;
         precompiles.secp256k1_c.recoverAddresses(signatures[0..count], senders[0..count]);
         // Indexes ascend, and all of them precede the malformed input.
@@ -520,13 +574,13 @@ pub const StreamingRecovery = struct {
         while (wi < end_idx) : (wi += 1) {
             if (self.cancel.load(.acquire)) return;
             if (self.inputs[wi].recover and self.markWarmAddress(&self.senders[wi].bytes)) {
-                const sender_hash = primitives.Hash.keccak256(&self.senders[wi].bytes);
+                const sender_hash = fast_keccak.hash20(&self.senders[wi].bytes);
                 warm_scratch.clearRetainingCapacity();
                 _ = kv.get(.accounts, &sender_hash, warm_scratch, std.heap.smp_allocator) catch continue;
             }
             if (tx_encoding.envelopeToLegacyLikeTx(self.inputs[wi].decoded).to) |to_addr| {
                 if (self.markWarmAddress(&to_addr.bytes)) {
-                    const to_hash = primitives.Hash.keccak256(&to_addr.bytes);
+                    const to_hash = fast_keccak.hash20(&to_addr.bytes);
                     warm_scratch.clearRetainingCapacity();
                     _ = kv.get(.accounts, &to_hash, warm_scratch, std.heap.smp_allocator) catch continue;
                 }

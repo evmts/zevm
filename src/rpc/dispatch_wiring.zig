@@ -2290,13 +2290,13 @@ fn parseEnginePayloadTransactionsWithExecutor(
         const len = try rpc_parse.hexDataByteLen(item);
         if (len == 0) return error.InvalidParams;
         total_bytes = std.math.add(usize, total_bytes, len) catch return error.InvalidParams;
-        transactions[index] = .{ .raw = &[_]u8{} };
+        transactions[index] = .{ .raw = @as([*]const u8, undefined)[0..len] };
     }
     const slab = try allocator.alloc(u8, total_bytes);
     var offset: usize = 0;
-    for (items, 0..) |item, index| {
-        const len = try rpc_parse.hexDataByteLen(item);
-        transactions[index] = .{ .raw = slab[offset .. offset + len] };
+    for (transactions) |*tx| {
+        const len = tx.raw.len;
+        tx.raw = slab[offset .. offset + len];
         offset += len;
     }
 

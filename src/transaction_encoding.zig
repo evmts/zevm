@@ -1,6 +1,7 @@
 const std = @import("std");
 const primitives = @import("primitives");
 const crypto = @import("crypto");
+const fast_keccak = @import("fast_keccak.zig");
 const precompiles = @import("precompiles");
 
 pub const CELLS_PER_EXT_BLOB: usize = 128;
@@ -952,7 +953,11 @@ const FastKeccak = struct {
             fb.final(out);
             return;
         }
-        out.* = primitives.Hash.keccak256(self.buf[0..self.len]);
+        if (comptime crypto.keccak_arm64.has_arm64_sha3) {
+            out.* = primitives.Hash.keccak256(self.buf[0..self.len]);
+        } else {
+            out.* = fast_keccak.hashScalar(self.buf[0..self.len]);
+        }
     }
 };
 
@@ -1138,6 +1143,224 @@ pub fn recoverEnvelopeSenderForFork(
 
 /// The signature that `recoverEnvelopeSenderForFork` recovers, for callers that
 /// recover several at once with `secp256k1_c.recoverAddresses`.
+
+pub const SigningPreimage = struct {
+    preimage: ?[]const u8,
+    fallback_hash: [32]u8 = undefined,
+    r: [32]u8,
+    s: [32]u8,
+    recovery_id: u8,
+    allow_high_s: bool,
+};
+
+fn buildLegacySigningHasher(tx: primitives.Transaction.LegacyTransaction, chain_id: ?u64) FastKeccak {
+    var hasher = FastKeccak{};
+    const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+    var payload_len: usize =
+        rlpUintLen(u64, tx.nonce) +
+        rlpUintLen(u256, tx.gas_price) +
+        rlpUintLen(u64, tx.gas_limit) +
+        rlpBytesLen(to_slice) +
+        rlpUintLen(u256, tx.value) +
+        rlpBytesLen(tx.data);
+    if (chain_id) |cid| {
+        payload_len += rlpUintLen(u64, cid) + 2;
+    }
+    hashRlpHeader(&hasher, 0xc0, payload_len);
+    hashRlpUint(u64, &hasher, tx.nonce);
+    hashRlpUint(u256, &hasher, tx.gas_price);
+    hashRlpUint(u64, &hasher, tx.gas_limit);
+    hashRlpBytes(&hasher, to_slice);
+    hashRlpUint(u256, &hasher, tx.value);
+    hashRlpBytes(&hasher, tx.data);
+    if (chain_id) |cid| {
+        hashRlpUint(u64, &hasher, cid);
+        hashRlpBytes(&hasher, &.{});
+        hashRlpBytes(&hasher, &.{});
+    }
+    return hasher;
+}
+
+fn buildTypedSigningHasher(comptime tx_type: u8, tx: anytype) FastKeccak {
+    var hasher = FastKeccak{};
+    const type_prefix = [_]u8{tx_type};
+    hasher.update(&type_prefix);
+
+    const access_payload_len = rlpAccessListPayloadLen(tx.access_list);
+    const access_len = rlpHeaderLen(access_payload_len) + access_payload_len;
+
+    switch (tx_type) {
+        0x01 => {
+            const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.gas_price) +
+                rlpUintLen(u64, tx.gas_limit) +
+                rlpBytesLen(to_slice) +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.gas_price);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, to_slice);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+        },
+        0x02 => {
+            const to_slice: []const u8 = if (tx.to) |*to| &to.bytes else &.{};
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.max_priority_fee_per_gas) +
+                rlpUintLen(u256, tx.max_fee_per_gas) +
+                rlpUintLen(u64, tx.gas_limit) +
+                rlpBytesLen(to_slice) +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.max_priority_fee_per_gas);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_gas);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, to_slice);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+        },
+        0x03 => {
+            const hashes_payload_len = tx.blob_versioned_hashes.len * 33;
+            const hashes_len = rlpHeaderLen(hashes_payload_len) + hashes_payload_len;
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.max_priority_fee_per_gas) +
+                rlpUintLen(u256, tx.max_fee_per_gas) +
+                rlpUintLen(u64, tx.gas_limit) +
+                21 +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len +
+                rlpUintLen(u256, tx.max_fee_per_blob_gas) +
+                hashes_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.max_priority_fee_per_gas);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_gas);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, &tx.to.bytes);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_blob_gas);
+            hashRlpHeader(&hasher, 0xc0, hashes_payload_len);
+            for (tx.blob_versioned_hashes) |vh| hashRlpBytes(&hasher, &vh.bytes);
+        },
+        0x04 => {
+            const auth_payload_len = rlpAuthorizationListPayloadLen(tx.authorization_list);
+            const auth_len = rlpHeaderLen(auth_payload_len) + auth_payload_len;
+            const payload_len =
+                rlpUintLen(u64, tx.chain_id) +
+                rlpUintLen(u64, tx.nonce) +
+                rlpUintLen(u256, tx.max_priority_fee_per_gas) +
+                rlpUintLen(u256, tx.max_fee_per_gas) +
+                rlpUintLen(u64, tx.gas_limit) +
+                21 +
+                rlpUintLen(u256, tx.value) +
+                rlpBytesLen(tx.data) +
+                access_len +
+                auth_len;
+            hashRlpHeader(&hasher, 0xc0, payload_len);
+            hashRlpUint(u64, &hasher, tx.chain_id);
+            hashRlpUint(u64, &hasher, tx.nonce);
+            hashRlpUint(u256, &hasher, tx.max_priority_fee_per_gas);
+            hashRlpUint(u256, &hasher, tx.max_fee_per_gas);
+            hashRlpUint(u64, &hasher, tx.gas_limit);
+            hashRlpBytes(&hasher, &tx.to.bytes);
+            hashRlpUint(u256, &hasher, tx.value);
+            hashRlpBytes(&hasher, tx.data);
+            hashRlpAccessList(&hasher, tx.access_list, access_payload_len);
+            hashRlpAuthorizationList(&hasher, tx.authorization_list, auth_payload_len);
+        },
+        else => @compileError("unsupported typed transaction type"),
+    }
+    return hasher;
+}
+
+/// Serializes the signing RLP preimage into `buf` for 4-way SIMD Keccak batching.
+/// Falls back seamlessly to `fallback_hash` for payloads > 1 KiB.
+pub fn envelopeSigningPreimage(
+    decoded: DecodedEnvelope,
+    fork: primitives.Hardfork,
+    buf: *[1024]u8,
+) !SigningPreimage {
+    var hasher: FastKeccak = undefined;
+    var recovery_id: u8 = undefined;
+    var r: [32]u8 = undefined;
+    var s: [32]u8 = undefined;
+    switch (decoded) {
+        .legacy => |tx| {
+            if (!legacyVIsValidForFork(tx.v, fork)) return error.InvalidSignatureV;
+            hasher = buildLegacySigningHasher(tx, legacyChainId(tx));
+            recovery_id = legacyRecoveryId(tx.v);
+            r = tx.r;
+            s = tx.s;
+        },
+        .eip2930 => |tx| {
+            hasher = buildTypedSigningHasher(0x01, tx);
+            recovery_id = tx.y_parity;
+            r = tx.r;
+            s = tx.s;
+        },
+        .eip1559 => |tx| {
+            hasher = buildTypedSigningHasher(0x02, tx);
+            recovery_id = tx.y_parity;
+            r = tx.r;
+            s = tx.s;
+        },
+        .eip4844 => |tx| {
+            hasher = buildTypedSigningHasher(0x03, tx);
+            recovery_id = tx.y_parity;
+            r = tx.r;
+            s = tx.s;
+        },
+        .eip7702 => |tx| {
+            hasher = buildTypedSigningHasher(0x04, tx);
+            recovery_id = tx.y_parity;
+            r = tx.r;
+            s = tx.s;
+        },
+    }
+    if (recovery_id > 1) return error.InvalidRecoveryId;
+    if (hasher.fallback) |*fb| {
+        var fh: [32]u8 = undefined;
+        fb.final(&fh);
+        return .{
+            .preimage = null,
+            .fallback_hash = fh,
+            .r = r,
+            .s = s,
+            .recovery_id = recovery_id,
+            .allow_high_s = !fork.isAtLeast(.HOMESTEAD),
+        };
+    }
+    @memcpy(buf[0..hasher.len], hasher.buf[0..hasher.len]);
+    return .{
+        .preimage = buf[0..hasher.len],
+        .r = r,
+        .s = s,
+        .recovery_id = recovery_id,
+        .allow_high_s = !fork.isAtLeast(.HOMESTEAD),
+    };
+}
+
 pub fn envelopeSignature(
     decoded: DecodedEnvelope,
     fork: primitives.Hardfork,
@@ -1285,7 +1508,8 @@ fn typedSigningHash(
 }
 
 pub fn transactionHash(raw: []const u8) [32]u8 {
-    return primitives.Hash.keccak256(raw);
+    if (comptime crypto.keccak_arm64.has_arm64_sha3) return primitives.Hash.keccak256(raw);
+    return fast_keccak.hashScalar(raw);
 }
 
 pub fn bytes32ToU256(bytes: [32]u8) u256 {

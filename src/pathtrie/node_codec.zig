@@ -4,6 +4,7 @@
 //! nodes with exact Yellow Paper `<32`-byte child inlining semantics.
 const std = @import("std");
 const crypto = @import("crypto");
+const fast_keccak = @import("../fast_keccak.zig");
 const path_key = @import("path_key.zig");
 
 pub const empty_trie_root: [32]u8 = .{
@@ -295,7 +296,8 @@ pub fn decodeNode(allocator: std.mem.Allocator, rlp: []const u8) !Node {
 /// Computes the canonical 32-byte root hash of a root node RLP (`keccak256(rlp)`).
 pub fn rootHashOfRlp(rlp: []const u8) [32]u8 {
     if (rlp.len == 0) return empty_trie_root;
-    return crypto.keccak_arm64.digest(rlp);
+    if (comptime crypto.keccak_arm64.has_arm64_sha3) return crypto.keccak_arm64.digest(rlp);
+    return fast_keccak.hashScalar(rlp);
 }
 
 const RawPeek = union(enum) {

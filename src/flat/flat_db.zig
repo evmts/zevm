@@ -370,9 +370,19 @@ pub const FlatDb = struct {
         return try history.prepareFlushTo(self, target_hash);
     }
 
+    /// O(depth) main-thread kickoff for fully asynchronous background flush prep + write.
+    pub fn beginAsyncFlushTo(self: *FlatDb, target_hash: [32]u8) !?*PreparedFlush {
+        if (std.mem.eql(u8, &target_hash, &self.layers.persisted.hash)) return null;
+        return try history.beginAsyncFlushTo(self, target_hash);
+    }
+
+    pub fn buildAsyncFlushOps(prepared: *PreparedFlush) !void {
+        try history.buildAsyncFlushOps(prepared);
+    }
+
     /// Completes a `PreparedFlush` after `self.kv.write(prepared.ops.items, ...)` succeeded.
-    pub fn finishFlush(self: *FlatDb, prepared: *PreparedFlush) void {
-        history.finishFlush(self, prepared);
+    pub fn finishFlush(self: *FlatDb, prepared: *PreparedFlush) !void {
+        try history.finishFlush(self, prepared);
     }
 
     /// Aborts an uncommitted `PreparedFlush` (frees its arena/plan without advancing layers).

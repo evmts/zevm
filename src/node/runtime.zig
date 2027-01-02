@@ -7209,7 +7209,7 @@ fn materializeImportedBlock(
 
     // Ensure any streaming recovery / prewarm advisory workers are drained
     // before post-execution tasks reuse the advisory waitgroup.
-    if (streaming_opt) |*sr| sr.drain();
+    if (streaming_opt) |*sr| sr.cancelAndDrain();
     if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
         if (options.prewarm_target) |pt| runtime_full.stopPrewarm(pt.rt);
     }

@@ -280,3 +280,201 @@ test "fast_keccak 4-way SIMD matches std.crypto across fixed and variable length
         try std.testing.expectEqualSlices(u8, &exp, &rvar[i]);
     }
 }
+
+
+// ============================================================================
+// Fast 2-round-unrolled scalar Keccak-256 for x86-64 (Round-0 sparse input
+// specialization for 20B addresses, 32B slots, 64B keys, and <136B blocks).
+// ============================================================================
+
+const SCALAR_PI_SRC: [25]usize = blk: {
+    var s: [25]usize = undefined;
+    for (0..5) |y| {
+        for (0..5) |x| {
+            s[x + 5 * y] = ((x + 3 * y) % 5) + 5 * x;
+        }
+    }
+    break :blk s;
+};
+
+const SCALAR_PI_SRC_X: [25]usize = blk: {
+    var sx: [25]usize = undefined;
+    for (0..25) |i| sx[i] = SCALAR_PI_SRC[i] % 5;
+    break :blk sx;
+};
+
+inline fn loadLe64(ptr: *const [8]u8) u64 {
+    return std.mem.readInt(u64, ptr, .little);
+}
+
+inline fn storeLe64(ptr: *[8]u8, v: u64) void {
+    std.mem.writeInt(u64, ptr, v, .little);
+}
+
+inline fn scalarRound(in: *const [25]u64, out: *[25]u64, c: [5]u64, rc: u64) [5]u64 {
+    var d: [5]u64 = undefined;
+    inline for (0..5) |x| {
+        d[x] = c[(x + 4) % 5] ^ std.math.rotl(u64, c[(x + 1) % 5], 1);
+    }
+    var c_next: [5]u64 = @splat(0);
+    inline for (0..5) |y| {
+        const row = 5 * y;
+        var b: [5]u64 = undefined;
+        inline for (0..5) |x| {
+            const src = SCALAR_PI_SRC[row + x];
+            b[x] = std.math.rotl(u64, in[src] ^ d[SCALAR_PI_SRC_X[row + x]], RHO[src]);
+        }
+        inline for (0..5) |x| {
+            var v = b[x] ^ (~b[(x + 1) % 5] & b[(x + 2) % 5]);
+            if (comptime y == 0 and x == 0) v ^= rc;
+            out[row + x] = v;
+            c_next[x] ^= v;
+        }
+    }
+    return c_next;
+}
+
+inline fn permuteScalar(state: *[25]u64) void {
+    var tmp: [25]u64 = undefined;
+    var c: [5]u64 = undefined;
+    inline for (0..5) |x| {
+        c[x] = state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20];
+    }
+    var r: usize = 0;
+    while (r < 24) : (r += 2) {
+        c = scalarRound(state, &tmp, c, RC[r]);
+        c = scalarRound(&tmp, state, c, RC[r + 1]);
+    }
+}
+
+fn scalarFixedWords(comptime words: usize, in_w: [words]u64, pad_word_idx: usize, pad_val: u64) [32]u8 {
+    var c: [5]u64 = .{ 0, 0, 0, 0, 0 };
+    inline for (0..words) |i| c[i % 5] ^= in_w[i];
+    c[pad_word_idx % 5] ^= pad_val;
+    c[16 % 5] ^= 0x8000_0000_0000_0000;
+
+    var d: [5]u64 = undefined;
+    inline for (0..5) |x| d[x] = c[(x + 4) % 5] ^ std.math.rotl(u64, c[(x + 1) % 5], 1);
+
+    var a: [25]u64 = undefined;
+    var tmp: [25]u64 = undefined;
+    var c_next: [5]u64 = @splat(0);
+    inline for (0..5) |y| {
+        const row = 5 * y;
+        var b: [5]u64 = undefined;
+        inline for (0..5) |x| {
+            const src = SCALAR_PI_SRC[row + x];
+            var lane: u64 = if (src < words) in_w[src] else 0;
+            if (src == pad_word_idx) lane ^= pad_val;
+            if (src == 16) lane ^= 0x8000_0000_0000_0000;
+            b[x] = std.math.rotl(u64, lane ^ d[SCALAR_PI_SRC_X[row + x]], RHO[src]);
+        }
+        inline for (0..5) |x| {
+            var v = b[x] ^ (~b[(x + 1) % 5] & b[(x + 2) % 5]);
+            if (comptime y == 0 and x == 0) v ^= RC[0];
+            tmp[row + x] = v;
+            c_next[x] ^= v;
+        }
+    }
+    c = scalarRound(&tmp, &a, c_next, RC[1]);
+    var r: usize = 2;
+    while (r < 24) : (r += 2) {
+        c = scalarRound(&a, &tmp, c, RC[r]);
+        c = scalarRound(&tmp, &a, c, RC[r + 1]);
+    }
+    var out: [32]u8 = undefined;
+    inline for (0..4) |i| storeLe64(out[i * 8 ..][0..8], a[i]);
+    return out;
+}
+
+pub inline fn hash20(addr: *const [20]u8) [32]u8 {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(addr, &out, .{});
+        return out;
+    }
+    const w0 = loadLe64(addr[0..8]);
+    const w1 = loadLe64(addr[8..16]);
+    const w2: u64 = @as(u64, std.mem.readInt(u32, addr[16..20], .little)) | (@as(u64, 0x01) << 32);
+    return scalarFixedWords(3, .{ w0, w1, w2 }, 3, 0);
+}
+
+pub inline fn hash32(input: *const [32]u8) [32]u8 {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(input, &out, .{});
+        return out;
+    }
+    return scalarFixedWords(4, .{
+        loadLe64(input[0..8]),
+        loadLe64(input[8..16]),
+        loadLe64(input[16..24]),
+        loadLe64(input[24..32]),
+    }, 4, 0x01);
+}
+
+pub inline fn hash64(input: *const [64]u8) [32]u8 {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(input, &out, .{});
+        return out;
+    }
+    return scalarFixedWords(8, .{
+        loadLe64(input[0..8]),
+        loadLe64(input[8..16]),
+        loadLe64(input[16..24]),
+        loadLe64(input[24..32]),
+        loadLe64(input[32..40]),
+        loadLe64(input[40..48]),
+        loadLe64(input[48..56]),
+        loadLe64(input[56..64]),
+    }, 8, 0x01);
+}
+
+noinline fn hashSingleBlockScalar(input: []const u8) [32]u8 {
+    var block: [RATE_BYTES]u8 align(8) = @splat(0);
+    @memcpy(block[0..input.len], input);
+    block[input.len] = 0x01;
+    block[RATE_BYTES - 1] |= 0x80;
+    var state: [25]u64 = @splat(0);
+    inline for (0..17) |i| state[i] = loadLe64(block[i * 8 ..][0..8]);
+    permuteScalar(&state);
+    var out: [32]u8 = undefined;
+    inline for (0..4) |i| storeLe64(out[i * 8 ..][0..8], state[i]);
+    return out;
+}
+
+pub fn hashScalar(input: []const u8) [32]u8 {
+    if (input.len == 20) return hash20(input[0..20]);
+    if (input.len == 32) return hash32(input[0..32]);
+    if (input.len == 64) return hash64(input[0..64]);
+    if (input.len < RATE_BYTES) return hashSingleBlockScalar(input);
+    var state: [25]u64 = @splat(0);
+    var off: usize = 0;
+    while (off + RATE_BYTES <= input.len) : (off += RATE_BYTES) {
+        const blk = input[off .. off + RATE_BYTES];
+        inline for (0..17) |i| state[i] ^= loadLe64(blk[i * 8 ..][0..8]);
+        permuteScalar(&state);
+    }
+    var tail: [RATE_BYTES]u8 align(8) = @splat(0);
+    const rem = input.len - off;
+    if (rem > 0) @memcpy(tail[0..rem], input[off..]);
+    tail[rem] = 0x01;
+    tail[RATE_BYTES - 1] |= 0x80;
+    inline for (0..17) |i| state[i] ^= loadLe64(tail[i * 8 ..][0..8]);
+    permuteScalar(&state);
+    var out: [32]u8 = undefined;
+    inline for (0..4) |i| storeLe64(out[i * 8 ..][0..8], state[i]);
+    return out;
+}
+
+test "fast_keccak scalar matches std Keccak256 across all sizes" {
+    const sizes = [_]usize{ 0, 1, 19, 20, 31, 32, 63, 64, 135, 136, 137, 272, 500 };
+    var buf: [512]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i *% 73 +% 19);
+    for (sizes) |sz| {
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha3.Keccak256.hash(buf[0..sz], &expected, .{});
+        try std.testing.expectEqualSlices(u8, &expected, &hashScalar(buf[0..sz]));
+    }
+}

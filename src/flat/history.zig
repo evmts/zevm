@@ -29,6 +29,8 @@ pub const Error = error{
 const RunningState = struct {
     db: *flat_db.FlatDb,
     arena: std.mem.Allocator,
+    bg_thread: bool = false,
+    bg_scratch: std.ArrayList(u8) = .{},
     accounts: std.AutoHashMapUnmanaged([32]u8, ?codec.AccountRecord) = .empty,
     storage: std.AutoHashMapUnmanaged([64]u8, u256) = .empty,
     wiped: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
@@ -39,9 +41,13 @@ const RunningState = struct {
 
     fn currentAccount(self: *RunningState, ah: [32]u8) !?codec.AccountRecord {
         if (self.accounts.get(ah)) |rec| return rec;
-        if (self.db.cache.accounts.peek(ah)) |cached| return cached;
-        if (try self.db.kv.get(.accounts, &ah, &self.db.scratch, self.db.allocator)) {
-            return try codec.decodeAccount(self.db.scratch.items);
+        if (!self.bg_thread) {
+            if (self.db.cache.accounts.peek(ah)) |cached| return cached;
+        }
+        const scratch = if (self.bg_thread) &self.bg_scratch else &self.db.scratch;
+        const alloc = if (self.bg_thread) self.arena else self.db.allocator;
+        if (try self.db.kv.get(.accounts, &ah, scratch, alloc)) {
+            return try codec.decodeAccount(scratch.items);
         }
         return null;
     }
@@ -49,9 +55,13 @@ const RunningState = struct {
     fn currentStorage(self: *RunningState, sk: [64]u8) !u256 {
         if (self.storage.get(sk)) |val| return val;
         if (self.wiped.contains(sk[0..32].*)) return 0;
-        if (self.db.cache.storage.peek(sk)) |cached| return cached;
-        if (try self.db.kv.get(.storage, &sk, &self.db.scratch, self.db.allocator)) {
-            return try codec.decodeSlotValue(self.db.scratch.items);
+        if (!self.bg_thread) {
+            if (self.db.cache.storage.peek(sk)) |cached| return cached;
+        }
+        const scratch = if (self.bg_thread) &self.bg_scratch else &self.db.scratch;
+        const alloc = if (self.bg_thread) self.arena else self.db.allocator;
+        if (try self.db.kv.get(.storage, &sk, scratch, alloc)) {
+            return try codec.decodeSlotValue(scratch.items);
         }
         return 0;
     }
@@ -107,8 +117,14 @@ pub const PreparedFlush = struct {
     prune_next_block: ?u64,
     earliest_recorded: ?u64,
 
+    target_hash: [32]u8 = [_]u8{0} ** 32,
+    has_plan: bool = true,
+    history_floor_snap: u64 = 0,
+    history_retention_snap: ?u64 = null,
+    next_prune_block_snap: ?u64 = null,
+
     pub fn deinit(self: *PreparedFlush, allocator: std.mem.Allocator) void {
-        allocator.free(self.plan.doomed);
+        if (self.has_plan) allocator.free(self.plan.doomed);
         self.arena_state.deinit();
         allocator.destroy(self);
     }
@@ -133,6 +149,80 @@ fn reserveRunningState(state: *RunningState, chain: []const *const layer_mod.Blo
     if (record_history and (acct_sum + slot_sum) > 0) {
         try state.history_ops.ensureTotalCapacity(state.arena, (acct_sum + slot_sum) * 2);
     }
+}
+
+
+pub fn beginAsyncFlushTo(db: *flat_db.FlatDb, target_hash: [32]u8) !*PreparedFlush {
+    const prep = try db.allocator.create(PreparedFlush);
+    errdefer db.allocator.destroy(prep);
+
+    prep.arena_state = std.heap.ArenaAllocator.init(db.allocator);
+    errdefer prep.arena_state.deinit();
+    const arena = prep.arena_state.allocator();
+
+    const chain = try db.layers.collectChain(arena, target_hash);
+    std.debug.assert(chain.len > 0);
+
+    prep.chain = chain;
+    prep.plan = undefined;
+    prep.has_plan = false;
+    prep.target_hash = target_hash;
+    prep.state = RunningState{ .db = db, .arena = arena, .bg_thread = true };
+    prep.ops = .empty;
+    prep.prune_floor = db.history_floor;
+    prep.prune_next_block = db.next_prune_block;
+    prep.earliest_recorded = null;
+    prep.history_floor_snap = db.history_floor;
+    prep.history_retention_snap = db.options.history_retention;
+    prep.next_prune_block_snap = db.next_prune_block;
+    return prep;
+}
+
+pub fn buildAsyncFlushOps(prep: *PreparedFlush) !void {
+    const arena = prep.arena_state.allocator();
+    const chain = prep.chain;
+    const last = chain[chain.len - 1];
+    const target_floor = computeHistoryFloor(prep.history_floor_snap, prep.history_retention_snap, last.block_number);
+    const record_history = prep.history_retention_snap == null or prep.history_retention_snap.? > 0;
+    try reserveRunningState(&prep.state, chain, record_history);
+
+    var earliest_recorded: ?u64 = null;
+    for (chain) |blk| {
+        const rec_blk = record_history and blk.block_number > target_floor and blk.block_number > 0;
+        const ops_before = prep.state.history_ops.items.len;
+        try applyLayer(&prep.state, blk, rec_blk);
+        if (prep.state.history_ops.items.len > ops_before and earliest_recorded == null) {
+            earliest_recorded = blk.block_number;
+        }
+    }
+
+    var ops = std.ArrayListUnmanaged(kv_mod.Op).empty;
+    const est_ops = prep.state.codes.count() + prep.state.accounts.count() + prep.state.storage.count() +
+        prep.state.trie_accounts.count() + prep.state.trie_storage.count() + prep.state.history_ops.items.len + 2;
+    try ops.ensureTotalCapacity(arena, est_ops);
+    try emitWipedDiskTombstones(&prep.state, &ops);
+    try emitFinalStateOps(&prep.state, &ops);
+    try ops.appendSlice(arena, prep.state.history_ops.items);
+
+    const prune = try appendHistoryPruningBg(
+        prep.state.db.kv,
+        prep.history_floor_snap,
+        prep.next_prune_block_snap,
+        arena,
+        target_floor,
+        &ops,
+    );
+    const marker_bytes = try arena.dupe(u8, &codec.encodePersistedMarker(.{
+        .number = last.block_number,
+        .hash = last.block_hash,
+        .state_root = last.state_root,
+    }));
+    try ops.append(arena, .{ .column = .meta, .key = keys.meta_persisted, .value = marker_bytes });
+
+    prep.ops = ops;
+    prep.prune_floor = prune.floor;
+    prep.prune_next_block = prune.next_block;
+    prep.earliest_recorded = earliest_recorded;
 }
 
 pub fn prepareFlushTo(db: *flat_db.FlatDb, target_hash: [32]u8) !*PreparedFlush {
@@ -190,7 +280,11 @@ pub fn prepareFlushTo(db: *flat_db.FlatDb, target_hash: [32]u8) !*PreparedFlush 
     return prep;
 }
 
-pub fn finishFlush(db: *flat_db.FlatDb, prep: *PreparedFlush) void {
+pub fn finishFlush(db: *flat_db.FlatDb, prep: *PreparedFlush) !void {
+    if (!prep.has_plan) {
+        prep.plan = try db.layers.planAdvance(db.allocator, prep.target_hash);
+        prep.has_plan = true;
+    }
     db.history_floor = prep.prune_floor;
     updateNextPruneBlock(db, prep.prune_next_block, prep.earliest_recorded);
     refreshCacheForChain(&prep.state, prep.chain, prep.ops.items);
@@ -514,7 +608,7 @@ fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv
     var wipe_it = state.wiped.keyIterator();
     while (wipe_it.next()) |ah_ptr| {
         const ah = ah_ptr.*;
-        const s_it = try state.db.kv.iterate(state.db.allocator, .storage, &ah);
+        const s_it = try state.db.kv.iterate(if (state.bg_thread) state.arena else state.db.allocator, .storage, &ah);
         defer s_it.deinit();
         while (try s_it.next()) |entry| {
             if (entry.key.len != 64 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
@@ -525,7 +619,7 @@ fn emitWipedDiskTombstones(state: *RunningState, ops: *std.ArrayListUnmanaged(kv
                 .value = null,
             });
         }
-        const t_it = try state.db.kv.iterate(state.db.allocator, .trie_storage, &ah);
+        const t_it = try state.db.kv.iterate(if (state.bg_thread) state.arena else state.db.allocator, .trie_storage, &ah);
         defer t_it.deinit();
         while (try t_it.next()) |entry| {
             if (entry.key.len < 32 or !std.mem.eql(u8, entry.key[0..32], &ah)) break;
@@ -594,14 +688,25 @@ fn appendHistoryPruning(
     new_floor: u64,
     ops: *std.ArrayListUnmanaged(kv_mod.Op),
 ) !PruneResult {
-    if (new_floor <= db.history_floor) return .{ .floor = db.history_floor };
+    return appendHistoryPruningBg(db.kv, db.history_floor, db.next_prune_block, arena, new_floor, ops);
+}
 
-    var next_block: ?u64 = db.next_prune_block;
-    const must_scan = if (db.next_prune_block) |known| new_floor >= known else true;
+fn appendHistoryPruningBg(
+    kv: kv_mod.KvBackend,
+    history_floor: u64,
+    next_prune_block: ?u64,
+    arena: std.mem.Allocator,
+    new_floor: u64,
+    ops: *std.ArrayListUnmanaged(kv_mod.Op),
+) !PruneResult {
+    if (new_floor <= history_floor) return .{ .floor = history_floor };
+
+    var next_block: ?u64 = next_prune_block;
+    const must_scan = if (next_prune_block) |known| new_floor >= known else true;
     if (must_scan) {
-        const scan_from = db.next_prune_block orelse db.history_floor;
+        const scan_from = next_prune_block orelse history_floor;
         const start_key = keys.historyBlockPrefix(scan_from);
-        const it = try db.kv.iterate(db.allocator, .history, &start_key);
+        const it = try kv.iterate(arena, .history, &start_key);
         defer it.deinit();
         var observed_next: u64 = std.math.maxInt(u64);
         while (try it.next()) |entry| {

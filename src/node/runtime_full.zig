@@ -273,6 +273,11 @@ const BgFlushState = struct {
 
     fn worker(self: *BgFlushState) void {
         const prep = self.prepared.?;
+        flat_db_mod.FlatDb.buildAsyncFlushOps(prep) catch |e| {
+            self.err = e;
+            self.done.store(true, .release);
+            return;
+        };
         self.kv.write(prep.ops.items, false) catch |e| {
             self.err = e;
             self.done.store(true, .release);
@@ -315,7 +320,7 @@ const BgFlushState = struct {
             db.abortFlush(prep);
             return e;
         }
-        db.finishFlush(prep);
+        try db.finishFlush(prep);
     }
 };
 
@@ -1085,7 +1090,7 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
             // Drain any previous in-flight flush before preparing the next epoch.
             try host.drainBackgroundFlush();
             if (fin.number > db.persistedMarker().number) {
-                if (try db.prepareFlushTo(fin.hash)) |prep| {
+                if (try db.beginAsyncFlushTo(fin.hash)) |prep| {
                     host.bg_flush.start(db.kv, prep, fin.number) catch {
                         // Fall back to synchronous flush if thread spawn fails.
                         db.abortFlush(prep);
