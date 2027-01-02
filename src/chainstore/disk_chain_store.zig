@@ -17,6 +17,13 @@ pub const TxLocation = struct {
     tx_index: u32,
 };
 
+/// Optional host-provided overlay lookup for asynchronously queued `tx_index`
+/// writes (pure OS-free function pointer so `DiskChainStore` stays OS-free).
+pub const PendingTxLookup = struct {
+    ctx: *const anyopaque,
+    get: *const fn (ctx: *const anyopaque, tx_hash: [32]u8) ?TxLocation,
+};
+
 pub const BlockBundle = struct {
     number: u64,
     hash: [32]u8,
@@ -50,6 +57,7 @@ pub const DiskChainStore = struct {
     safe: ?BlockPointer = null,
     finalized: ?BlockPointer = null,
     scratch: std.ArrayList(u8) = .{},
+    pending_tx_lookup: ?PendingTxLookup = null,
 
     pub fn open(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !DiskChainStore {
         var self = DiskChainStore{ .allocator = allocator, .kv = kv };
@@ -181,6 +189,35 @@ pub const DiskChainStore = struct {
         requested_finalized: ?BlockPointer,
         durable: bool,
     ) !void {
+        return self.promoteCanonicalChainImpl(new_canonical, disconnected_tx_hashes, old_head_number, new_head, safe, requested_finalized, durable, true);
+    }
+
+    /// Like `promoteCanonicalChain`, but skips `.tx_index` ops when the caller
+    /// offloads canonical `tx_index` writes to an asynchronous background indexer.
+    pub fn promoteCanonicalChainMetaOnly(
+        self: *DiskChainStore,
+        new_canonical: []const CanonicalBlockMeta,
+        disconnected_tx_hashes: []const [32]u8,
+        old_head_number: ?u64,
+        new_head: BlockPointer,
+        safe: ?BlockPointer,
+        requested_finalized: ?BlockPointer,
+        durable: bool,
+    ) !void {
+        return self.promoteCanonicalChainImpl(new_canonical, disconnected_tx_hashes, old_head_number, new_head, safe, requested_finalized, durable, false);
+    }
+
+    fn promoteCanonicalChainImpl(
+        self: *DiskChainStore,
+        new_canonical: []const CanonicalBlockMeta,
+        disconnected_tx_hashes: []const [32]u8,
+        old_head_number: ?u64,
+        new_head: BlockPointer,
+        safe: ?BlockPointer,
+        requested_finalized: ?BlockPointer,
+        durable: bool,
+        include_tx_index: bool,
+    ) !void {
         if (self.finalized) |existing_fin| {
             if (new_head.number < existing_fin.number) return error.FinalizedRewindForbidden;
         }
@@ -190,7 +227,9 @@ pub const DiskChainStore = struct {
         const arena = arena_state.allocator();
 
         var total_tx_puts: usize = 0;
-        for (new_canonical) |blk| total_tx_puts += blk.tx_hashes.len;
+        if (include_tx_index) {
+            for (new_canonical) |blk| total_tx_puts += blk.tx_hashes.len;
+        }
         const orphan_count: usize = if (old_head_number) |old_max|
             if (old_max > new_head.number) @intCast(old_max - new_head.number) else 0
         else
@@ -221,13 +260,15 @@ pub const DiskChainStore = struct {
             const bloom_k = try arena.dupe(u8, &encodeU64(blk.number));
             ops.appendAssumeCapacity(.{ .column = .log_blooms, .key = bloom_k, .value = &blk.logs_bloom });
 
-            for (blk.tx_hashes, 0..) |*tx_hash, i| {
-                loc_buf[loc_cursor] = encodeTxLoc(.{
-                    .block_number = blk.number,
-                    .tx_index = @intCast(i),
-                });
-                ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = &loc_buf[loc_cursor] });
-                loc_cursor += 1;
+            if (include_tx_index) {
+                for (blk.tx_hashes, 0..) |*tx_hash, i| {
+                    loc_buf[loc_cursor] = encodeTxLoc(.{
+                        .block_number = blk.number,
+                        .tx_index = @intCast(i),
+                    });
+                    ops.appendAssumeCapacity(.{ .column = .tx_index, .key = tx_hash, .value = &loc_buf[loc_cursor] });
+                    loc_cursor += 1;
+                }
             }
         }
 
@@ -330,6 +371,9 @@ pub const DiskChainStore = struct {
     }
 
     pub fn getTxLocation(self: *DiskChainStore, tx_hash: [32]u8) !?TxLocation {
+        if (self.pending_tx_lookup) |hook| {
+            if (hook.get(hook.ctx, tx_hash)) |loc| return loc;
+        }
         if (!try self.kv.get(.tx_index, &tx_hash, &self.scratch, self.allocator)) return null;
         if (self.scratch.items.len != 12) return error.Corrupt;
         return .{

@@ -82,6 +82,180 @@ const StagedHashes = struct {
 };
 
 
+
+/// Persistent single-thread asynchronous `.tx_index` writer for `FullNodeHost`.
+///
+/// Normal non-durable `engine_forkchoiceUpdated` extensions write only the tiny
+/// `headers`/`log_blooms`/`meta` batch synchronously (~10 us) and enqueue the
+/// 200-1000 `.tx_index` entries here. The background worker commits `.tx_index`
+/// concurrently via `NativeFlatKv.commitConcurrent` (disjoint column!), while
+/// `pending` provides linearizable O(1) read-your-writes for `getTxLocation`.
+/// Drained synchronously before any reorg, durable checkpoint, rewind, or close.
+const BgTxIndexState = struct {
+    const Item = struct {
+        hash: [32]u8,
+        loc: chain_store.TxLocation,
+    };
+
+    allocator: std.mem.Allocator = undefined,
+    kv: platform_kv.KvBackend = undefined,
+    initialized: bool = false,
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    drained_cond: std.Thread.Condition = .{},
+    thread: ?std.Thread = null,
+    stopping: bool = false,
+    in_flight: bool = false,
+    err: ?anyerror = null,
+    queue: std.ArrayListUnmanaged(Item) = .empty,
+    pending: std.AutoHashMapUnmanaged([32]u8, chain_store.TxLocation) = .empty,
+
+    pub fn init(self: *BgTxIndexState, allocator: std.mem.Allocator, kv: platform_kv.KvBackend) void {
+        self.allocator = allocator;
+        self.kv = kv;
+        self.initialized = true;
+    }
+
+    pub fn lookupHook(self: *const BgTxIndexState) chain_store.PendingTxLookup {
+        return .{ .ctx = @ptrCast(self), .get = lookupOpaque };
+    }
+
+    fn lookupOpaque(raw: *const anyopaque, tx_hash: [32]u8) ?chain_store.TxLocation {
+        const self: *BgTxIndexState = @constCast(@ptrCast(@alignCast(raw)));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.pending.get(tx_hash);
+    }
+
+    fn encodeTxLoc(loc: chain_store.TxLocation) [12]u8 {
+        var out: [12]u8 = undefined;
+        std.mem.writeInt(u64, out[0..8], loc.block_number, .big);
+        std.mem.writeInt(u32, out[8..12], loc.tx_index, .big);
+        return out;
+    }
+
+    fn worker(self: *BgTxIndexState) void {
+        var batch = std.ArrayListUnmanaged(Item).empty;
+        defer batch.deinit(self.allocator);
+        var ops = std.ArrayListUnmanaged(platform_kv.Op).empty;
+        defer ops.deinit(self.allocator);
+        var locs = std.ArrayListUnmanaged([12]u8).empty;
+        defer locs.deinit(self.allocator);
+
+        while (true) {
+            self.mutex.lock();
+            while (self.queue.items.len == 0 and !self.stopping) {
+                self.cond.wait(&self.mutex);
+            }
+            if (self.queue.items.len == 0 and self.stopping) {
+                self.mutex.unlock();
+                return;
+            }
+            std.mem.swap(std.ArrayListUnmanaged(Item), &self.queue, &batch);
+            self.in_flight = true;
+            self.mutex.unlock();
+
+            var write_err: ?anyerror = null;
+            ops.clearRetainingCapacity();
+            locs.clearRetainingCapacity();
+            if (ops.ensureTotalCapacity(self.allocator, batch.items.len)) |_| {
+                if (locs.ensureTotalCapacity(self.allocator, batch.items.len)) |_| {
+                    for (batch.items, 0..) |*item, i| {
+                        locs.appendAssumeCapacity(encodeTxLoc(item.loc));
+                        ops.appendAssumeCapacity(.{
+                            .column = .tx_index,
+                            .key = &item.hash,
+                            .value = &locs.items[i],
+                        });
+                    }
+                    self.kv.write(ops.items, false) catch |e| {
+                        write_err = e;
+                    };
+                } else |e| {
+                    write_err = e;
+                }
+            } else |e| {
+                write_err = e;
+            }
+
+            self.mutex.lock();
+            if (write_err) |e| {
+                if (self.err == null) self.err = e;
+            } else {
+                for (batch.items) |item| {
+                    if (self.pending.get(item.hash)) |cur| {
+                        if (cur.block_number == item.loc.block_number and cur.tx_index == item.loc.tx_index) {
+                            _ = self.pending.remove(item.hash);
+                        }
+                    }
+                }
+            }
+            if (self.pending.count() == 0) {
+                self.pending.clearRetainingCapacity();
+            }
+            batch.clearRetainingCapacity();
+            self.in_flight = false;
+            if (self.queue.items.len == 0) {
+                self.drained_cond.broadcast();
+            }
+            self.mutex.unlock();
+        }
+    }
+
+    pub fn enqueue(self: *BgTxIndexState, block_number: u64, tx_hashes: []const [32]u8) !void {
+        if (!self.initialized or tx_hashes.len == 0) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.err) |e| {
+            self.err = null;
+            return e;
+        }
+        // Bound pending memory if disk stalls.
+        while (self.queue.items.len >= 65536 and self.thread != null) {
+            self.drained_cond.wait(&self.mutex);
+        }
+        if (self.thread == null) {
+            self.stopping = false;
+            self.thread = try std.Thread.spawn(.{}, worker, .{self});
+        }
+        try self.queue.ensureUnusedCapacity(self.allocator, tx_hashes.len);
+        try self.pending.ensureUnusedCapacity(self.allocator, @intCast(tx_hashes.len));
+        for (tx_hashes, 0..) |h, i| {
+            const loc = chain_store.TxLocation{ .block_number = block_number, .tx_index = @intCast(i) };
+            self.queue.appendAssumeCapacity(.{ .hash = h, .loc = loc });
+            self.pending.putAssumeCapacity(h, loc);
+        }
+        self.cond.signal();
+    }
+
+    pub fn drain(self: *BgTxIndexState) !void {
+        if (!self.initialized) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.queue.items.len > 0 or self.in_flight) {
+            self.drained_cond.wait(&self.mutex);
+        }
+        if (self.err) |e| {
+            self.err = null;
+            return e;
+        }
+    }
+
+    pub fn deinit(self: *BgTxIndexState) void {
+        if (!self.initialized) return;
+        self.mutex.lock();
+        self.stopping = true;
+        self.cond.broadcast();
+        const th = self.thread;
+        self.thread = null;
+        self.mutex.unlock();
+        if (th) |t| t.join();
+        self.queue.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.initialized = false;
+    }
+};
+
 /// Single-slot asynchronous FlatDb persistence worker.
 ///
 /// The main thread builds `PreparedFlush` using warm `ReadCache` pre-images
@@ -158,6 +332,8 @@ pub const FullNodeHost = if (enabled) struct {
     import_sm: ?state_manager.StateManager = null,
     /// In-flight non-durable background FlatDb flush.
     bg_flush: BgFlushState = .{},
+    /// Persistent background `.tx_index` writer for non-durable FCU extensions.
+    bg_tx_index: BgTxIndexState = .{},
     /// Ordinary layer writes move the persisted marker without syncing the
     /// log. Only a successful durable checkpoint advances this height.
     /// Start conservatively after reopen, even if forkchoice survived.
@@ -214,6 +390,10 @@ pub const FullNodeHost = if (enabled) struct {
             .parallel_pool = if (evm_backend.guillotine_supported) parallel_exec.WorkerPool.init(allocator) else {},
             .state_root_prep = fullnode.block_commit.StateRootPrep.init(allocator),
         };
+        if (comptime !@import("builtin").single_threaded) {
+            host.bg_tx_index.init(allocator, kv_ptr.backend());
+            host.node.chain.pending_tx_lookup = host.bg_tx_index.lookupHook();
+        }
         return host;
     }
 
@@ -229,6 +409,10 @@ pub const FullNodeHost = if (enabled) struct {
         }
     }
 
+    pub fn drainBackgroundTxIndex(self: *FullNodeHost) !void {
+        try self.bg_tx_index.drain();
+    }
+
     pub fn acquireImportStateManager(self: *FullNodeHost) !*state_manager.StateManager {
         if (self.import_sm == null) {
             self.import_sm = try state_manager.StateManager.init(self.allocator, null);
@@ -238,6 +422,8 @@ pub const FullNodeHost = if (enabled) struct {
     }
 
     pub fn deinit(self: *FullNodeHost) void {
+        self.bg_tx_index.deinit();
+        self.node.chain.pending_tx_lookup = null;
         self.drainBackgroundFlush() catch |err| {
             log.err(.startup, "fullnode_bg_flush_drain_failed error={s}", .{@errorName(err)});
         };
@@ -745,15 +931,34 @@ pub fn promoteEngineHead(
     // stop after any of the three batches leaves a datadir that opens.
     const new_head = chain_store.BlockPointer{ .number = head_number, .hash = head_hash };
     const state_first = try rewind.finalityNeedsState(host, head_hash, next_finalized);
-    try host.node.chain.promoteCanonicalChain(
-        rev_new.items,
-        disconnected.items,
-        if (previous_head_hash != null) old_canonical_max else null,
-        new_head,
-        next_safe,
-        if (state_first) null else next_finalized,
-        false,
-    );
+    const is_reorg_or_shorten = disconnected.items.len > 0 or (previous_head_hash != null and old_canonical_max > head_number);
+    const async_tx_index = comptime !@import("builtin").single_threaded;
+    const defer_tx_index = async_tx_index and !is_reorg_or_shorten and !state_first and rev_new.items.len == 1 and rev_new.items[0].tx_hashes.len > 0;
+    if (is_reorg_or_shorten or state_first) {
+        try host.drainBackgroundTxIndex();
+    }
+    if (defer_tx_index) {
+        try host.node.chain.promoteCanonicalChainMetaOnly(
+            rev_new.items,
+            disconnected.items,
+            if (previous_head_hash != null) old_canonical_max else null,
+            new_head,
+            next_safe,
+            next_finalized,
+            false,
+        );
+        try host.bg_tx_index.enqueue(rev_new.items[0].number, rev_new.items[0].tx_hashes);
+    } else {
+        try host.node.chain.promoteCanonicalChain(
+            rev_new.items,
+            disconnected.items,
+            if (previous_head_hash != null) old_canonical_max else null,
+            new_head,
+            next_safe,
+            if (state_first) null else next_finalized,
+            false,
+        );
+    }
 
     host.node.head_hash = head_hash;
     host.node.head_number = head_number;
@@ -846,7 +1051,12 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
     try host.pollBackgroundFlush();
     const durable = fin.number / 256 > host.synced_finalized / 256;
     if (durable) {
+        try host.drainBackgroundTxIndex();
         try host.drainBackgroundFlush();
+    } else if (host.bg_flush.isActive() and db.layers.count() < host.node.options.max_unpersisted_layers -| 4) {
+        // Let the in-flight non-durable background flush finish asynchronously
+        // instead of stalling block N+1 synchronously!
+        return;
     }
     if (fin.number <= @max(db.persistedMarker().number, host.bg_flush.targetNumber())) {
         // Retention pressure can write the state before it is finalized.
@@ -857,7 +1067,7 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
         const layer = db.layers.layers.get(fin.hash) orelse return;
         const count = db.layers.count();
         const has_sibling = std.mem.eql(u8, &fin.hash, &host.node.head_hash) and count > layer.layer_depth;
-        if (!durable and layer.layer_depth < 16 and !has_sibling) {
+        if (!durable and layer.layer_depth < 32 and !has_sibling) {
             if (count < delayed_batch_threshold) return;
             // A straight chain can have many descendants above finality.
             // Only the finalized prefix is flushable. Keep that batch short

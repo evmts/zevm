@@ -261,6 +261,7 @@ pub fn rollbackPersistedRewind(
     const host = rt.full orelse return;
 
     // Discard any unpromoted candidate layers above the persisted marker.
+    try host.drainBackgroundTxIndex();
     try host.drainBackgroundFlush();
     try host.node.flat.reloadPersisted();
     const resume_above = host.node.flat.persistedMarker().number;
@@ -304,8 +305,10 @@ pub fn rollbackPersistedRewind(
 pub fn resyncHeadToPersisted(rt: *runtime_mod.NodeRuntime) !void {
     if (comptime !runtime_full.enabled) return;
     const host = rt.full orelse return;
+    try host.drainBackgroundTxIndex();
     try host.drainBackgroundFlush();
     try host.node.flat.reloadPersisted();
+    try host.drainBackgroundTxIndex();
     try host.drainBackgroundFlush();
     const persisted = host.node.flat.persistedMarker();
     host.node.head_hash = persisted.hash;

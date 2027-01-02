@@ -219,21 +219,18 @@ pub const Wal = struct {
         try self.sync(synced_seq);
     }
 
-    /// Writes `ops` as one unsynced record using a caller-owned reusable scratch buffer.
-    /// A failure is rolled back.
-    pub fn appendWithBuf(
-        self: *Wal,
+    /// Pre-encodes `ops` into `record` (leaving space for `RecordHeader`) and
+    /// computes `saltedCrc(hint_salt, payload)` completely outside `write_mutex`.
+    pub fn prepareRecord(
         allocator: std.mem.Allocator,
         record: *std.ArrayList(u8),
         ops: []const kv.Op,
-        first_seq: u64,
-    ) !void {
-        std.debug.assert(ops.len > 0 and first_seq > self.synced_seq);
-        if (self.broken) return error.LogBroken;
+        hint_salt: u64,
+    ) !struct { payload_len: usize, crc: u32, salt: u64 } {
         const payload_len = try payloadLen(ops);
         const total_len = @sizeOf(RecordHeader) + payload_len;
         record.clearRetainingCapacity();
-        try record.ensureTotalCapacity(allocator, total_len);
+        try record.ensureTotalCapacityPrecise(allocator, total_len);
         record.items.len = @sizeOf(RecordHeader);
         for (ops) |op| {
             record.appendAssumeCapacity(@intFromEnum(op.column));
@@ -246,22 +243,57 @@ pub const Wal = struct {
             record.appendSliceAssumeCapacity(op.key);
             record.appendSliceAssumeCapacity(body);
         }
+        const crc = saltedCrc(hint_salt, record.items[@sizeOf(RecordHeader)..]);
+        return .{ .payload_len = payload_len, .crc = crc, .salt = hint_salt };
+    }
+
+    /// Writes a pre-encoded record buffer as one unsynced WAL record.
+    pub fn appendPrepared(
+        self: *Wal,
+        record: []u8,
+        payload_len: usize,
+        op_count: usize,
+        first_seq: u64,
+        pre_crc: u32,
+        pre_salt: u64,
+    ) !void {
+        std.debug.assert(op_count > 0 and first_seq > self.synced_seq);
+        if (self.broken) return error.LogBroken;
+        const payload_crc = if (pre_salt == self.salt)
+            pre_crc
+        else
+            saltedCrc(self.salt, record[@sizeOf(RecordHeader)..]);
         var header = RecordHeader{
             .payload_len = @intCast(payload_len),
             .first_seq = first_seq,
             .synced_seq = self.synced_seq,
-            .count = @intCast(ops.len),
-            .payload_crc = saltedCrc(self.salt, record.items[@sizeOf(RecordHeader)..]),
+            .count = @intCast(op_count),
+            .payload_crc = payload_crc,
         };
         header.crc = header.checksum(self.salt);
-        record.items[0..@sizeOf(RecordHeader)].* = std.mem.toBytes(header);
-        self.file.pwriteAll(record.items, self.len) catch |err| {
+        record[0..@sizeOf(RecordHeader)].* = std.mem.toBytes(header);
+        self.file.pwriteAll(record, self.len) catch |err| {
             self.file.setEndPos(self.len) catch {
                 self.broken = true;
             };
             return err;
         };
-        self.len += record.items.len;
+        self.len += record.len;
+    }
+
+    /// Writes `ops` as one unsynced record using a caller-owned reusable scratch buffer.
+    /// A failure is rolled back.
+    pub fn appendWithBuf(
+        self: *Wal,
+        allocator: std.mem.Allocator,
+        record: *std.ArrayList(u8),
+        ops: []const kv.Op,
+        first_seq: u64,
+    ) !void {
+        std.debug.assert(ops.len > 0 and first_seq > self.synced_seq);
+        if (self.broken) return error.LogBroken;
+        const prep = try prepareRecord(allocator, record, ops, self.salt);
+        try self.appendPrepared(record.items, prep.payload_len, ops.len, first_seq, prep.crc, prep.salt);
     }
 
     /// Writes `ops` as one unsynced record. A failure is rolled back.

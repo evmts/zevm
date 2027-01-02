@@ -1057,6 +1057,9 @@ pub const SpeculativeHost = struct {
     read_has_storage: std.ArrayListUnmanaged(HasStorageRead) = .empty,
     accessed_coinbase: bool = false,
     force_serial: bool = false,
+    track_sender_evm_access: bool = false,
+    tracked_sender: [20]u8 = [_]u8{0} ** 20,
+    evm_accessed_sender: bool = false,
     host_err: ?anyerror = null,
 
     const vtable = guillotine_mini.HostInterface.VTable{
@@ -1104,6 +1107,9 @@ pub const SpeculativeHost = struct {
 
     inline fn noteAddress(self: *SpeculativeHost, addr: [20]u8) void {
         if (std.mem.eql(u8, &addr, &self.coinbase)) self.accessed_coinbase = true;
+        if (self.track_sender_evm_access and std.mem.eql(u8, &addr, &self.tracked_sender)) {
+            self.evm_accessed_sender = true;
+        }
     }
 
     pub fn loadAccount(self: *SpeculativeHost, addr: primitives.Address) !*LocalAccount {
@@ -1255,9 +1261,19 @@ pub const SpeculativeHost = struct {
         out_accounts: *std.ArrayListUnmanaged(AccountWrite),
         out_storage: *std.ArrayListUnmanaged(StorageWrite),
     ) !void {
+        return self.publishWritesExcluding(out_accounts, out_storage, null);
+    }
+
+    pub fn publishWritesExcluding(
+        self: *SpeculativeHost,
+        out_accounts: *std.ArrayListUnmanaged(AccountWrite),
+        out_storage: *std.ArrayListUnmanaged(StorageWrite),
+        skip_account: ?[20]u8,
+    ) !void {
         var ait = self.accounts.iterator();
         while (ait.next()) |entry| {
             const addr = entry.key_ptr.*;
+            if (skip_account) |sa| { if (std.mem.eql(u8, &addr, &sa)) continue; }
             const a = entry.value_ptr.*;
             const bal_chg = a.balance_dirty and a.curr.balance != a.orig.balance;
             const non_chg = a.nonce_dirty and a.curr.nonce != a.orig.nonce;

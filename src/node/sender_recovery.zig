@@ -88,7 +88,41 @@ fn groupSize() usize {
     return if (secp256k1_c.hasBatchRecovery()) secp256k1_c.batch_lanes else 4;
 }
 
-fn recoverRange(
+pub fn recoverSelectedIndices(
+    inputs: []const Input,
+    indices: []const u32,
+    fork: primitives.Hardfork,
+    out: []primitives.Address,
+) ?Failure {
+    const lanes = precompiles.secp256k1_c.batch_lanes;
+    var pos: usize = 0;
+    while (pos < indices.len) : (pos += lanes) {
+        const end = @min(indices.len, pos + lanes);
+        var signatures: [lanes]precompiles.secp256k1_c.Signature = undefined;
+        var idx_buf: [lanes]usize = undefined;
+        var count: usize = 0;
+        var malformed: ?Failure = null;
+        for (indices[pos..end]) |raw_idx| {
+            const i: usize = raw_idx;
+            if (!inputs[i].recover) continue;
+            signatures[count] = tx_encoding.envelopeSignature(inputs[i].decoded, fork) catch |err| {
+                malformed = .{ .index = i, .err = err };
+                break;
+            };
+            idx_buf[count] = i;
+            count += 1;
+        }
+        var senders: [lanes]precompiles.secp256k1_c.RecoverError!primitives.Address = undefined;
+        precompiles.secp256k1_c.recoverAddresses(signatures[0..count], senders[0..count]);
+        for (idx_buf[0..count], senders[0..count]) |i, sender| {
+            out[i] = sender catch |err| return .{ .index = i, .err = err };
+        }
+        if (malformed) |failure| return failure;
+    }
+    return null;
+}
+
+pub fn recoverRange(
     inputs: []const Input,
     fork: primitives.Hardfork,
     out: []primitives.Address,

@@ -180,6 +180,12 @@ const TxOutcome = struct {
     read_has_storage: []const parallel_state.HasStorageRead = &.{},
     write_accounts: []const parallel_state.AccountWrite = &.{},
     write_storage: []const parallel_state.StorageWrite = &.{},
+    delta_sender: bool = false,
+    delta_sender_expected_nonce: u64 = 0,
+    delta_sender_total_cost: u256 = 0,
+    delta_sender_spend: u256 = 0,
+    delta_sender_code_hash: [32]u8 = primitives.EMPTY_CODE_HASH,
+    delta_sender_has_code: bool = false,
 };
 
 /// Returns whether a block is eligible for Block-STM parallel execution.
@@ -405,8 +411,347 @@ pub fn executeBlockParallel(
     telemetry.resumeBlockProfile(saved_prof);
     if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t_exec);
 
+    // Ensure JournalMark.capture has an active checkpoint even when outer block checkpoint is skipped.
+    var opened_commit_cp = false;
+    if (sm.journaled_state.account_cache.checkpoints.items.len == 0) {
+        try sm.checkpoint();
+        opened_commit_cp = true;
+    }
+    errdefer if (opened_commit_cp) sm.revert();
     // Keep borrowed account data live through ordered validation and publication.
-    return try commitOutcomes(allocator, sm, adapter, code_cache, inputs, outcomes, cfg, touched_accounts, receipts);
+    const commit_res = try commitOutcomes(allocator, sm, adapter, code_cache, inputs, outcomes, cfg, touched_accounts, receipts);
+    if (opened_commit_cp) sm.commit();
+    return commit_res;
+}
+
+
+/// Overlapped Block-STM + signature recovery for mixed blocks (e.g. a few heavy
+/// contract/precompile txs + 50-500 light txs).
+///
+/// Recovers the heavy txs' senders first (~30-80 us), then launches heavy-tx
+/// speculative execution IMMEDIATELY on workers while the remaining workers
+/// recover all light txs in parallel and execute their sender chains before the
+/// long-pole heavy tx even completes!
+///
+/// Returns `null` if recovery failed (setting `recovery_failure_out.*`) or if
+/// parallel execution is not applicable.
+pub fn executeBlockParallelOverlapped(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    adapter: *host_adapter.HostAdapter,
+    flat: ?*const flat_db.FlatDb,
+    exec: executor_mod.Executor,
+    pool: *WorkerPool,
+    raw_txs: []const primitives.BlockBody.TransactionData,
+    rec_inputs: []const sender_recovery.Input,
+    senders: []primitives.Address,
+    original_receipts: ?[]const primitives.Receipt.Receipt,
+    cfg: ParallelConfig,
+    touched_accounts: ?*std.AutoHashMap(primitives.Address, void),
+    receipts: *std.ArrayList(primitives.Receipt.Receipt),
+    recovery_failure_out: *?sender_recovery.Failure,
+) !?ParallelResult {
+    const n = raw_txs.len;
+    if (n < 32) return null;
+    const par: usize = @intCast(exec.parallelism());
+    if (par <= 1) return null;
+
+    // Partition into heavy vs light tx indices using already-decoded gas limits.
+    var heavy_indices = std.ArrayListUnmanaged(u32).empty;
+    defer heavy_indices.deinit(allocator);
+    var light_indices = std.ArrayListUnmanaged(u32).empty;
+    defer light_indices.deinit(allocator);
+    try light_indices.ensureTotalCapacity(allocator, n);
+
+    var inputs = try allocator.alloc(TxInput, n);
+    defer allocator.free(inputs);
+    var heavy_gas: u64 = 0;
+    for (raw_txs, 0..) |tx_data, i| {
+        const decoded = rec_inputs[i].decoded;
+        const legacy = tx_encoding.envelopeToLegacyLikeTx(decoded);
+        const imp = !rec_inputs[i].recover;
+        var sender = primitives.Address.ZERO;
+        if (imp) {
+            if (original_receipts) |orig| {
+                if (i < orig.len) sender = orig[i].sender else return error.MissingImpersonatedSender;
+            } else return error.MissingImpersonatedSender;
+            senders[i] = sender;
+        }
+        inputs[i] = .{
+            .decoded = decoded,
+            .tx = legacy,
+            .sender = sender,
+            .raw = tx_data.raw,
+            .impersonated_legacy = imp,
+        };
+        if ((legacy.to == null or legacy.data.len > 0) and legacy.gas_limit >= min_heavy_tx_gas_limit) {
+            try heavy_indices.append(allocator, @intCast(i));
+            heavy_gas +|= legacy.gas_limit;
+        } else {
+            light_indices.appendAssumeCapacity(@intCast(i));
+        }
+    }
+    if (heavy_indices.items.len < 2 or heavy_gas < min_heavy_block_gas_limit or light_indices.items.len < 24) {
+        return null;
+    }
+    // Sort heavy indices descending by gas_limit (LPT) so the longest tx starts first.
+    const HeavySort = struct {
+        inps: []const TxInput,
+        pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+            return ctx.inps[a].tx.gas_limit > ctx.inps[b].tx.gas_limit;
+        }
+    };
+    std.mem.sortUnstable(u32, heavy_indices.items, HeavySort{ .inps = inputs }, HeavySort.lessThan);
+
+    // Step 1: Recover ONLY the heavy txs (typically 2-8 txs -> ~30-80 us!).
+    const prof = telemetry.currentBlockProfile();
+    const t_rec0 = if (prof != null) telemetry.nowNs() else 0;
+    if (sender_recovery.recoverSelectedIndices(rec_inputs, heavy_indices.items, cfg.hardfork, senders)) |fail| {
+        // Still recover any earlier light txs so we report the lowest failing index!
+        if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_rec0);
+        if (sender_recovery.recoverSendersWithExecutor(rec_inputs[0..fail.index], cfg.hardfork, senders[0..fail.index], exec)) |earlier| {
+            recovery_failure_out.* = earlier;
+        } else {
+            recovery_failure_out.* = fail;
+        }
+        return null;
+    }
+    for (heavy_indices.items) |idx| {
+        if (rec_inputs[idx].recover) inputs[idx].sender = senders[idx];
+    }
+    if (prof) |p| p.sig_recovery_ns +|= telemetry.elapsedNs(t_rec0);
+
+    // Step 2: Prepare BaseSnapshot & WorkerPool.
+    var base = try parallel_state.BaseSnapshot.init(sm, flat, cfg.parent_hash);
+    const workers = @min(max_workers, par);
+    try pool.ensureWorkers(workers);
+    const code_cache = pool.code_cache.?;
+    const base_cache = pool.base_cache.?;
+    base_cache.reset();
+    base.code_cache = code_cache;
+    base.base_cache = base_cache;
+    defer {
+        base_cache.reset();
+        code_cache.maybeRotate();
+        pool.resetArenas(workers);
+    }
+
+    var mv = parallel_state.MVMemory.init(workerAlloc(allocator));
+    defer mv.deinit();
+
+    const outcomes = try allocator.alloc(TxOutcome, n);
+    defer allocator.free(outcomes);
+    const light_heads = try allocator.alloc(u32, light_indices.items.len);
+    defer allocator.free(light_heads);
+    const light_next = try allocator.alloc(?u32, n);
+    defer allocator.free(light_next);
+
+    // Chunk light recovery into 8-lane groups (matching secp256k1_c.batch_lanes).
+    const chunk_size: usize = 8;
+    const total_rec_chunks = (light_indices.items.len + chunk_size - 1) / chunk_size;
+
+    const OverlappedShared = struct {
+        pool: *WorkerPool,
+        base: *const parallel_state.BaseSnapshot,
+        mv: *parallel_state.MVMemory,
+        inputs: []TxInput,
+        rec_inputs: []const sender_recovery.Input,
+        senders: []primitives.Address,
+        heavy_indices: []const u32,
+        light_indices: []const u32,
+        outcomes: []TxOutcome,
+        light_heads: []u32,
+        light_next: []?u32,
+        cfg: *const ParallelConfig,
+        total_rec_chunks: usize,
+        next_heavy: std.atomic.Value(usize) = .init(0),
+        next_rec_chunk: std.atomic.Value(usize) = .init(0),
+        done_rec_chunks: std.atomic.Value(usize) = .init(0),
+        // 0 = building/pending, 1 = ready, 2 = failed
+        light_state: std.atomic.Value(u8) = .init(0),
+        light_chain_count: usize = 0,
+        next_light_head: std.atomic.Value(usize) = .init(0),
+        fail_mutex: std.Thread.Mutex = .{},
+        rec_failure: ?sender_recovery.Failure = null,
+        build_err: bool = false,
+        allocator: std.mem.Allocator,
+    };
+
+    var shared = OverlappedShared{
+        .pool = pool,
+        .base = &base,
+        .mv = &mv,
+        .inputs = inputs,
+        .rec_inputs = rec_inputs,
+        .senders = senders,
+        .heavy_indices = heavy_indices.items,
+        .light_indices = light_indices.items,
+        .outcomes = outcomes,
+        .light_heads = light_heads,
+        .light_next = light_next,
+        .cfg = &cfg,
+        .total_rec_chunks = total_rec_chunks,
+        .allocator = workerAlloc(allocator),
+    };
+
+    const OverlappedWorker = struct {
+        worker_id: usize,
+        s: *OverlappedShared,
+
+        fn runTask(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const s = self.s;
+            const evm = &s.pool.evms[self.worker_id];
+            const arena = s.pool.arenas[self.worker_id].allocator();
+            const scratch = &s.pool.scratches[self.worker_id];
+            const scratch_alloc = workerAlloc(s.pool.allocator);
+
+            // Phase 1: Claim a heavy tx FIRST (so long-pole heavy txs start at t=0!).
+            // Note: Each worker only takes at most one heavy tx initially if heavy_count < workers,
+            // so remaining workers immediately jump into Phase 2 (light recovery)!
+            const h_ticket = s.next_heavy.fetchAdd(1, .monotonic);
+            if (h_ticket < s.heavy_indices.len) {
+                var cur_h = h_ticket;
+                while (cur_h < s.heavy_indices.len) {
+                    const idx = s.heavy_indices[cur_h];
+                    s.outcomes[idx] = executeTxSpeculativeOpts(
+                        arena,
+                        scratch,
+                        scratch_alloc,
+                        evm,
+                        s.base,
+                        s.mv,
+                        idx,
+                        &s.inputs[idx],
+                        s.cfg,
+                        true,
+                    );
+                    s.outcomes[idx].tx_hash = tx_encoding.transactionHash(s.inputs[idx].raw);
+                    cur_h = s.next_heavy.fetchAdd(1, .monotonic);
+                }
+            }
+
+            // Phase 2: Recover light txs in 8-lane chunks.
+            while (true) {
+                const c = s.next_rec_chunk.fetchAdd(1, .monotonic);
+                if (c >= s.total_rec_chunks) break;
+                const start = c * chunk_size;
+                const end = @min(s.light_indices.len, start + chunk_size);
+                const slice = s.light_indices[start..end];
+                if (sender_recovery.recoverSelectedIndices(s.rec_inputs, slice, s.cfg.hardfork, s.senders)) |fail| {
+                    s.fail_mutex.lock();
+                    if (s.rec_failure == null or fail.index < s.rec_failure.?.index) {
+                        s.rec_failure = fail;
+                    }
+                    s.fail_mutex.unlock();
+                } else {
+                    for (slice) |idx| {
+                        if (s.rec_inputs[idx].recover) s.inputs[idx].sender = s.senders[idx];
+                    }
+                }
+                const done = s.done_rec_chunks.fetchAdd(1, .acq_rel) + 1;
+                if (done == s.total_rec_chunks) {
+                    // Last recovery worker builds light sender chains (~10 us) and publishes!
+                    if (s.rec_failure != null) {
+                        s.light_state.store(2, .release);
+                    } else {
+                        const count = buildSubsetSenderChains(s.allocator, s.inputs, s.light_indices, s.light_heads, s.light_next) catch {
+                            s.build_err = true;
+                            s.light_state.store(2, .release);
+                            return;
+                        };
+                        s.light_chain_count = count;
+                        s.light_state.store(1, .release);
+                    }
+                }
+            }
+
+            // Wait briefly for the last recovery chunk to finish building chains.
+            var state = s.light_state.load(.acquire);
+            while (state == 0) {
+                std.atomic.spinLoopHint();
+                state = s.light_state.load(.acquire);
+            }
+            if (state != 1) return;
+
+            // Phase 3: Execute all light sender chains speculatively!
+            const chains = s.light_heads[0..s.light_chain_count];
+            while (true) {
+                const ticket = s.next_light_head.fetchAdd(1, .monotonic);
+                if (ticket >= chains.len) return;
+                var pending: ?u32 = chains[ticket];
+                while (pending) |idx| : (pending = s.light_next[idx]) {
+                    s.outcomes[idx] = executeTxSpeculative(
+                        arena,
+                        scratch,
+                        scratch_alloc,
+                        evm,
+                        s.base,
+                        s.mv,
+                        idx,
+                        &s.inputs[idx],
+                        s.cfg,
+                    );
+                    s.outcomes[idx].tx_hash = tx_encoding.transactionHash(s.inputs[idx].raw);
+                }
+            }
+        }
+    };
+
+    const t_exec = if (prof != null) telemetry.nowNs() else 0;
+    var wctxs: [max_workers]OverlappedWorker = undefined;
+    var tasks: [max_workers]executor_mod.Task = undefined;
+    for (0..workers) |w| {
+        wctxs[w] = .{ .worker_id = w, .s = &shared };
+        tasks[w] = .{ .ctx = @ptrCast(&wctxs[w]), .run = OverlappedWorker.runTask };
+    }
+    const saved_prof = telemetry.suspendBlockProfile();
+    exec.runBatch(tasks[0..workers]);
+    telemetry.resumeBlockProfile(saved_prof);
+    if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t_exec);
+
+    if (shared.rec_failure) |fail| {
+        recovery_failure_out.* = fail;
+        return null;
+    }
+    if (shared.build_err) return error.OutOfMemory;
+
+    var opened_commit_cp = false;
+    if (sm.journaled_state.account_cache.checkpoints.items.len == 0) {
+        try sm.checkpoint();
+        opened_commit_cp = true;
+    }
+    errdefer if (opened_commit_cp) sm.revert();
+    const commit_res = try commitOutcomes(allocator, sm, adapter, code_cache, inputs, outcomes, cfg, touched_accounts, receipts);
+    if (opened_commit_cp) sm.commit();
+    return commit_res;
+}
+
+fn buildSubsetSenderChains(
+    allocator: std.mem.Allocator,
+    inputs: []const TxInput,
+    subset: []const u32,
+    heads: []u32,
+    next: []?u32,
+) !usize {
+    const ChainInfo = struct { tail: u32, slot: u32 };
+    var last_by_sender = std.AutoHashMapUnmanaged([20]u8, ChainInfo).empty;
+    defer last_by_sender.deinit(allocator);
+    try last_by_sender.ensureTotalCapacity(allocator, @intCast(@min(subset.len, 2048)));
+    var count: usize = 0;
+    for (subset) |idx| {
+        const gop = try last_by_sender.getOrPut(allocator, inputs[idx].sender.bytes);
+        if (gop.found_existing) {
+            next[gop.value_ptr.tail] = idx;
+            gop.value_ptr.tail = idx;
+        } else {
+            heads[count] = idx;
+            gop.value_ptr.* = .{ .tail = idx, .slot = @intCast(count) };
+            count += 1;
+        }
+        next[idx] = null;
+    }
+    return count;
 }
 
 fn loadSpeculativeAccount(
@@ -443,6 +788,21 @@ fn executeTxSpeculative(
     input: *const TxInput,
     cfg: *const ParallelConfig,
 ) TxOutcome {
+    return executeTxSpeculativeOpts(arena, scratch, scratch_alloc, evm, base, mv, tx_idx, input, cfg, false);
+}
+
+fn executeTxSpeculativeOpts(
+    arena: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    scratch_alloc: std.mem.Allocator,
+    evm: *guillotine_backend.ReusableEvm,
+    base: *const parallel_state.BaseSnapshot,
+    mv: *parallel_state.MVMemory,
+    tx_idx: u32,
+    input: *const TxInput,
+    cfg: *const ParallelConfig,
+    allow_delta_sender: bool,
+) TxOutcome {
     const receipt_type = tx_encoding.envelopeReceiptType(input.decoded);
     if (input.impersonated_legacy or receipt_type == .eip7702) return .{ .force_serial = true };
     if (cfg.validate_tx_chain_id) {
@@ -467,7 +827,7 @@ fn executeTxSpeculative(
         .coinbase = cfg.block_ctx.block_coinbase.bytes,
         .scratch = scratch,
     };
-    return runSpeculativeBody(arena, evm, &spec, input, receipt_type, cfg) catch .{ .force_serial = true };
+    return runSpeculativeBody(arena, evm, &spec, input, receipt_type, cfg, allow_delta_sender) catch .{ .force_serial = true };
 }
 
 fn runSpeculativeBody(
@@ -477,6 +837,7 @@ fn runSpeculativeBody(
     input: *const TxInput,
     receipt_type: primitives.Receipt.TransactionType,
     cfg: *const ParallelConfig,
+    allow_delta_sender: bool,
 ) !TxOutcome {
     const tx = input.tx;
     const caller = input.sender;
@@ -484,7 +845,15 @@ fn runSpeculativeBody(
     if (sender_acct.curr.code.len != 0 and !(cfg.hardfork.isAtLeast(.PRAGUE) and isDelegation(sender_acct.curr.code))) {
         return .{ .force_serial = true };
     }
-    if (sender_acct.curr.nonce != tx.nonce) return .{ .force_serial = true };
+    const can_delta_sender = allow_delta_sender and
+        tx.to != null and
+        tx.value == 0 and
+        !caller.equals(tx.to.?) and
+        !caller.equals(cfg.block_ctx.block_coinbase);
+    const use_delta_sender = can_delta_sender and sender_acct.curr.nonce < tx.nonce;
+    if (!use_delta_sender and sender_acct.curr.nonce != tx.nonce) return .{ .force_serial = true };
+    const sender_code_hash = sender_acct.curr.code_hash;
+    const sender_has_code = sender_acct.curr.code.len != 0;
 
     const access_list = try accessListFromEnvelope(arena, tx_encoding.envelopeAccessList(input.decoded));
     const blob_hashes_opt = try tx_encoding.envelopeBlobVersionedHashBytes(arena, input.decoded);
@@ -497,6 +866,11 @@ fn runSpeculativeBody(
     try spec.setBalance(caller, balance_after_prepay);
     const next_nonce = std.math.add(u64, tx.nonce, 1) catch return .{ .force_serial = true };
     try spec.setNonce(caller, next_nonce);
+    if (use_delta_sender) {
+        spec.track_sender_evm_access = true;
+        spec.tracked_sender = caller.bytes;
+        spec.evm_accessed_sender = false;
+    }
 
     const target_code: []const u8 = if (tx.to) |to| try spec.getCode(to) else &.{};
     const is_fast_eoa = tx.to != null and target_code.len == 0 and
@@ -551,7 +925,9 @@ fn runSpeculativeBody(
         .borrow_reusable_result = true,
     }, speculativeAccountLoader(spec));
     defer result.deinit(arena);
+    spec.track_sender_evm_access = false;
     if (spec.host_err != null or spec.force_serial) return .{ .force_serial = true };
+    if (use_delta_sender and spec.evm_accessed_sender) return .{ .force_serial = true };
 
     const effective_gas_used = tx_processor.effectiveGasUsed(
         fees.charges.intrinsic + fees.budget.spent(result.gas_left, result.state_gas_left),
@@ -569,7 +945,8 @@ fn runSpeculativeBody(
 
     var write_accts = std.ArrayListUnmanaged(parallel_state.AccountWrite).empty;
     var write_slots = std.ArrayListUnmanaged(parallel_state.StorageWrite).empty;
-    try spec.publishWrites(&write_accts, &write_slots);
+    try spec.publishWritesExcluding(&write_accts, &write_slots, if (use_delta_sender) caller.bytes else null);
+    const delta_spend = charged_gas_wei + (fees.blob_gas_price * @as(u256, fees.blob_gas_used)) + tx.value;
 
     const spec_logs = try copySpecLogs(arena, result.logs);
     const bloom = computeSpecLogsBloom(spec_logs);
@@ -596,6 +973,12 @@ fn runSpeculativeBody(
         .read_has_storage = spec.read_has_storage.items,
         .write_accounts = write_accts.items,
         .write_storage = write_slots.items,
+        .delta_sender = use_delta_sender,
+        .delta_sender_expected_nonce = tx.nonce,
+        .delta_sender_total_cost = fees.total_cost,
+        .delta_sender_spend = delta_spend,
+        .delta_sender_code_hash = sender_code_hash,
+        .delta_sender_has_code = sender_has_code,
     };
 }
 
@@ -722,14 +1105,14 @@ fn commitOutcomes(
 
         const can_fast = !out.force_serial and
             (!out.accessed_coinbase or (!coinbase_touched and pending_coinbase_tip == 0)) and
-            (try validateOutcome(sm, adapter, code_cache, out, all_dirty, &dirty_accounts, &dirty_storage, &dirty_storage_addrs));
+            (try validateOutcome(sm, adapter, code_cache, inp.sender.bytes, out, all_dirty, &dirty_accounts, &dirty_storage, &dirty_storage_addrs));
 
         if (can_fast) {
             if (inp.tx.gas_limit > remaining_gas) return error.BlockGasLimitExceeded;
             if (remaining_blob) |rem_b| {
                 if (out.blob_gas_used > rem_b) return error.TooManyBlobs;
             }
-            try applyOutcomeWrites(allocator, sm, adapter, out, &dirty_accounts, &dirty_storage, &dirty_storage_addrs);
+            try applyOutcomeWrites(allocator, sm, adapter, inp.sender.bytes, out, &dirty_accounts, &dirty_storage, &dirty_storage_addrs);
             if (cfg.state_root_prep) |prep| {
                 streamAcceptedOutcome(prep, &inp, out);
             }
@@ -961,13 +1344,26 @@ fn validateOutcome(
     sm: *state_manager.StateManager,
     adapter: *host_adapter.HostAdapter,
     code_cache: ?*parallel_state.VerifiedCodeCache,
+    sender_bytes: [20]u8,
     out: *const TxOutcome,
     all_dirty: bool,
     dirty_accounts: *const std.AutoHashMapUnmanaged([20]u8, void),
     dirty_storage: *const DirtyStorageMap,
     dirty_storage_addrs: *const std.AutoHashMapUnmanaged([20]u8, void),
 ) !bool {
+    if (out.delta_sender) {
+        const saddr = primitives.Address{ .bytes = sender_bytes };
+        const acct = try sm.getAccountReadOnly(saddr);
+        if (acct.nonce != out.delta_sender_expected_nonce) return false;
+        if (acct.balance < out.delta_sender_total_cost) return false;
+        const code = try sm.getCode(saddr);
+        if (out.delta_sender_has_code != (code.len != 0)) return false;
+        if (out.delta_sender_has_code) {
+            if (!std.mem.eql(u8, &acct.code_hash, &out.delta_sender_code_hash)) return false;
+        }
+    }
     for (out.read_accounts) |r| {
+        if (out.delta_sender and std.mem.eql(u8, &r.address, &sender_bytes)) continue;
         if (r.from_base and !all_dirty and !dirty_accounts.contains(r.address)) continue;
         if (!try validateAccountRead(sm, r, code_cache)) return false;
     }
@@ -1038,11 +1434,20 @@ fn applyOutcomeWrites(
     allocator: std.mem.Allocator,
     sm: *state_manager.StateManager,
     adapter: *host_adapter.HostAdapter,
+    sender_bytes: [20]u8,
     out: *const TxOutcome,
     dirty_accounts: *std.AutoHashMapUnmanaged([20]u8, void),
     dirty_storage: *DirtyStorageMap,
     dirty_storage_addrs: *std.AutoHashMapUnmanaged([20]u8, void),
 ) !void {
+    if (out.delta_sender) {
+        const saddr = primitives.Address{ .bytes = sender_bytes };
+        try dirty_accounts.put(allocator, sender_bytes, {});
+        var acct = try sm.getAccountReadOnly(saddr);
+        acct.nonce = out.delta_sender_expected_nonce + 1;
+        acct.balance -= out.delta_sender_spend;
+        try sm.journaled_state.putAccount(saddr, acct);
+    }
     for (out.write_accounts) |w| {
         const addr = primitives.Address{ .bytes = w.address };
         try dirty_accounts.put(allocator, w.address, {});

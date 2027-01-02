@@ -719,6 +719,20 @@ pub const NativeFlatKv = struct {
             }
         }
 
+        // Pre-encode WAL payload + CRC32 outside write_mutex so large background
+        // flushes never stall foreground putBlock/promoteCanonicalChain WAL appends!
+        // activeWal().salt is immutable for the lifetime of the current segment
+        // (and flush_rwlock.lockShared() prevents WAL segment rotation!).
+        const hint_salt = self.activeWal().salt;
+        var stack_wal: [4096]u8 = undefined;
+        var wal_fba = std.heap.FixedBufferAllocator.init(&stack_wal);
+        const wal_est = @sizeOf(wal.RecordHeader) + (try wal.payloadLen(ops));
+        const use_stack_wal = wal_est <= stack_wal.len;
+        const wal_alloc = if (use_stack_wal) wal_fba.allocator() else self.allocator;
+        var local_wal = std.ArrayList(u8){};
+        defer if (!use_stack_wal) local_wal.deinit(self.allocator);
+        const prep_wal = try wal.Wal.prepareRecord(wal_alloc, &local_wal, ops, hint_salt);
+
         var order = BatchOrder{};
         var first_seq: u64 = 0;
         var last_seq: u64 = 0;
@@ -728,7 +742,7 @@ pub const NativeFlatKv = struct {
             }
             defer order.finish();
 
-            // Short critical section: allocate sequence range and write WAL record.
+            // Minimal critical section: allocate sequence range + single pwriteAll.
             {
                 self.write_mutex.lock();
                 defer self.write_mutex.unlock();
@@ -739,10 +753,9 @@ pub const NativeFlatKv = struct {
                 if (last_seq == std.math.maxInt(u64)) return error.Overflow;
                 first_seq = previous_seq + 1;
                 const active = self.activeWal();
-                try active.appendWithBuf(self.allocator, &self.wal_buf, ops, first_seq);
+                try active.appendPrepared(local_wal.items, prep_wal.payload_len, ops.len, first_seq, prep_wal.crc, prep_wal.salt);
                 if (sync) try active.sync(last_seq);
                 self.allocated_seq = last_seq;
-                if (self.wal_buf.capacity > 8 * 1024 * 1024) self.wal_buf.shrinkAndFree(self.allocator, 0);
             }
 
             // Patch relative sequences and link all non-meta columns in parallel (NO write_mutex held!).

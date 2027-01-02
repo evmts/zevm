@@ -6765,6 +6765,7 @@ fn materializeImportedBlock(
         for (receipts.items) |receipt| receipt.deinit(allocator);
         receipts.deinit(allocator);
     }
+    try receipts.ensureTotalCapacity(allocator, block.body.transactions.len);
 
     const import_pool: ?*ReceiptCommitment.Pool = if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled)
         if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.exec else null) else null
@@ -6802,6 +6803,11 @@ fn materializeImportedBlock(
     var streaming_opt: ?sender_recovery.StreamingRecovery = null;
     defer if (streaming_opt) |*sr| sr.deinit(allocator);
 
+    const want_overlapped_parallel = will_run_parallel_evm and
+        prepared.inputs.len >= 32 and
+        recovery_exec != null and
+        recovery_exec.?.parallelism() > 1;
+
     const want_streaming = !will_run_parallel_evm and
         options.trace == null and
         prepared.inputs.len >= sender_recovery.StreamingRecovery.MIN_TXS and
@@ -6828,7 +6834,7 @@ fn materializeImportedBlock(
             streaming_opt = null;
         }
     }
-    if (streaming_opt == null) {
+    if (streaming_opt == null and !want_overlapped_parallel) {
         prepared.recoverAll(hardfork, recovery_exec);
     }
 
@@ -6867,6 +6873,7 @@ fn materializeImportedBlock(
     defer prep_guard.deinit();
 
     var ran_parallel = false;
+    var recovered_senders_ready = !want_overlapped_parallel;
     if (comptime NodeRuntime.full_node_enabled and evm_backend.guillotine_supported) {
         if (will_run_parallel_evm and prepared.recovery_failure == null) {
             if (options.prewarm_target) |pt| {
@@ -6878,55 +6885,93 @@ fn materializeImportedBlock(
                             null)
                     else
                         null;
-                    const par_inputs = try allocator.alloc(parallel_exec.TxInput, block.body.transactions.len);
-                    defer allocator.free(par_inputs);
-                    for (block.body.transactions, 0..) |tx_data, i| {
-                        const decoded = prepared.inputs[i].decoded;
-                        const imp = !prepared.inputs[i].recover;
-                        const sender = if (imp) try recordedSender(original_receipts, i) else prepared.senders[i];
-                        par_inputs[i] = .{
-                            .decoded = decoded,
-                            .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
-                            .sender = sender,
-                            .raw = tx_data.raw,
-                            .impersonated_legacy = imp,
-                        };
+                    const par_cfg = parallel_exec.ParallelConfig{
+                        .block_hash = block.hash,
+                        .parent_hash = block.header.parent_hash,
+                        .block_number = block.header.number,
+                        .block_gas_limit = block.header.gas_limit,
+                        .max_block_blob_gas = max_block_blob_gas,
+                        .chain_id = chain_id,
+                        .validate_tx_chain_id = options.validate_tx_chain_id,
+                        .hardfork = hardfork,
+                        .block_ctx = block_ctx,
+                        .backend = options.backend,
+                        .reusable_evm = options.reusable_evm,
+                        .pq_precompiles = options.pq_precompiles,
+                        .record_touched = preserved_empty_accounts != null,
+                        .state_root_prep = state_root_prep,
+                    };
+                    if (want_overlapped_parallel) {
+                        if (try parallel_exec.executeBlockParallelOverlapped(
+                            allocator,
+                            sm,
+                            &adapter,
+                            &host.node.flat,
+                            host.exec.executor(),
+                            &host.parallel_pool,
+                            block.body.transactions,
+                            prepared.inputs,
+                            prepared.senders[0..prepared.inputs.len],
+                            original_receipts,
+                            par_cfg,
+                            if (preserved_empty_accounts != null) &touched_accounts else null,
+                            &receipts,
+                            &prepared.recovery_failure,
+                        )) |par_res| {
+                            cumulative_gas_used = par_res.cumulative_gas_used;
+                            cumulative_blob_gas_used = par_res.cumulative_blob_gas_used;
+                            next_log_index = par_res.next_log_index;
+                            ran_parallel = true;
+                            recovered_senders_ready = true;
+                        } else if (prepared.recovery_failure != null) {
+                            recovered_senders_ready = true;
+                        }
                     }
-                    if (try parallel_exec.executeBlockParallel(
-                        allocator,
-                        sm,
-                        &adapter,
-                        &host.node.flat,
-                        host.exec.executor(),
-                        &host.parallel_pool,
-                        par_inputs,
-                        .{
-                            .block_hash = block.hash,
-                            .parent_hash = block.header.parent_hash,
-                            .block_number = block.header.number,
-                            .block_gas_limit = block.header.gas_limit,
-                            .max_block_blob_gas = max_block_blob_gas,
-                            .chain_id = chain_id,
-                            .validate_tx_chain_id = options.validate_tx_chain_id,
-                            .hardfork = hardfork,
-                            .block_ctx = block_ctx,
-                            .backend = options.backend,
-                            .reusable_evm = options.reusable_evm,
-                            .pq_precompiles = options.pq_precompiles,
-                            .record_touched = preserved_empty_accounts != null,
-                            .state_root_prep = state_root_prep,
-                        },
-                        if (preserved_empty_accounts != null) &touched_accounts else null,
-                        &receipts,
-                    )) |par_res| {
-                        cumulative_gas_used = par_res.cumulative_gas_used;
-                        cumulative_blob_gas_used = par_res.cumulative_blob_gas_used;
-                        next_log_index = par_res.next_log_index;
-                        ran_parallel = true;
+                    if (!ran_parallel and prepared.recovery_failure == null) {
+                        if (!recovered_senders_ready) {
+                            prepared.recoverAll(hardfork, recovery_exec);
+                            recovered_senders_ready = true;
+                        }
+                        if (prepared.recovery_failure == null) {
+                            const par_inputs = try allocator.alloc(parallel_exec.TxInput, block.body.transactions.len);
+                            defer allocator.free(par_inputs);
+                            for (block.body.transactions, 0..) |tx_data, i| {
+                                const decoded = prepared.inputs[i].decoded;
+                                const imp = !prepared.inputs[i].recover;
+                                const sender = if (imp) try recordedSender(original_receipts, i) else prepared.senders[i];
+                                par_inputs[i] = .{
+                                    .decoded = decoded,
+                                    .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
+                                    .sender = sender,
+                                    .raw = tx_data.raw,
+                                    .impersonated_legacy = imp,
+                                };
+                            }
+                            if (try parallel_exec.executeBlockParallel(
+                                allocator,
+                                sm,
+                                &adapter,
+                                &host.node.flat,
+                                host.exec.executor(),
+                                &host.parallel_pool,
+                                par_inputs,
+                                par_cfg,
+                                if (preserved_empty_accounts != null) &touched_accounts else null,
+                                &receipts,
+                            )) |par_res| {
+                                cumulative_gas_used = par_res.cumulative_gas_used;
+                                cumulative_blob_gas_used = par_res.cumulative_blob_gas_used;
+                                next_log_index = par_res.next_log_index;
+                                ran_parallel = true;
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+    if (!ran_parallel and !recovered_senders_ready) {
+        prepared.recoverAll(hardfork, recovery_exec);
     }
 
     if (!ran_parallel) {
