@@ -389,7 +389,11 @@ pub const StreamingRecovery = struct {
     raw_txs: []const primitives.BlockBody.TransactionData,
     fork: primitives.Hardfork,
     senders: []primitives.Address,
-    tx_hashes: [][32]u8,
+    tx_hashes: []const [32]u8,
+    owned_tx_hashes: ?[][32]u8 = null,
+    precomputed_hashes: bool = false,
+    main_thread_helps: bool = true,
+    first_batch_size: usize = 8,
     batch_ready: []std.atomic.Value(u8),
     batch_failure: []?Failure,
     batch_size: usize,
@@ -411,13 +415,30 @@ pub const StreamingRecovery = struct {
         fork: primitives.Hardfork,
         senders: []primitives.Address,
         warm_kv: ?kv_mod.KvBackend,
+        precomputed_tx_hashes: ?[]const [32]u8,
+        main_thread_helps: bool,
     ) !StreamingRecovery {
         std.debug.assert(inputs.len == senders.len);
         std.debug.assert(inputs.len <= raw_txs.len);
         const batch_size = groupSize();
-        const num_batches = std.math.divCeil(usize, inputs.len, batch_size) catch 0;
-        const tx_hashes = try allocator.alloc([32]u8, inputs.len);
-        errdefer allocator.free(tx_hashes);
+        // On EVM-bound blocks (main_thread_helps == false), use a 4-tx prime batch 0
+        // so the main thread starts executing at ~85 us instead of waiting ~180 us.
+        const first_batch_size: usize = if (!main_thread_helps and inputs.len > 16 and batch_size > 4)
+            4
+        else
+            batch_size;
+        const num_batches: usize = if (inputs.len == 0)
+            0
+        else if (inputs.len <= first_batch_size)
+            1
+        else
+            1 + (std.math.divCeil(usize, inputs.len - first_batch_size, batch_size) catch 0);
+
+        const use_precomputed = precomputed_tx_hashes != null and precomputed_tx_hashes.?.len >= inputs.len;
+        const owned_tx_hashes: ?[][32]u8 = if (use_precomputed) null else try allocator.alloc([32]u8, inputs.len);
+        errdefer if (owned_tx_hashes) |b| allocator.free(b);
+        const tx_hashes: []const [32]u8 = if (use_precomputed) precomputed_tx_hashes.?[0..inputs.len] else owned_tx_hashes.?;
+
         const batch_ready = try allocator.alloc(std.atomic.Value(u8), num_batches);
         errdefer allocator.free(batch_ready);
         for (batch_ready) |*flag| flag.* = std.atomic.Value(u8).init(0);
@@ -432,6 +453,10 @@ pub const StreamingRecovery = struct {
             .fork = fork,
             .senders = senders,
             .tx_hashes = tx_hashes,
+            .owned_tx_hashes = owned_tx_hashes,
+            .precomputed_hashes = use_precomputed,
+            .main_thread_helps = main_thread_helps,
+            .first_batch_size = first_batch_size,
             .batch_ready = batch_ready,
             .batch_failure = batch_failure,
             .batch_size = batch_size,
@@ -447,9 +472,22 @@ pub const StreamingRecovery = struct {
 
     pub fn deinit(self: *StreamingRecovery, allocator: std.mem.Allocator) void {
         self.cancelAndDrain();
-        allocator.free(self.tx_hashes);
+        if (self.owned_tx_hashes) |b| allocator.free(b);
         allocator.free(self.batch_ready);
         allocator.free(self.batch_failure);
+    }
+
+    inline fn batchIndexForTx(self: *const StreamingRecovery, tx_index: usize) usize {
+        if (tx_index < self.first_batch_size) return 0;
+        return 1 + (tx_index - self.first_batch_size) / self.batch_size;
+    }
+
+    inline fn batchBounds(self: *const StreamingRecovery, batch_idx: usize) struct { start: usize, end: usize } {
+        if (batch_idx == 0) {
+            return .{ .start = 0, .end = @min(self.inputs.len, self.first_batch_size) };
+        }
+        const begin_idx = self.first_batch_size + (batch_idx - 1) * self.batch_size;
+        return .{ .start = begin_idx, .end = @min(self.inputs.len, begin_idx + self.batch_size) };
     }
 
     /// Launches background worker tasks onto `exec`. Returns `true` if at least
@@ -483,15 +521,19 @@ pub const StreamingRecovery = struct {
     /// Returns any recovery error specifically at `tx_index`.
     pub fn waitForTx(self: *StreamingRecovery, tx_index: usize) !void {
         std.debug.assert(tx_index < self.inputs.len);
-        const batch_idx = tx_index / self.batch_size;
-        if (tx_index % self.batch_size == 0) {
+        const batch_idx = self.batchIndexForTx(tx_index);
+        if (tx_index == 0 or (tx_index >= self.first_batch_size and (tx_index - self.first_batch_size) % self.batch_size == 0)) {
             self.consumer_batch.store(batch_idx, .release);
         }
         if (self.batch_ready[batch_idx].load(.acquire) == 0) {
             while (self.batch_ready[batch_idx].load(.acquire) == 0) {
-                const claimed = self.next_batch.fetchAdd(1, .monotonic);
-                if (claimed < self.num_batches) {
-                    self.recoverBatch(claimed);
+                if (self.main_thread_helps) {
+                    const claimed = self.next_batch.fetchAdd(1, .monotonic);
+                    if (claimed < self.num_batches) {
+                        self.recoverBatch(claimed);
+                    } else {
+                        std.atomic.spinLoopHint();
+                    }
                 } else {
                     std.atomic.spinLoopHint();
                 }
@@ -520,25 +562,29 @@ pub const StreamingRecovery = struct {
 
     fn recoverBatch(self: *StreamingRecovery, batch_idx: usize) void {
         std.debug.assert(batch_idx < self.num_batches);
-        const start_idx = batch_idx * self.batch_size;
-        const end_idx = @min(self.inputs.len, start_idx + self.batch_size);
-        if (comptime fast_keccak.simd4_beneficial) {
-            var i = start_idx;
-            while (i + 4 <= end_idx) : (i += 4) {
-                const digests = fast_keccak.hashSlices4(.{
-                    self.raw_txs[i].raw,
-                    self.raw_txs[i + 1].raw,
-                    self.raw_txs[i + 2].raw,
-                    self.raw_txs[i + 3].raw,
-                });
-                inline for (0..4) |lane| self.tx_hashes[i + lane] = digests[lane];
-            }
-            while (i < end_idx) : (i += 1) {
-                self.tx_hashes[i] = tx_encoding.transactionHash(self.raw_txs[i].raw);
-            }
-        } else {
-            for (self.tx_hashes[start_idx..end_idx], self.raw_txs[start_idx..end_idx]) |*tx_hash, tx| {
-                tx_hash.* = tx_encoding.transactionHash(tx.raw);
+        const bounds = self.batchBounds(batch_idx);
+        const start_idx = bounds.start;
+        const end_idx = bounds.end;
+        if (!self.precomputed_hashes) {
+            const dst_hashes = self.owned_tx_hashes.?;
+            if (comptime fast_keccak.simd4_beneficial) {
+                var i = start_idx;
+                while (i + 4 <= end_idx) : (i += 4) {
+                    const digests = fast_keccak.hashSlices4(.{
+                        self.raw_txs[i].raw,
+                        self.raw_txs[i + 1].raw,
+                        self.raw_txs[i + 2].raw,
+                        self.raw_txs[i + 3].raw,
+                    });
+                    inline for (0..4) |lane| dst_hashes[i + lane] = digests[lane];
+                }
+                while (i < end_idx) : (i += 1) {
+                    dst_hashes[i] = tx_encoding.transactionHash(self.raw_txs[i].raw);
+                }
+            } else {
+                for (dst_hashes[start_idx..end_idx], self.raw_txs[start_idx..end_idx]) |*tx_hash, tx| {
+                    tx_hash.* = tx_encoding.transactionHash(tx.raw);
+                }
             }
         }
         self.batch_failure[batch_idx] = recoverRange(
@@ -568,8 +614,9 @@ pub const StreamingRecovery = struct {
         batch_idx: usize,
         warm_scratch: *std.ArrayList(u8),
     ) void {
-        const start_idx = batch_idx * self.batch_size;
-        const end_idx = @min(self.inputs.len, start_idx + self.batch_size);
+        const bounds = self.batchBounds(batch_idx);
+        const start_idx = bounds.start;
+        const end_idx = bounds.end;
         var wi = start_idx;
         while (wi < end_idx) : (wi += 1) {
             if (self.cancel.load(.acquire)) return;

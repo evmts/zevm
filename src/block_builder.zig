@@ -1296,7 +1296,7 @@ fn computeIncludedTransactionsRoot(
     return primitives.TrieHash.trie_root(arena_alloc, keys, values);
 }
 
-const OrderedTrieNode = struct {
+pub const OrderedTrieNode = struct {
     buf: [33]u8 = undefined,
     len: u8 = 0,
     is_hash: bool = false,
@@ -1307,11 +1307,11 @@ const OrderedTrieNode = struct {
         .is_hash = false,
     };
 
-    inline fn slice(self: *const OrderedTrieNode) []const u8 {
+    pub inline fn slice(self: *const OrderedTrieNode) []const u8 {
         return self.buf[0..self.len];
     }
 
-    inline fn fromRawRlp(rlp: []const u8) OrderedTrieNode {
+    pub inline fn fromRawRlp(rlp: []const u8) OrderedTrieNode {
         var node: OrderedTrieNode = undefined;
         if (rlp.len < 32) {
             @memcpy(node.buf[0..rlp.len], rlp);
@@ -1328,24 +1328,24 @@ const OrderedTrieNode = struct {
     }
 };
 
-const RlpIndexKey = struct {
+pub const RlpIndexKey = struct {
     buf: [9]u8 = undefined,
     len: u8 = 0,
 
-    inline fn init(index: usize) RlpIndexKey {
+    pub inline fn init(index: usize) RlpIndexKey {
         var key: RlpIndexKey = undefined;
         key.len = @intCast(writeRlpUint(&key.buf, 0, @as(u64, @intCast(index))));
         return key;
     }
 
-    inline fn slice(self: *const RlpIndexKey) []const u8 {
+    pub inline fn slice(self: *const RlpIndexKey) []const u8 {
         return self.buf[0..self.len];
     }
 };
 
 /// Closed-form lexicographical ordering of RLP-encoded sequential indices `0..count-1`:
 /// `RLP(1..min(count-1,127)) = 0x01..0x7f`, then `RLP(0) = 0x80`, then `RLP(128..count-1) = 0x81..`.
-inline fn orderedIndexAtPos(pos: usize, count: usize) usize {
+pub inline fn orderedIndexAtPos(pos: usize, count: usize) usize {
     const zero_pos = @min(count, 128) - 1;
     if (pos < zero_pos) return pos + 1;
     if (pos == zero_pos) return 0;
@@ -1416,16 +1416,16 @@ fn writeOrderedHpRlpInto(key: []const u8, start_nib: usize, nib_len: usize, is_l
     return off + written;
 }
 
-const EncodedLeafRlp = struct {
+pub const EncodedLeafRlp = struct {
     slice: []const u8,
     heap: ?[]u8,
 
-    fn deinit(self: EncodedLeafRlp, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: EncodedLeafRlp, allocator: std.mem.Allocator) void {
         if (self.heap) |b| allocator.free(b);
     }
 };
 
-fn encodeOrderedLeafRlp(
+pub fn encodeOrderedLeafRlp(
     allocator: std.mem.Allocator,
     key: []const u8,
     start_nib: usize,
@@ -1449,7 +1449,7 @@ fn encodeOrderedLeafRlp(
     return .{ .slice = buf, .heap = heap_buf };
 }
 
-fn encodeOrderedLeafNode(
+pub fn encodeOrderedLeafNode(
     allocator: std.mem.Allocator,
     key: []const u8,
     start_nib: usize,
@@ -1629,7 +1629,7 @@ fn computeOrderedTrieRoot(
     return fast_keccak.hashScalar(root.slice());
 }
 
-fn orderedLeafStartNib(pos: usize, count: usize) usize {
+pub fn orderedLeafStartNib(pos: usize, count: usize) usize {
     if (count <= 1) return 0;
     const cur_key = RlpIndexKey.init(orderedIndexAtPos(pos, count));
     var max_lcp: usize = 0;
@@ -1834,6 +1834,13 @@ pub fn computeRawTransactionsRootParallel(
         }
     };
     return computeOrderedTrieRootParallel(RawTxSource, allocator, exec, .{ .txs = transactions }, transactions.len);
+}
+
+pub fn finalizeOrderedTrieRoot(leaves: []const OrderedTrieNode) [32]u8 {
+    if (leaves.len == 0) return primitives.BlockHeader.EMPTY_TRANSACTIONS_ROOT;
+    const root = patricializePrehashedRange(leaves, leaves.len, 0, leaves.len, 0);
+    if (root.is_hash) return root.buf[1..33].*;
+    return fast_keccak.hashScalar(root.slice());
 }
 
 pub fn computeReceiptsRoot(

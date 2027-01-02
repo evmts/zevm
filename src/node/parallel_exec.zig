@@ -145,6 +145,7 @@ pub const ParallelConfig = struct {
     record_touched: bool,
     force_parallel: bool = false,
     state_root_prep: ?*block_commit.StateRootPrep = null,
+    precomputed_tx_hashes: ?[]const [32]u8 = null,
 };
 
 pub const ParallelResult = struct {
@@ -517,7 +518,10 @@ fn executeBlockParallelPipelined(
                 self.cfg,
                 true,
             );
-            self.heavy_outcomes[slot].tx_hash = tx_encoding.transactionHash(self.inputs[idx].raw);
+            self.heavy_outcomes[slot].tx_hash = if (self.cfg.precomputed_tx_hashes) |hashes|
+                hashes[idx]
+            else
+                tx_encoding.transactionHash(self.inputs[idx].raw);
             self.heavy_done[slot].store(1, .release);
         }
 
@@ -525,7 +529,9 @@ fn executeBlockParallelPipelined(
             const start = c * chunk_size;
             const end = @min(self.light_indices.len, start + chunk_size);
             const slice = self.light_indices[start..end];
-            if (comptime fast_keccak.simd4_beneficial) {
+            if (self.cfg.precomputed_tx_hashes) |hashes| {
+                for (slice) |idx| self.light_tx_hashes[idx] = hashes[idx];
+            } else if (comptime fast_keccak.simd4_beneficial) {
                 var k: usize = 0;
                 while (k + 4 <= slice.len) : (k += 4) {
                     const digests = fast_keccak.hashSlices4(.{

@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sender_recovery = @import("../node/sender_recovery.zig");
+const fast_keccak = @import("../fast_keccak.zig");
 const crypto = @import("crypto");
 const jsonrpc = @import("jsonrpc");
 const log = @import("../log.zig");
@@ -1405,6 +1406,7 @@ const EngineNewPayload = struct {
     /// mismatch yields `INVALID` rather than `-32602`.
     expected_blob_versioned_hashes: ?std.json.Value = null,
     predecoded_inputs: ?[]sender_recovery.Input = null,
+    precomputed_tx_hashes: ?[]const [32]u8 = null,
     decode_alloc: std.mem.Allocator = undefined,
 
     fn deinit(self: *EngineNewPayload) void {
@@ -1486,7 +1488,7 @@ fn dispatchEngineMethod(
                 else => return err,
             };
         }
-        const imported = try rt.importEnginePayloadBlockTrustedTxsRootWithDecoded(payload.block, payload.requests_hash, payload.predecoded_inputs);
+        const imported = try rt.importEnginePayloadBlockTrustedTxsRootWithDecoded(payload.block, payload.requests_hash, payload.predecoded_inputs, payload.precomputed_tx_hashes);
         return enginePayloadStatusFromImport(allocator, imported);
     }
     if (isEngineGetPayloadMethod(method_name)) {
@@ -2164,7 +2166,8 @@ fn parseEngineNewPayloadWithExecutor(
     else
         null;
 
-    const transactions_root = try block_builder.computeRawTransactionsRootParallel(allocator, exec, transactions);
+    const transactions_root = parsed_txs.transactions_root orelse
+        try block_builder.computeRawTransactionsRootParallel(allocator, exec, transactions);
     const parent_beacon_block_root = if (version >= 3)
         try rpc_parse.parseHash32Value(items[2])
     else
@@ -2224,6 +2227,7 @@ fn parseEngineNewPayloadWithExecutor(
         .requests_hash = requests_hash,
         .expected_blob_versioned_hashes = if (version >= 3) items[1] else null,
         .predecoded_inputs = predecoded,
+        .precomputed_tx_hashes = parsed_txs.tx_hashes,
         .decode_alloc = decode_alloc,
     };
 }
@@ -2296,6 +2300,8 @@ fn parseFixedHexBytesValue(
 const ParsedEngineTransactions = struct {
     transactions: []const primitives.BlockBody.TransactionData,
     predecoded_inputs: ?[]sender_recovery.Input = null,
+    tx_hashes: ?[]const [32]u8 = null,
+    transactions_root: ?[32]u8 = null,
     decode_alloc: std.mem.Allocator = undefined,
 
     fn deinit(self: *ParsedEngineTransactions) void {
@@ -2346,24 +2352,99 @@ fn parseEnginePayloadTransactionsWithExecutor(
             const workers = @min(max_chunks, @min(@as(usize, @intCast(par)), items.len / 16));
             if (workers > 1) {
                 const predecoded = try decode_alloc.alloc(sender_recovery.Input, items.len);
+                const tx_hashes = try allocator.alloc([32]u8, items.len);
+                const leaves = try allocator.alloc(block_builder.OrderedTrieNode, items.len);
                 const Chunk = struct {
                     items: []const std.json.Value,
                     txs: []const primitives.BlockBody.TransactionData,
                     predecoded: []sender_recovery.Input,
+                    tx_hashes: [][32]u8,
+                    leaves: []block_builder.OrderedTrieNode,
+                    count: usize,
                     decode_alloc: std.mem.Allocator,
                     start: usize,
                     end: usize,
                     decoded_end: usize = 0,
                     failed: bool = false,
                     decode_failed: bool = false,
+                    leaf_failed: bool = false,
 
                     fn run(raw: *anyopaque) void {
                         const self: *@This() = @ptrCast(@alignCast(raw));
                         self.decoded_end = self.start;
-                        var i = self.start;
-                        while (i < self.end) : (i += 1) {
-                            const dst = @constCast(self.txs[i].raw);
-                            rpc_parse.decodeHexDataInto(self.items[i], dst) catch {
+                        var pos = self.start;
+                        if (comptime fast_keccak.simd4_beneficial) {
+                            var stacks: [4][1024]u8 = undefined;
+                            while (pos + 4 <= self.end) : (pos += 4) {
+                                var idxs: [4]usize = undefined;
+                                var raw_slices: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                                var rlps = [_]block_builder.EncodedLeafRlp{.{ .slice = &.{}, .heap = null }} ** 4;
+                                defer for (rlps) |r| r.deinit(self.decode_alloc);
+                                var hash_lanes: [4]usize = undefined;
+                                var hash_slices: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                                var hash_n: usize = 0;
+
+                                inline for (0..4) |lane| {
+                                    const p = pos + lane;
+                                    const idx = block_builder.orderedIndexAtPos(p, self.count);
+                                    idxs[lane] = idx;
+                                    const dst = @constCast(self.txs[idx].raw);
+                                    rpc_parse.decodeHexDataInto(self.items[idx], dst) catch {
+                                        self.failed = true;
+                                        return;
+                                    };
+                                    tx_encoding.requireCanonicalEnvelope(dst) catch {
+                                        self.failed = true;
+                                        return;
+                                    };
+                                    raw_slices[lane] = dst;
+                                    if (!self.decode_failed) {
+                                        if (tx_encoding.decodeEnvelope(self.decode_alloc, dst)) |env| {
+                                            self.predecoded[idx] = .{ .decoded = env };
+                                            self.decoded_end = p + 1;
+                                        } else |_| {
+                                            self.decode_failed = true;
+                                        }
+                                    }
+                                    const key = block_builder.RlpIndexKey.init(idx);
+                                    const level = block_builder.orderedLeafStartNib(p, self.count);
+                                    rlps[lane] = block_builder.encodeOrderedLeafRlp(self.decode_alloc, key.slice(), level, dst, &stacks[lane]) catch {
+                                        self.leaf_failed = true;
+                                        return;
+                                    };
+                                    if (rlps[lane].slice.len < 32) {
+                                        self.leaves[p] = block_builder.OrderedTrieNode.fromRawRlp(rlps[lane].slice);
+                                    } else {
+                                        hash_lanes[hash_n] = p;
+                                        hash_slices[hash_n] = rlps[lane].slice;
+                                        hash_n += 1;
+                                    }
+                                }
+                                // 4-way AVX2 tx_hashes while tx.raw is L1-hot!
+                                const tx_digests = fast_keccak.hashSlices4(raw_slices);
+                                inline for (0..4) |lane| self.tx_hashes[idxs[lane]] = tx_digests[lane];
+                                // 4-way AVX2 txsRoot leaves while leaf RLP is L1-hot!
+                                if (hash_n == 4) {
+                                    const leaf_digests = fast_keccak.hashSlices4(hash_slices);
+                                    inline for (0..4) |lane| {
+                                        var node: block_builder.OrderedTrieNode = undefined;
+                                        node.buf[0] = 0xa0;
+                                        @memcpy(node.buf[1..33], &leaf_digests[lane]);
+                                        node.len = 33;
+                                        node.is_hash = true;
+                                        self.leaves[hash_lanes[lane]] = node;
+                                    }
+                                } else {
+                                    for (0..hash_n) |k| {
+                                        self.leaves[hash_lanes[k]] = block_builder.OrderedTrieNode.fromRawRlp(hash_slices[k]);
+                                    }
+                                }
+                            }
+                        }
+                        while (pos < self.end) : (pos += 1) {
+                            const idx = block_builder.orderedIndexAtPos(pos, self.count);
+                            const dst = @constCast(self.txs[idx].raw);
+                            rpc_parse.decodeHexDataInto(self.items[idx], dst) catch {
                                 self.failed = true;
                                 return;
                             };
@@ -2373,12 +2454,19 @@ fn parseEnginePayloadTransactionsWithExecutor(
                             };
                             if (!self.decode_failed) {
                                 if (tx_encoding.decodeEnvelope(self.decode_alloc, dst)) |env| {
-                                    self.predecoded[i] = .{ .decoded = env };
-                                    self.decoded_end = i + 1;
+                                    self.predecoded[idx] = .{ .decoded = env };
+                                    self.decoded_end = pos + 1;
                                 } else |_| {
                                     self.decode_failed = true;
                                 }
                             }
+                            self.tx_hashes[idx] = tx_encoding.transactionHash(dst);
+                            const key = block_builder.RlpIndexKey.init(idx);
+                            const level = block_builder.orderedLeafStartNib(pos, self.count);
+                            self.leaves[pos] = block_builder.encodeOrderedLeafNode(self.decode_alloc, key.slice(), level, dst) catch {
+                                self.leaf_failed = true;
+                                return;
+                            };
                         }
                     }
                 };
@@ -2391,6 +2479,9 @@ fn parseEnginePayloadTransactionsWithExecutor(
                         .items = items,
                         .txs = transactions,
                         .predecoded = predecoded,
+                        .tx_hashes = tx_hashes,
+                        .leaves = leaves,
+                        .count = items.len,
                         .decode_alloc = decode_alloc,
                         .start = begin,
                         .end = end,
@@ -2401,24 +2492,43 @@ fn parseEnginePayloadTransactionsWithExecutor(
                 par_exec.runBatch(tasks[0..workers]);
                 var any_failed = false;
                 var any_decode_failed = false;
+                var any_leaf_failed = false;
                 for (chunks[0..workers]) |chunk| {
                     if (chunk.failed) any_failed = true;
                     if (chunk.decode_failed) any_decode_failed = true;
+                    if (chunk.leaf_failed) any_leaf_failed = true;
                 }
-                if (any_failed or any_decode_failed) {
+                if (any_failed or any_leaf_failed) {
                     for (chunks[0..workers]) |chunk| {
                         var j = chunk.start;
                         while (j < chunk.decoded_end) : (j += 1) {
-                            predecoded[j].decoded.deinit(decode_alloc);
+                            predecoded[block_builder.orderedIndexAtPos(j, items.len)].decoded.deinit(decode_alloc);
                         }
                     }
                     decode_alloc.free(predecoded);
                     if (any_failed) return error.InvalidParams;
-                    return .{ .transactions = transactions };
+                    return error.OutOfMemory;
+                }
+                const tx_root = block_builder.finalizeOrderedTrieRoot(leaves);
+                if (any_decode_failed) {
+                    for (chunks[0..workers]) |chunk| {
+                        var j = chunk.start;
+                        while (j < chunk.decoded_end) : (j += 1) {
+                            predecoded[block_builder.orderedIndexAtPos(j, items.len)].decoded.deinit(decode_alloc);
+                        }
+                    }
+                    decode_alloc.free(predecoded);
+                    return .{
+                        .transactions = transactions,
+                        .tx_hashes = tx_hashes,
+                        .transactions_root = tx_root,
+                    };
                 }
                 return .{
                     .transactions = transactions,
                     .predecoded_inputs = predecoded,
+                    .tx_hashes = tx_hashes,
+                    .transactions_root = tx_root,
                     .decode_alloc = decode_alloc,
                 };
             }

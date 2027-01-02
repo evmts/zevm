@@ -5083,7 +5083,7 @@ pub const NodeRuntime = struct {
         payload_block: primitives.Block.Block,
         requests_hash: ?[32]u8,
     ) anyerror!EnginePayloadImportResult {
-        return self.importEnginePayloadBlockWithOptions(payload_block, requests_hash, null, null);
+        return self.importEnginePayloadBlockWithOptions(payload_block, requests_hash, null, null, null);
     }
 
     /// Like `importEnginePayloadBlock`, for callers (such as Engine API JSON-RPC
@@ -5099,6 +5099,7 @@ pub const NodeRuntime = struct {
             requests_hash,
             payload_block.header.transactions_root,
             null,
+            null,
         );
     }
 
@@ -5107,12 +5108,14 @@ pub const NodeRuntime = struct {
         payload_block: primitives.Block.Block,
         requests_hash: ?[32]u8,
         predecoded_inputs: ?[]const sender_recovery.Input,
+        precomputed_tx_hashes: ?[]const [32]u8,
     ) anyerror!EnginePayloadImportResult {
         return self.importEnginePayloadBlockWithOptions(
             payload_block,
             requests_hash,
             payload_block.header.transactions_root,
             predecoded_inputs,
+            precomputed_tx_hashes,
         );
     }
 
@@ -5122,6 +5125,7 @@ pub const NodeRuntime = struct {
         requests_hash: ?[32]u8,
         precomputed_transactions_root: ?[32]u8,
         predecoded_inputs: ?[]const sender_recovery.Input,
+        precomputed_tx_hashes: ?[]const [32]u8,
     ) anyerror!EnginePayloadImportResult {
         var block = payload_block;
         var block_scope = telemetry.BlockScope.begin(.engine_new_payload, block.header.number);
@@ -5347,6 +5351,7 @@ pub const NodeRuntime = struct {
                     null,
                 .precomputed_transactions_root = precomputed_transactions_root,
                 .predecoded_inputs = predecoded_inputs,
+                .precomputed_tx_hashes = precomputed_tx_hashes,
                 .precomputed_recent_hashes = precomputed_recent_hashes,
                 .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
@@ -6582,6 +6587,7 @@ const MaterializeImportedBlockOptions = struct {
     /// Optional precomputed transactions root (from Engine payload reconstruction).
     precomputed_transactions_root: ?[32]u8 = null,
     predecoded_inputs: ?[]const sender_recovery.Input = null,
+    precomputed_tx_hashes: ?[]const [32]u8 = null,
     /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
     precomputed_recent_hashes: ?[]const [32]u8 = null,
     /// Optional advisory prewarmer target fired once txs are decoded & senders recovered.
@@ -6746,6 +6752,7 @@ fn materializeImportedBlock(
 
     var touched_accounts = std.AutoHashMap(primitives.Address, void).init(allocator);
     defer touched_accounts.deinit();
+    const track_touched_accounts = preserved_empty_accounts != null and preserved_empty_accounts.?.count() > 0;
 
     const block_evm = block_builder.BlockEvm{
         .backend = options.backend,
@@ -6842,6 +6849,12 @@ fn materializeImportedBlock(
             if (options.prewarm_target) |pt| (if (pt.rt.full) |host| host.kv.backend() else null) else null
         else
             null;
+        var contract_call_count: usize = 0;
+        for (prepared.inputs) |inp| {
+            const ltx = tx_encoding.envelopeToLegacyLikeTx(inp.decoded);
+            if (ltx.to == null or ltx.data.len > 0) contract_call_count += 1;
+        }
+        const is_evm_bound_stream = contract_call_count * 2 >= prepared.inputs.len;
         streaming_opt = try sender_recovery.StreamingRecovery.init(
             allocator,
             prepared.inputs,
@@ -6849,6 +6862,8 @@ fn materializeImportedBlock(
             hardfork,
             prepared.senders[0..prepared.inputs.len],
             warm_kv,
+            options.precomputed_tx_hashes,
+            !is_evm_bound_stream,
         );
         if (!streaming_opt.?.start(recovery_exec.?)) {
             streaming_opt.?.deinit(allocator);
@@ -6919,8 +6934,9 @@ fn materializeImportedBlock(
                         .backend = options.backend,
                         .reusable_evm = options.reusable_evm,
                         .pq_precompiles = options.pq_precompiles,
-                        .record_touched = preserved_empty_accounts != null,
+                        .record_touched = track_touched_accounts,
                         .state_root_prep = state_root_prep,
+                        .precomputed_tx_hashes = options.precomputed_tx_hashes,
                     };
                     if (want_overlapped_parallel) {
                         if (try parallel_exec.executeBlockParallelOverlapped(
@@ -6935,7 +6951,7 @@ fn materializeImportedBlock(
                             prepared.senders[0..prepared.inputs.len],
                             original_receipts,
                             par_cfg,
-                            if (preserved_empty_accounts != null) &touched_accounts else null,
+                            if (track_touched_accounts) &touched_accounts else null,
                             &receipts,
                             &prepared.recovery_failure,
                         )) |par_res| {
@@ -6977,7 +6993,7 @@ fn materializeImportedBlock(
                                 &host.parallel_pool,
                                 par_inputs,
                                 par_cfg,
-                                if (preserved_empty_accounts != null) &touched_accounts else null,
+                                if (track_touched_accounts) &touched_accounts else null,
                                 &receipts,
                             )) |par_res| {
                                 cumulative_gas_used = par_res.cumulative_gas_used;
@@ -7017,6 +7033,8 @@ fn materializeImportedBlock(
                 }
             }
         }
+        try receipts.ensureTotalCapacity(allocator, block.body.transactions.len);
+
         var serial_pending_coinbase: u256 = 0;
         var serial_coinbase_touched = false;
         for (block.body.transactions, 0..) |transaction_data, tx_index| {
@@ -7049,7 +7067,9 @@ fn materializeImportedBlock(
             defer allocator.free(access_list);
             const blob_versioned_hashes = try tx_encoding.envelopeBlobVersionedHashBytes(allocator, decoded);
             defer if (blob_versioned_hashes) |hashes| allocator.free(hashes);
-            const canonical_tx_hash = if (streaming_opt) |*sr|
+            const canonical_tx_hash = if (options.precomputed_tx_hashes) |hashes|
+                hashes[tx_index]
+            else if (streaming_opt) |*sr|
                 sr.tx_hashes[tx_index]
             else
                 tx_encoding.transactionHash(transaction_data.raw);
@@ -7100,7 +7120,7 @@ fn materializeImportedBlock(
                     .remaining_block_gas = remaining_block_gas,
                     .remaining_block_blob_gas = remaining_block_blob_gas,
                     .canonical_tx_hash = canonical_tx_hash,
-                    .touched_accounts = if (preserved_empty_accounts != null) &touched_accounts else null,
+                    .touched_accounts = if (track_touched_accounts) &touched_accounts else null,
                     .reusable_evm = options.reusable_evm,
                     .pq_precompiles = options.pq_precompiles,
                     .skip_outer_checkpoint = !trace_this,
@@ -7157,8 +7177,9 @@ fn materializeImportedBlock(
                 next_log_index += 1;
             }
 
-            try receipts.append(allocator, receipt);
+            receipts.appendAssumeCapacity(receipt);
             receipt_owned = false;
+
         }
         if (serial_coinbase_touched) {
             try flushSerialCoinbase(sm, &adapter, block_ctx.block_coinbase, hardfork, &serial_pending_coinbase, &serial_coinbase_touched);
