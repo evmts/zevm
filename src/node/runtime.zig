@@ -5233,9 +5233,20 @@ pub const NodeRuntime = struct {
         defer temp_receipt_index.deinit(self.allocator);
         var temp_log_index = log_index_mod.LogIndex.init();
         defer temp_log_index.deinit(self.allocator);
+        var receipt_log_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer receipt_log_arena.deinit();
+        var receipt_logs_in_arena = false;
         var captured = engine_pending.CapturedBlock{};
         var captured_owned = true;
-        defer if (captured_owned) captured.deinit(self.allocator);
+        defer if (captured_owned) {
+            if (receipt_logs_in_arena) {
+                self.allocator.free(captured.receipts);
+                if (captured.diff) |*diff| diff.deinit(self.allocator);
+                captured = .{};
+            } else {
+                captured.deinit(self.allocator);
+            }
+        };
 
         var full_sm_ptr: if (light_only_build) void else ?*state_manager.StateManager = if (light_only_build) {} else null;
         defer if (comptime !light_only_build) {
@@ -5353,6 +5364,8 @@ pub const NodeRuntime = struct {
                 .predecoded_inputs = predecoded_inputs,
                 .precomputed_tx_hashes = precomputed_tx_hashes,
                 .precomputed_recent_hashes = precomputed_recent_hashes,
+                .receipt_logs_arena = if (using_full) &receipt_log_arena else null,
+                .receipt_logs_in_arena = if (using_full) &receipt_logs_in_arena else null,
                 .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
                     null
@@ -6578,6 +6591,8 @@ const MaterializeImportedBlockOptions = struct {
     /// Caller guarantees this trie covers the exact pre-block state and
     /// will invalidate it if execution or a later persistence step fails.
     continuous_account_trie: bool = false,
+    receipt_logs_arena: ?*std.heap.ArenaAllocator = null,
+    receipt_logs_in_arena: ?*bool = null,
     /// Transfer execution output to the caller and leave the receipt and log indexes untouched.
     capture: ?engine_pending.CaptureTarget = null,
     /// Optional pre-encoded stage bundle populated concurrently with state-root merkleization.
@@ -6785,9 +6800,12 @@ fn materializeImportedBlock(
     }
     if (active_prof) |p| p.system_calls_pre_ns +|= telemetry.elapsedNs(t_sys_pre);
 
+    var receipts_use_arena = false;
     var receipts = std.ArrayList(primitives.Receipt.Receipt){};
     defer {
-        for (receipts.items) |receipt| receipt.deinit(allocator);
+        if (!receipts_use_arena) {
+            for (receipts.items) |receipt| receipt.deinit(allocator);
+        }
         receipts.deinit(allocator);
     }
     try receipts.ensureTotalCapacity(allocator, block.body.transactions.len);
@@ -7012,6 +7030,10 @@ fn materializeImportedBlock(
     }
 
     if (!ran_parallel) {
+        receipts_use_arena = options.trace == null and options.receipt_logs_arena != null;
+        if (receipts_use_arena) {
+            if (options.receipt_logs_in_arena) |flag| flag.* = true;
+        }
         if (streaming_opt == null) {
             if (comptime !zevm_build_options.light_only_wasm and NodeRuntime.full_node_enabled) {
                 if (options.prewarm_target) |pt| {
@@ -7086,9 +7108,10 @@ fn materializeImportedBlock(
                 false;
             var output: []u8 = &.{};
             defer allocator.free(output);
+            const can_lazy_cb_in_evm = options.backend == .guillotine and options.trace == null and tx.to != null and hardfork.isAtLeast(.SPURIOUS_DRAGON);
             const may_observe_coinbase = trace_this or
                 tx.to == null or
-                tx.data.len > 0 or
+                (!can_lazy_cb_in_evm and tx.data.len > 0) or
                 sender.equals(block_ctx.block_coinbase) or
                 (if (tx.to) |to| to.equals(block_ctx.block_coinbase) else true);
             if (serial_coinbase_touched and may_observe_coinbase) {
@@ -7126,10 +7149,11 @@ fn materializeImportedBlock(
                     .skip_outer_checkpoint = !trace_this,
                     .pending_coinbase_tip = if (!trace_this and hardfork.isAtLeast(.SPURIOUS_DRAGON)) &serial_pending_coinbase else null,
                     .coinbase_touched = if (!trace_this and hardfork.isAtLeast(.SPURIOUS_DRAGON)) &serial_coinbase_touched else null,
+                    .receipt_allocator = if (receipts_use_arena) options.receipt_logs_arena.?.allocator() else null,
                 },
             );
             var receipt_owned = true;
-            errdefer if (receipt_owned) receipt.deinit(allocator);
+            errdefer if (receipt_owned and !receipts_use_arena) receipt.deinit(allocator);
 
             if (trace_this) {
                 const trace = options.trace.?;

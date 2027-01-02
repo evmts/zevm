@@ -108,6 +108,8 @@ pub const ExecutionRequest = struct {
     /// the next call on that `ReusableEvm` or its `deinit`), avoiding a
     /// redundant heap copy.
     borrow_reusable_result: bool = false,
+    pending_coinbase_tip: ?*u256 = null,
+    coinbase_touched: ?*bool = null,
 };
 
 /// Backend-neutral execution outcome. `output` and `logs` are owned by the
@@ -124,6 +126,8 @@ pub const ExecutionResult = struct {
     logs: []const guillotine_mini.Log = &.{},
     created_address: ?primitives.Address = null,
     owned: bool = true,
+    accessed_coinbase: bool = true,
+    caller_modified: bool = true,
 
     pub const Fields = struct {
         success: bool,
@@ -135,6 +139,8 @@ pub const ExecutionResult = struct {
         refund_counter: u64 = 0,
         logs: []const guillotine_mini.Log = &.{},
         created_address: ?primitives.Address = null,
+        accessed_coinbase: bool = true,
+        caller_modified: bool = true,
     };
 
     /// Deep-copies `fields.output` and `fields.logs` into `allocator`.
@@ -153,6 +159,8 @@ pub const ExecutionResult = struct {
             .logs = logs,
             .created_address = fields.created_address,
             .owned = true,
+            .accessed_coinbase = fields.accessed_coinbase,
+            .caller_modified = fields.caller_modified,
         };
     }
 

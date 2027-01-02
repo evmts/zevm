@@ -245,6 +245,10 @@ pub const HostDatabase = struct {
     borrowed_topics: std.ArrayListUnmanaged(u256) = .empty,
     borrowed_data: std.ArrayListUnmanaged(u8) = .empty,
     borrowed_output: std.ArrayListUnmanaged(u8) = .empty,
+    coinbase: [20]u8 = [_]u8{0} ** 20,
+    coinbase_accessed: bool = false,
+    pending_coinbase_tip: ?*u256 = null,
+    coinbase_touched: ?*bool = null,
 
     pub fn init(allocator: std.mem.Allocator) HostDatabase {
         return .{
@@ -406,10 +410,13 @@ pub const HostDatabase = struct {
         self.snapshots.clearRetainingCapacity();
         self.undo_log.clearRetainingCapacity();
         self.next_snapshot_id = 1;
+        self.coinbase_accessed = false;
+        self.pending_coinbase_tip = null;
+        self.coinbase_touched = null;
         self.bumpStorageEpoch();
         self.bumpSnapshotEpoch();
         self.resetHotCode();
-        _ = self.code_arena.reset(.retain_capacity);
+        if (self.code_arena.state.buffer_list.first != null) _ = self.code_arena.reset(.retain_capacity);
     }
 
     fn recordOom(self: *HostDatabase) void {
@@ -549,10 +556,49 @@ pub const HostDatabase = struct {
         };
     }
 
+    fn flushPendingCoinbaseIfNeeded(self: *HostDatabase, host: guillotine_mini.HostInterface) void {
+        self.coinbase_accessed = true;
+        const tip_ptr = self.pending_coinbase_tip orelse return;
+        const touched_ptr = self.coinbase_touched orelse return;
+        if (!touched_ptr.*) return;
+        const tip = tip_ptr.*;
+        tip_ptr.* = 0;
+        touched_ptr.* = false;
+        const cb_addr = primitives.Address{ .bytes = self.coinbase };
+        if (host_adapter.HostAdapter.fromHostInterface(host)) |adapter| {
+            const sm = adapter.state;
+            if (tip > 0) {
+                var acct = sm.getAccountReadOnly(cb_addr) catch {
+                    if (adapter.host_error == null) adapter.host_error = .out_of_memory;
+                    return;
+                };
+                acct.balance = std.math.add(u256, acct.balance, tip) catch {
+                    if (adapter.host_error == null) adapter.host_error = .out_of_memory;
+                    return;
+                };
+                sm.journaled_state.putAccount(cb_addr, acct) catch {
+                    if (adapter.host_error == null) adapter.host_error = .out_of_memory;
+                    return;
+                };
+            } else if (self.hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
+                const acct = sm.getAccountReadOnly(cb_addr) catch return;
+                if (acct.balance == 0 and acct.nonce == 0 and isEmptyCodeHash(acct.code_hash)) {
+                    host.deleteAccount(cb_addr);
+                }
+            }
+        } else if (tip > 0) {
+            const cur = host.getBalance(cb_addr);
+            host.setBalance(cb_addr, cur +| tip);
+        }
+    }
+
     fn loadAccountFromHost(self: *HostDatabase, address: [20]u8) Error!?guillotine.Account {
         if (self.accounts.get(address)) |cached| return cached;
 
         const host = self.host orelse return null;
+        if (std.mem.eql(u8, &address, &self.coinbase)) {
+            self.flushPendingCoinbaseIfNeeded(host);
+        }
         const addr = primitives.Address{ .bytes = address };
 
         var loaded: ?guillotine.Account = null;
@@ -1460,6 +1506,9 @@ fn prepareTxContextWithReuse(
     reuse_hashes: bool,
 ) PreparedTxContext {
     db.resetForTx(request.host, request.hardfork, request.to, request.code);
+    db.coinbase = request.block_context.block_coinbase.bytes;
+    db.pending_coinbase_tip = request.pending_coinbase_tip;
+    db.coinbase_touched = request.coinbase_touched;
 
     const recent = request.block_context.block_hashes;
     const hash_count = @min(recent.len, 256);
@@ -1639,6 +1688,8 @@ pub fn executeOnEvm(
     else
         .other_halt;
     const refund_counter: u64 = if (call_result.success) evm.gas_refund_counter else 0;
+    const accessed_coinbase = db.coinbase_accessed;
+    const caller_modified = if (call_result.success) db.accounts.contains(request.caller.bytes) else false;
 
     if (request.borrow_reusable_result) {
         const borrowed_out: []const u8 = if (result_output.len > 0) blk: {
@@ -1672,6 +1723,8 @@ pub fn executeOnEvm(
             .logs = db.borrowed_logs.items,
             .created_address = call_result.created_address,
             .owned = false,
+            .accessed_coinbase = accessed_coinbase,
+            .caller_modified = caller_modified,
         };
     }
 
@@ -1694,6 +1747,8 @@ pub fn executeOnEvm(
         .refund_counter = refund_counter,
         .logs = gm_logs,
         .created_address = call_result.created_address,
+        .accessed_coinbase = accessed_coinbase,
+        .caller_modified = caller_modified,
     });
 }
 
@@ -1772,10 +1827,12 @@ fn preWarmAccessList(
     if (request.to) |to| {
         _ = evm.access_list.access_address(to) catch return error.OutOfMemory;
         if (comptime fork.isAtLeast(.PRAGUE)) {
-            const to_acc = evm.database.get_account(to.bytes) catch |err| return mapDbError(err);
-            if (to_acc) |acc| {
-                if (acc.delegated_address) |delegate| {
-                    _ = evm.access_list.access_address(delegate) catch return error.OutOfMemory;
+            if (request.code.len == 23) {
+                const to_acc = evm.database.get_account(to.bytes) catch |err| return mapDbError(err);
+                if (to_acc) |acc| {
+                    if (acc.delegated_address) |delegate| {
+                        _ = evm.access_list.access_address(delegate) catch return error.OutOfMemory;
+                    }
                 }
             }
         }

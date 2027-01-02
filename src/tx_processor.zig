@@ -127,6 +127,7 @@ pub const ProcessTransactionOptions = struct {
     /// pure EOA transfers that never touch the coinbase address.
     pending_coinbase_tip: ?*u256 = null,
     coinbase_touched: ?*bool = null,
+    receipt_allocator: ?std.mem.Allocator = null,
     /// EIP-161 touch set. When set, a transaction that completes adds every
     /// account it touched outside nested EVM calls: the sender, the block
     /// beneficiary (fee settlement touches it even when the tip is zero),
@@ -1049,6 +1050,8 @@ pub fn processTransactionWithOptions(
             .reusable_evm = options.reusable_evm,
             .capture_output = options.capture_output != null,
             .borrow_reusable_result = options.reusable_evm != null,
+            .pending_coinbase_tip = if (options.backend == .guillotine and options.inspector == null) options.pending_coinbase_tip else null,
+            .coinbase_touched = if (options.backend == .guillotine and options.inspector == null) options.coinbase_touched else null,
         }) catch |err| return switch (err) {
             error.OutOfMemory => TxError.OutOfMemory,
             error.EvmInitError => TxError.EvmInitError,
@@ -1099,9 +1102,14 @@ pub fn processTransactionWithOptions(
     const blob_gas_refund_wei = std.math.sub(u256, prepaid_blob_gas_cost, charged_blob_gas_wei) catch return TxError.StateError;
     const total_refund_wei = std.math.add(u256, gas_refund_wei, blob_gas_refund_wei) catch return TxError.StateError;
     if (total_refund_wei > 0) {
-        var post_caller = sm.getAccountReadOnly(caller) catch |err| return stateError(err);
-        post_caller.balance = std.math.add(u256, post_caller.balance, total_refund_wei) catch return TxError.StateError;
-        sm.journaled_state.putAccount(caller, post_caller) catch |err| return stateError(err);
+        if (!result.caller_modified and authorizations.len == 0 and tx.value == 0 and !caller.equals(block_ctx.block_coinbase) and (tx.to == null or !caller.equals(tx.to.?))) {
+            caller_acct.balance = std.math.add(u256, caller_acct.balance, total_refund_wei) catch return TxError.StateError;
+            sm.journaled_state.putAccount(caller, caller_acct) catch |err| return stateError(err);
+        } else {
+            var post_caller = sm.getAccountReadOnly(caller) catch |err| return stateError(err);
+            post_caller.balance = std.math.add(u256, post_caller.balance, total_refund_wei) catch return TxError.StateError;
+            sm.journaled_state.putAccount(caller, post_caller) catch |err| return stateError(err);
+        }
     }
 
     // EIP-1559 settlement: coinbase only earns the priority tip
@@ -1110,7 +1118,16 @@ pub fn processTransactionWithOptions(
     // to the legacy "all of gas_price goes to the miner" behavior.
     const priority_per_gas: u256 = if (effective_gas_price > base_fee) effective_gas_price - base_fee else 0;
     const coinbase_payment = std.math.mul(u256, priority_per_gas, effective_gas_used_u256) catch return TxError.StateError;
-    if (coinbase_payment > 0) {
+    const can_defer_contract_cb = options.pending_coinbase_tip != null and
+        options.coinbase_touched != null and
+        !result.accessed_coinbase and
+        hardfork.isAtLeast(.SPURIOUS_DRAGON) and
+        !caller.equals(block_ctx.block_coinbase) and
+        (tx.to == null or !tx.to.?.equals(block_ctx.block_coinbase));
+    if (can_defer_contract_cb) {
+        options.pending_coinbase_tip.?.* = std.math.add(u256, options.pending_coinbase_tip.?.*, coinbase_payment) catch return TxError.StateError;
+        options.coinbase_touched.?.* = true;
+    } else if (coinbase_payment > 0) {
         var cb_acct = sm.getAccountReadOnly(block_ctx.block_coinbase) catch |err| return stateError(err);
         cb_acct.balance = std.math.add(u256, cb_acct.balance, coinbase_payment) catch return TxError.StateError;
         sm.journaled_state.putAccount(block_ctx.block_coinbase, cb_acct) catch |err| return stateError(err);
@@ -1138,14 +1155,15 @@ pub fn processTransactionWithOptions(
         }
     }
 
-    const logs = try allocateEventLogs(allocator, result.logs);
-    errdefer {
+    const log_alloc = options.receipt_allocator orelse allocator;
+    const logs = try allocateEventLogs(log_alloc, result.logs);
+    errdefer if (options.receipt_allocator == null) {
         for (logs) |event_log| {
             allocator.free(event_log.topics);
             allocator.free(event_log.data);
         }
         allocator.free(logs);
-    }
+    };
 
     const tx_hash: primitives.Hash.Hash = options.canonical_tx_hash orelse try computeLegacyTxHash(allocator, tx);
 
