@@ -17,6 +17,7 @@ const tx_processor = @import("../tx_processor.zig");
 const transaction_gas = @import("../transaction_gas.zig");
 const blob_fee = @import("../blob_fee.zig");
 const telemetry = @import("../telemetry.zig");
+const fast_keccak = @import("../fast_keccak.zig");
 const sender_recovery = @import("sender_recovery.zig");
 const executor_mod = @import("../platform/executor.zig");
 const flat_db = @import("../flat/flat_db.zig");
@@ -424,6 +425,406 @@ pub fn executeBlockParallel(
     return commit_res;
 }
 
+fn executeBlockParallelPipelined(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    adapter: *host_adapter.HostAdapter,
+    base: *const parallel_state.BaseSnapshot,
+    exec: executor_mod.Executor,
+    pool: *WorkerPool,
+    workers: usize,
+    inputs: []TxInput,
+    rec_inputs: []const sender_recovery.Input,
+    senders: []primitives.Address,
+    heavy_indices: []const u32,
+    light_indices: []const u32,
+    cfg: ParallelConfig,
+    touched_accounts: ?*std.AutoHashMap(primitives.Address, void),
+    receipts: *std.ArrayList(primitives.Receipt.Receipt),
+    recovery_failure_out: *?sender_recovery.Failure,
+) !?ParallelResult {
+    const n = inputs.len;
+    const chunk_size: usize = 8;
+    const total_rec_chunks = (light_indices.len + chunk_size - 1) / chunk_size;
+
+    const tx_heavy_slot = try allocator.alloc(u32, n);
+    defer allocator.free(tx_heavy_slot);
+    @memset(tx_heavy_slot, std.math.maxInt(u32));
+    for (heavy_indices, 0..) |idx, slot| {
+        tx_heavy_slot[idx] = @intCast(slot);
+    }
+
+    const tx_light_chunk = try allocator.alloc(u32, n);
+    defer allocator.free(tx_light_chunk);
+    @memset(tx_light_chunk, std.math.maxInt(u32));
+    for (light_indices, 0..) |idx, pos| {
+        tx_light_chunk[idx] = @intCast(pos / chunk_size);
+    }
+
+    const light_chunk_ready = try allocator.alloc(std.atomic.Value(u8), total_rec_chunks);
+    defer allocator.free(light_chunk_ready);
+    for (light_chunk_ready) |*f| f.* = std.atomic.Value(u8).init(0);
+
+    const heavy_done = try allocator.alloc(std.atomic.Value(u8), heavy_indices.len);
+    defer allocator.free(heavy_done);
+    for (heavy_done) |*f| f.* = std.atomic.Value(u8).init(0);
+
+    const heavy_outcomes = try allocator.alloc(TxOutcome, heavy_indices.len);
+    defer allocator.free(heavy_outcomes);
+
+    const light_tx_hashes = try allocator.alloc([32]u8, n);
+    defer allocator.free(light_tx_hashes);
+
+    var mv = parallel_state.MVMemory.init(workerAlloc(allocator));
+    defer mv.deinit();
+
+    const PipeShared = struct {
+        pool: *WorkerPool,
+        base: *const parallel_state.BaseSnapshot,
+        mv: *parallel_state.MVMemory,
+        inputs: []TxInput,
+        rec_inputs: []const sender_recovery.Input,
+        senders: []primitives.Address,
+        heavy_indices: []const u32,
+        light_indices: []const u32,
+        heavy_outcomes: []TxOutcome,
+        heavy_done: []std.atomic.Value(u8),
+        light_chunk_ready: []std.atomic.Value(u8),
+        light_tx_hashes: [][32]u8,
+        cfg: *const ParallelConfig,
+        total_rec_chunks: usize,
+        next_heavy: std.atomic.Value(usize) align(64) = .init(0),
+        next_rec_chunk: std.atomic.Value(usize) align(64) = .init(0),
+        cancel: std.atomic.Value(bool) align(64) = .init(false),
+        fail_mutex: std.Thread.Mutex = .{},
+        rec_failure: ?sender_recovery.Failure = null,
+
+        fn runHeavySlot(self: *@This(), worker_id: usize, slot: usize) void {
+            const evm = &self.pool.evms[worker_id];
+            const arena = self.pool.arenas[worker_id].allocator();
+            const scratch = &self.pool.scratches[worker_id];
+            const scratch_alloc = workerAlloc(self.pool.allocator);
+            const idx = self.heavy_indices[slot];
+            self.heavy_outcomes[slot] = executeTxSpeculativeOpts(
+                arena,
+                scratch,
+                scratch_alloc,
+                evm,
+                self.base,
+                self.mv,
+                idx,
+                &self.inputs[idx],
+                self.cfg,
+                true,
+            );
+            self.heavy_outcomes[slot].tx_hash = tx_encoding.transactionHash(self.inputs[idx].raw);
+            self.heavy_done[slot].store(1, .release);
+        }
+
+        fn runLightChunk(self: *@This(), c: usize) void {
+            const start = c * chunk_size;
+            const end = @min(self.light_indices.len, start + chunk_size);
+            const slice = self.light_indices[start..end];
+            if (comptime fast_keccak.simd4_beneficial) {
+                var k: usize = 0;
+                while (k + 4 <= slice.len) : (k += 4) {
+                    const digests = fast_keccak.hashSlices4(.{
+                        self.inputs[slice[k]].raw,
+                        self.inputs[slice[k + 1]].raw,
+                        self.inputs[slice[k + 2]].raw,
+                        self.inputs[slice[k + 3]].raw,
+                    });
+                    inline for (0..4) |lane| {
+                        self.light_tx_hashes[slice[k + lane]] = digests[lane];
+                    }
+                }
+                while (k < slice.len) : (k += 1) {
+                    self.light_tx_hashes[slice[k]] = tx_encoding.transactionHash(self.inputs[slice[k]].raw);
+                }
+            } else {
+                for (slice) |idx| {
+                    self.light_tx_hashes[idx] = tx_encoding.transactionHash(self.inputs[idx].raw);
+                }
+            }
+            if (sender_recovery.recoverSelectedIndices(self.rec_inputs, slice, self.cfg.hardfork, self.senders)) |fail| {
+                self.fail_mutex.lock();
+                if (self.rec_failure == null or fail.index < self.rec_failure.?.index) {
+                    self.rec_failure = fail;
+                }
+                self.fail_mutex.unlock();
+                self.light_chunk_ready[c].store(2, .release);
+            } else {
+                for (slice) |idx| {
+                    if (self.rec_inputs[idx].recover) self.inputs[idx].sender = self.senders[idx];
+                }
+                self.light_chunk_ready[c].store(1, .release);
+            }
+        }
+    };
+
+    var shared = PipeShared{
+        .pool = pool,
+        .base = base,
+        .mv = &mv,
+        .inputs = inputs,
+        .rec_inputs = rec_inputs,
+        .senders = senders,
+        .heavy_indices = heavy_indices,
+        .light_indices = light_indices,
+        .heavy_outcomes = heavy_outcomes,
+        .heavy_done = heavy_done,
+        .light_chunk_ready = light_chunk_ready,
+        .light_tx_hashes = light_tx_hashes,
+        .cfg = &cfg,
+        .total_rec_chunks = total_rec_chunks,
+    };
+
+    const PipeWorker = struct {
+        worker_id: usize,
+        s: *PipeShared,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const s = self.s;
+            while (!s.cancel.load(.acquire)) {
+                const h = s.next_heavy.fetchAdd(1, .monotonic);
+                if (h >= s.heavy_indices.len) break;
+                s.runHeavySlot(self.worker_id, h);
+            }
+            while (!s.cancel.load(.acquire)) {
+                const c = s.next_rec_chunk.fetchAdd(1, .monotonic);
+                if (c >= s.total_rec_chunks) break;
+                s.runLightChunk(c);
+            }
+        }
+    };
+
+    const bg_workers = workers - 1;
+    var wctxs: [max_workers]PipeWorker = undefined;
+    var spawned: usize = 0;
+    const saved_prof = telemetry.suspendBlockProfile();
+    for (0..bg_workers) |i| {
+        wctxs[i] = .{ .worker_id = i + 1, .s = &shared };
+        if (exec.spawnAdvisory(.{ .ctx = @ptrCast(&wctxs[i]), .run = PipeWorker.run })) {
+            spawned += 1;
+        }
+    }
+    telemetry.resumeBlockProfile(saved_prof);
+
+    var workers_active = spawned > 0;
+    defer {
+        if (workers_active) {
+            shared.cancel.store(true, .release);
+            exec.drain();
+            workers_active = false;
+        }
+    }
+
+    var opened_commit_cp = false;
+    if (sm.journaled_state.account_cache.checkpoints.items.len == 0) {
+        try sm.checkpoint();
+        opened_commit_cp = true;
+    }
+    errdefer if (opened_commit_cp) sm.revert();
+
+    const prof = telemetry.currentBlockProfile();
+    const t_pipe = if (prof != null) telemetry.nowNs() else 0;
+    try receipts.ensureUnusedCapacity(allocator, n);
+
+    var cumulative_gas: u64 = 0;
+    var cumulative_blob_gas: u64 = 0;
+    var next_log_index: u32 = 0;
+    var pending_coinbase_tip: u256 = 0;
+    var coinbase_touched = false;
+    var committed_parallel: usize = 0;
+    var reexecuted_serial: usize = 0;
+
+    // Dummy empty dirty maps for validateOutcome/applyOutcomeWrites (all_dirty = true).
+    var dummy_dirty_accounts = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dummy_dirty_accounts.deinit(allocator);
+    var dummy_dirty_storage = DirtyStorageMap.empty;
+    defer dummy_dirty_storage.deinit(allocator);
+    var dummy_dirty_storage_addrs = std.AutoHashMapUnmanaged([20]u8, void).empty;
+    defer dummy_dirty_storage_addrs.deinit(allocator);
+
+    if (cfg.state_root_prep) |prep| {
+        if (n > 0) prep.pushAccount(cfg.block_ctx.block_coinbase.bytes);
+    }
+
+    const code_cache = pool.code_cache;
+    for (0..n) |tx_index| {
+        const remaining_gas = std.math.sub(u64, cfg.block_gas_limit, cumulative_gas) catch
+            return error.BlockGasLimitExceeded;
+        const remaining_blob: ?u64 = if (cfg.max_block_blob_gas) |max_blob|
+            std.math.sub(u64, max_blob, cumulative_blob_gas) catch return error.TooManyBlobs
+        else
+            null;
+
+        const h_slot = tx_heavy_slot[tx_index];
+        if (h_slot == std.math.maxInt(u32)) {
+            // Light transaction: wait for its recovery chunk, helping recover if needed.
+            const c = tx_light_chunk[tx_index];
+            var st = light_chunk_ready[c].load(.acquire);
+            while (st == 0) {
+                const claimed = shared.next_rec_chunk.fetchAdd(1, .monotonic);
+                if (claimed < total_rec_chunks) {
+                    shared.runLightChunk(claimed);
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+                st = light_chunk_ready[c].load(.acquire);
+            }
+            if (st == 2) {
+                // Ensure all earlier chunks complete so we report the exact lowest failing index.
+                var prev: usize = 0;
+                while (prev < c) : (prev += 1) {
+                    while (light_chunk_ready[prev].load(.acquire) == 0) {
+                        std.atomic.spinLoopHint();
+                    }
+                }
+                shared.cancel.store(true, .release);
+                if (workers_active) {
+                    exec.drain();
+                    workers_active = false;
+                }
+                if (opened_commit_cp) {
+                    sm.revert();
+                    opened_commit_cp = false;
+                }
+                shared.fail_mutex.lock();
+                recovery_failure_out.* = shared.rec_failure;
+                shared.fail_mutex.unlock();
+                return null;
+            }
+
+            const inp = &inputs[tx_index];
+            const may_observe_coinbase = inp.tx.to == null or
+                inp.tx.data.len > 0 or
+                inp.sender.equals(cfg.block_ctx.block_coinbase) or
+                (inp.tx.to != null and inp.tx.to.?.equals(cfg.block_ctx.block_coinbase));
+            if (may_observe_coinbase) {
+                try flushPendingCoinbase(sm, adapter, cfg.block_ctx.block_coinbase, &pending_coinbase_tip, &coinbase_touched);
+            }
+            try executeSerialPipelined(
+                allocator,
+                sm,
+                adapter,
+                inp,
+                light_tx_hashes[tx_index],
+                cfg,
+                tx_index,
+                remaining_gas,
+                remaining_blob,
+                touched_accounts,
+                if (may_observe_coinbase) null else &pending_coinbase_tip,
+                if (may_observe_coinbase) null else &coinbase_touched,
+                &cumulative_gas,
+                &cumulative_blob_gas,
+                &next_log_index,
+                receipts,
+            );
+            if (cfg.state_root_prep) |prep| {
+                prep.pushAccount(inp.sender.bytes);
+                if (inp.tx.to) |to| prep.pushAccount(to.bytes);
+                prep.wakeWorker();
+            }
+            reexecuted_serial += 1;
+        } else {
+            // Heavy transaction: wait for worker outcome (helping claim any unclaimed heavy work).
+            while (heavy_done[h_slot].load(.acquire) == 0) {
+                const claimed_h = shared.next_heavy.fetchAdd(1, .monotonic);
+                if (claimed_h < heavy_indices.len) {
+                    const sprof = telemetry.suspendBlockProfile();
+                    shared.runHeavySlot(0, claimed_h);
+                    telemetry.resumeBlockProfile(sprof);
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+            }
+            const inp = &inputs[tx_index];
+            const out = &heavy_outcomes[h_slot];
+            const can_fast = !out.force_serial and
+                (!out.accessed_coinbase or (!coinbase_touched and pending_coinbase_tip == 0)) and
+                (try validateOutcome(sm, adapter, code_cache, inp.sender.bytes, out, true, &dummy_dirty_accounts, &dummy_dirty_storage, &dummy_dirty_storage_addrs));
+            if (can_fast) {
+                if (inp.tx.gas_limit > remaining_gas) return error.BlockGasLimitExceeded;
+                if (remaining_blob) |rem_b| {
+                    if (out.blob_gas_used > rem_b) return error.TooManyBlobs;
+                }
+                try applyOutcomeWrites(allocator, sm, adapter, inp.sender.bytes, out, &dummy_dirty_accounts, &dummy_dirty_storage, &dummy_dirty_storage_addrs);
+                if (cfg.state_root_prep) |prep| {
+                    streamAcceptedOutcome(prep, inp, out);
+                }
+                if (touched_accounts) |touched| {
+                    try touched.put(inp.sender, {});
+                    try touched.put(cfg.block_ctx.block_coinbase, {});
+                    if (out.success) {
+                        if (inp.tx.to) |to| try touched.put(to, {});
+                    }
+                }
+                pending_coinbase_tip = std.math.add(u256, pending_coinbase_tip, out.coinbase_tip) catch
+                    return error.StateError;
+                coinbase_touched = true;
+                cumulative_gas = std.math.add(u64, cumulative_gas, out.gas_used) catch return error.GasOverflow;
+                cumulative_blob_gas = std.math.add(u64, cumulative_blob_gas, out.blob_gas_used) catch
+                    return error.TooManyBlobs;
+                const receipt = try buildCommittedReceipt(
+                    allocator,
+                    inp,
+                    out,
+                    cfg,
+                    tx_index,
+                    cumulative_gas,
+                    &next_log_index,
+                );
+                errdefer receipt.deinit(allocator);
+                receipts.appendAssumeCapacity(receipt);
+                committed_parallel += 1;
+            } else {
+                try flushPendingCoinbase(sm, adapter, cfg.block_ctx.block_coinbase, &pending_coinbase_tip, &coinbase_touched);
+                if (cfg.state_root_prep) |prep| {
+                    streamFallbackHints(prep, inp, out);
+                }
+                try executeSerialFallback(
+                    allocator,
+                    sm,
+                    adapter,
+                    inp,
+                    out.tx_hash,
+                    cfg,
+                    tx_index,
+                    remaining_gas,
+                    remaining_blob,
+                    touched_accounts,
+                    &cumulative_gas,
+                    &cumulative_blob_gas,
+                    &next_log_index,
+                    receipts,
+                );
+                reexecuted_serial += 1;
+            }
+        }
+    }
+
+    try flushPendingCoinbase(sm, adapter, cfg.block_ctx.block_coinbase, &pending_coinbase_tip, &coinbase_touched);
+    if (workers_active) {
+        exec.drain();
+        workers_active = false;
+    }
+    if (opened_commit_cp) {
+        sm.commit();
+        opened_commit_cp = false;
+    }
+    if (prof) |p| p.evm_exec_ns +|= telemetry.elapsedNs(t_pipe);
+    return .{
+        .cumulative_gas_used = cumulative_gas,
+        .cumulative_blob_gas_used = cumulative_blob_gas,
+        .next_log_index = next_log_index,
+        .committed_parallel = committed_parallel,
+        .reexecuted_serial = reexecuted_serial,
+    };
+}
+
 
 /// Overlapped Block-STM + signature recovery for mixed blocks (e.g. a few heavy
 /// contract/precompile txs + 50-500 light txs).
@@ -534,6 +935,31 @@ pub fn executeBlockParallelOverlapped(
         base_cache.reset();
         code_cache.maybeRotate();
         pool.resetArenas(workers);
+    }
+
+    // Fast pipelined path: detach BaseSnapshot from `sm` so workers execute heavy
+    // txs + recover light txs concurrently while the main thread executes light
+    // txs directly onto `sm` in block order (zero MVMemory overhead & zero
+    // serial conflict re-execution on mixed blocks).
+    if (workers >= 2 and try base.detachFromSm(pool.arenas[0].allocator(), &pool.scratches[0], workerAlloc(allocator))) {
+        return try executeBlockParallelPipelined(
+            allocator,
+            sm,
+            adapter,
+            &base,
+            exec,
+            pool,
+            workers,
+            inputs,
+            rec_inputs,
+            senders,
+            heavy_indices.items,
+            light_indices.items,
+            cfg,
+            touched_accounts,
+            receipts,
+            recovery_failure_out,
+        );
     }
 
     var mv = parallel_state.MVMemory.init(workerAlloc(allocator));
@@ -1510,6 +1936,31 @@ fn executeSerialFallback(
     next_log_index: *u32,
     receipts: *std.ArrayList(primitives.Receipt.Receipt),
 ) !void {
+    return executeSerialPipelined(
+        allocator, sm, adapter, inp, tx_hash, cfg, tx_index,
+        remaining_gas, remaining_blob, touched_accounts, null, null,
+        cumulative_gas, cumulative_blob_gas, next_log_index, receipts,
+    );
+}
+
+fn executeSerialPipelined(
+    allocator: std.mem.Allocator,
+    sm: *state_manager.StateManager,
+    adapter: *host_adapter.HostAdapter,
+    inp: *const TxInput,
+    tx_hash: [32]u8,
+    cfg: ParallelConfig,
+    tx_index: usize,
+    remaining_gas: u64,
+    remaining_blob: ?u64,
+    touched_accounts: ?*std.AutoHashMap(primitives.Address, void),
+    pending_coinbase_tip: ?*u256,
+    coinbase_touched: ?*bool,
+    cumulative_gas: *u64,
+    cumulative_blob_gas: *u64,
+    next_log_index: *u32,
+    receipts: *std.ArrayList(primitives.Receipt.Receipt),
+) !void {
     if (cfg.validate_tx_chain_id and !inp.impersonated_legacy) {
         if (tx_encoding.envelopeChainId(inp.decoded)) |tx_chain_id| {
             if (tx_chain_id != cfg.chain_id) return error.InvalidTransactionChainId;
@@ -1548,6 +1999,8 @@ fn executeSerialFallback(
             .touched_accounts = touched_accounts,
             .reusable_evm = cfg.reusable_evm,
             .pq_precompiles = cfg.pq_precompiles,
+            .pending_coinbase_tip = pending_coinbase_tip,
+            .coinbase_touched = coinbase_touched,
         },
     );
     var receipt_owned = true;

@@ -444,6 +444,7 @@ pub const BaseSnapshot = struct {
     flat: ?*const flat_db.FlatDb,
     tip_node: ?*const flat_layer.BlockLayer,
     has_backend: bool,
+    sm_detached: bool = false,
     code_cache: ?*VerifiedCodeCache = null,
     base_cache: ?*BaseCache = null,
 
@@ -463,6 +464,54 @@ pub const BaseSnapshot = struct {
             .tip_node = tip_node,
             .has_backend = has_backend,
         };
+    }
+
+    /// Snapshots any pre-block dirty `StateManager` overlay entries (typically 0-2
+    /// EIP-4788/2935 system-call accounts/slots) into `base_cache` and detaches
+    /// from `sm` so worker threads read ONLY `base_cache` and immutable `FlatDb`
+    /// while the main thread concurrently executes and mutates `sm`.
+    pub fn detachFromSm(
+        self: *BaseSnapshot,
+        arena: std.mem.Allocator,
+        scratch: *std.ArrayList(u8),
+        scratch_alloc: std.mem.Allocator,
+    ) !bool {
+        if (comptime zevm_build_options.light_only_wasm) return false;
+        if (!self.has_backend or self.flat == null) return false;
+        const cache = self.base_cache orelse return false;
+        const journal = &self.sm.journaled_state;
+        if (journal.deleted_accounts.map.count() != 0) return false;
+        if (journal.contract_cache.cache.count() != 0) return false;
+        if (journal.cleared_storage_accounts.map.count() != 0) return false;
+
+        var acct_it = journal.account_cache.cache.iterator();
+        while (acct_it.next()) |entry| {
+            const addr = entry.key_ptr.*;
+            const loaded = try self.resolveOverlayAccount(addr, entry.value_ptr.*, null, arena, scratch, scratch_alloc);
+            _ = cache.putAccount(addr.bytes, loaded.account, !loaded.stable_for_base_cache);
+        }
+        var stor_it = journal.storage_cache.cache.iterator();
+        while (stor_it.next()) |entry| {
+            const addr = entry.key_ptr.*;
+            var has_nonzero = false;
+            var slot_it = entry.value_ptr.iterator();
+            while (slot_it.next()) |se| {
+                cache.putStorage(addr.bytes, se.key_ptr.*, se.value_ptr.*);
+                if (se.value_ptr.* != 0) has_nonzero = true;
+            }
+            if (has_nonzero) {
+                cache.putHasStorage(addr.bytes, true);
+            } else {
+                const has_any = try self.loadHasStorageUncached(addr, scratch, scratch_alloc);
+                cache.putHasStorage(addr.bytes, has_any);
+            }
+            if (cache.getAccount(addr.bytes) == null) {
+                const loaded = try self.loadAccountUncached(addr, arena, scratch, scratch_alloc);
+                _ = cache.putAccount(addr.bytes, loaded.account, !loaded.stable_for_base_cache);
+            }
+        }
+        self.sm_detached = true;
+        return true;
     }
 
     const RawCode = struct {
@@ -489,8 +538,10 @@ pub const BaseSnapshot = struct {
     ) !RawCode {
         if (isEmptyHash(code_hash)) return .{ .bytes = &.{}, .from_scratch = false };
         if (comptime !zevm_build_options.light_only_wasm) {
-            if (self.sm.journaled_state.read_code_cache.get(code_hash)) |code| {
-                return .{ .bytes = code, .from_scratch = false };
+            if (!self.sm_detached) {
+                if (self.sm.journaled_state.read_code_cache.get(code_hash)) |code| {
+                    return .{ .bytes = code, .from_scratch = false };
+                }
             }
         }
         if (self.flat) |fdb| {
@@ -584,6 +635,28 @@ pub const BaseSnapshot = struct {
         scratch: *std.ArrayList(u8),
         scratch_alloc: std.mem.Allocator,
     ) !LoadedBaseAccount {
+        if (self.sm_detached) {
+            if (comptime !zevm_build_options.light_only_wasm) {
+                if (self.flat) |fdb| {
+                    const rec = (try fdb.getAccountConst(
+                        self.tip_node,
+                        addr.bytes,
+                        scratch,
+                        scratch_alloc,
+                    )) orelse return .{};
+                    return self.buildBackendAccount(
+                        rec.balance,
+                        rec.nonce,
+                        rec.code_hash,
+                        rec.storage_root,
+                        arena,
+                        scratch,
+                        scratch_alloc,
+                    );
+                }
+            }
+            return .{};
+        }
         const journal = &self.sm.journaled_state;
         const overlay_acct = journal.account_cache.cache.get(addr);
         const overlay_code = journal.contract_cache.cache.get(addr);
@@ -789,6 +862,14 @@ pub const BaseSnapshot = struct {
         scratch: *std.ArrayList(u8),
         scratch_alloc: std.mem.Allocator,
     ) !u256 {
+        if (self.sm_detached) {
+            if (comptime !zevm_build_options.light_only_wasm) {
+                if (self.flat) |fdb| {
+                    return fdb.getStorageConst(self.tip_node, addr.bytes, slot, scratch, scratch_alloc);
+                }
+            }
+            return 0;
+        }
         const journal = &self.sm.journaled_state;
         if (journal.storage_cache.cache.get(addr)) |slots| {
             if (slots.get(slot)) |val| return val;
@@ -828,6 +909,14 @@ pub const BaseSnapshot = struct {
         scratch: *std.ArrayList(u8),
         scratch_alloc: std.mem.Allocator,
     ) !bool {
+        if (self.sm_detached) {
+            if (comptime !zevm_build_options.light_only_wasm) {
+                if (self.flat) |fdb| {
+                    return fdb.hasStorageConst(self.tip_node, addr.bytes, scratch, scratch_alloc);
+                }
+            }
+            return false;
+        }
         const journal = &self.sm.journaled_state;
         if (journal.storage_cache.cache.getPtr(addr)) |slots| {
             var it = slots.valueIterator();

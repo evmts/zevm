@@ -39,6 +39,7 @@ pub const ImportStats = struct {
 pub const OwnedBlockBody = struct {
     block_hash: [32]u8 = primitives.Hash.ZERO,
     header_extra_data: ?[]u8 = null,
+    tx_slab: ?[]u8 = null,
     transactions: []const primitives.BlockBody.TransactionData = &.{},
     ommers: []const primitives.BlockBody.UncleHeader = &.{},
     withdrawals: ?[]const primitives.BlockBody.Withdrawal = null,
@@ -50,8 +51,13 @@ pub const OwnedBlockBody = struct {
             self.header_extra_data = null;
         }
 
-        for (self.transactions) |tx| {
-            allocator.free(tx.raw);
+        if (self.tx_slab) |slab| {
+            allocator.free(slab);
+            self.tx_slab = null;
+        } else {
+            for (self.transactions) |tx| {
+                allocator.free(tx.raw);
+            }
         }
         if (self.transactions.len > 0) allocator.free(self.transactions);
         self.transactions = &.{};
@@ -350,7 +356,9 @@ pub fn cloneBlockBody(
         block.header.extra_data = owned.header_extra_data.?;
     }
 
-    owned.transactions = try cloneTransactions(allocator, block.body.transactions);
+    const cloned_txs = try cloneTransactionsSlab(allocator, block.body.transactions);
+    owned.tx_slab = cloned_txs.slab;
+    owned.transactions = cloned_txs.transactions;
     block.body.transactions = owned.transactions;
 
     owned.ommers = try cloneOmmers(allocator, block.body.ommers);
@@ -504,6 +512,35 @@ fn decodeWithdrawals(
     }
 
     return withdrawals;
+}
+
+const ClonedTxSlab = struct {
+    slab: ?[]u8 = null,
+    transactions: []const primitives.BlockBody.TransactionData = &.{},
+};
+
+fn cloneTransactionsSlab(
+    allocator: std.mem.Allocator,
+    transactions: []const primitives.BlockBody.TransactionData,
+) !ClonedTxSlab {
+    if (transactions.len == 0) return .{};
+    var total_bytes: usize = 0;
+    for (transactions) |tx| total_bytes += tx.raw.len;
+    const cloned = try allocator.alloc(primitives.BlockBody.TransactionData, transactions.len);
+    errdefer allocator.free(cloned);
+    const slab: ?[]u8 = if (total_bytes > 0) try allocator.alloc(u8, total_bytes) else null;
+    var offset: usize = 0;
+    for (transactions, 0..) |tx, i| {
+        if (tx.raw.len > 0) {
+            const dst = slab.?[offset .. offset + tx.raw.len];
+            @memcpy(dst, tx.raw);
+            cloned[i] = .{ .raw = dst };
+            offset += tx.raw.len;
+        } else {
+            cloned[i] = .{ .raw = &.{} };
+        }
+    }
+    return .{ .slab = slab, .transactions = cloned };
 }
 
 fn cloneTransactions(

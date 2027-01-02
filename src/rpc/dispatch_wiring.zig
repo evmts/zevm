@@ -1,6 +1,8 @@
 //! Wires the JSON-RPC dispatcher to the live NodeRuntime.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const sender_recovery = @import("../node/sender_recovery.zig");
 const crypto = @import("crypto");
 const jsonrpc = @import("jsonrpc");
 const log = @import("../log.zig");
@@ -1402,6 +1404,16 @@ const EngineNewPayload = struct {
     /// `expectedBlobVersionedHashes` (V3+), checked after the fork gate so a
     /// mismatch yields `INVALID` rather than `-32602`.
     expected_blob_versioned_hashes: ?std.json.Value = null,
+    predecoded_inputs: ?[]sender_recovery.Input = null,
+    decode_alloc: std.mem.Allocator = undefined,
+
+    fn deinit(self: *EngineNewPayload) void {
+        if (self.predecoded_inputs) |inputs| {
+            for (inputs) |*inp| inp.decoded.deinit(self.decode_alloc);
+            self.decode_alloc.free(inputs);
+            self.predecoded_inputs = null;
+        }
+    }
 };
 
 fn isEngineNamespaceMethod(method_name: []const u8) bool {
@@ -1464,7 +1476,8 @@ fn dispatchEngineMethod(
             if (rt.full) |host| host.exec.executor() else null
         else
             null;
-        const payload = try parseEngineNewPayloadWithExecutor(temp_arena.allocator(), method_name, params, engine_exec);
+        var payload = try parseEngineNewPayloadWithExecutor(temp_arena.allocator(), method_name, params, engine_exec);
+        defer payload.deinit();
         try validateEngineNewPayloadForFork(rt, method_name, payload.block);
         if (payload.expected_blob_versioned_hashes) |expected| {
             validateExpectedBlobVersionedHashes(temp_arena.allocator(), payload.block.body.transactions, expected) catch |err| switch (err) {
@@ -1473,7 +1486,7 @@ fn dispatchEngineMethod(
                 else => return err,
             };
         }
-        const imported = try rt.importEnginePayloadBlockTrustedTxsRoot(payload.block, payload.requests_hash);
+        const imported = try rt.importEnginePayloadBlockTrustedTxsRootWithDecoded(payload.block, payload.requests_hash, payload.predecoded_inputs);
         return enginePayloadStatusFromImport(allocator, imported);
     }
     if (isEngineGetPayloadMethod(method_name)) {
@@ -2134,7 +2147,9 @@ fn parseEngineNewPayloadWithExecutor(
     if (extra_data.len > primitives.BlockHeader.MAX_EXTRA_DATA_SIZE) return error.InvalidParams;
     const base_fee = try parseU256Json(payload_obj.get("baseFeePerGas") orelse return error.InvalidParams);
     const declared_hash = try rpc_parse.parseHash32Value(payload_obj.get("blockHash") orelse return error.InvalidParams);
-    const transactions = try parseEnginePayloadTransactionsWithExecutor(allocator, payload_obj.get("transactions") orelse return error.InvalidParams, exec);
+    var parsed_txs = try parseEnginePayloadTransactionsWithExecutor(allocator, payload_obj.get("transactions") orelse return error.InvalidParams, exec);
+    errdefer parsed_txs.deinit();
+    const transactions = parsed_txs.transactions;
 
     const withdrawals: ?[]const primitives.BlockBody.Withdrawal = if (payload_obj.get("withdrawals")) |value| blk: {
         if (value == .null) break :blk null;
@@ -2201,10 +2216,15 @@ fn parseEngineNewPayloadWithExecutor(
         .hash = declared_hash,
         .size = try engineBlockRlpSize(allocator, &header, &body, requests_hash),
     };
+    const predecoded = parsed_txs.predecoded_inputs;
+    const decode_alloc = parsed_txs.decode_alloc;
+    parsed_txs.predecoded_inputs = null;
     return .{
         .block = block,
         .requests_hash = requests_hash,
         .expected_blob_versioned_hashes = if (version >= 3) items[1] else null,
+        .predecoded_inputs = predecoded,
+        .decode_alloc = decode_alloc,
     };
 }
 
@@ -2273,17 +2293,31 @@ fn parseFixedHexBytesValue(
     return bytes[0..len].*;
 }
 
+const ParsedEngineTransactions = struct {
+    transactions: []const primitives.BlockBody.TransactionData,
+    predecoded_inputs: ?[]sender_recovery.Input = null,
+    decode_alloc: std.mem.Allocator = undefined,
+
+    fn deinit(self: *ParsedEngineTransactions) void {
+        if (self.predecoded_inputs) |inputs| {
+            for (inputs) |*inp| inp.decoded.deinit(self.decode_alloc);
+            self.decode_alloc.free(inputs);
+            self.predecoded_inputs = null;
+        }
+    }
+};
+
 fn parseEnginePayloadTransactionsWithExecutor(
     allocator: std.mem.Allocator,
     value: std.json.Value,
     exec: ?executor_mod.Executor,
-) ![]const primitives.BlockBody.TransactionData {
+) !ParsedEngineTransactions {
     const items = switch (value) {
         .array => |array| array.items,
         else => return error.InvalidParams,
     };
     const transactions = try allocator.alloc(primitives.BlockBody.TransactionData, items.len);
-    if (items.len == 0) return transactions;
+    if (items.len == 0) return .{ .transactions = transactions };
 
     var total_bytes: usize = 0;
     for (items, 0..) |item, index| {
@@ -2300,21 +2334,32 @@ fn parseEnginePayloadTransactionsWithExecutor(
         offset += len;
     }
 
+    const decode_alloc: std.mem.Allocator = if (comptime builtin.single_threaded or builtin.target.cpu.arch.isWasm() or builtin.is_test)
+        allocator
+    else
+        std.heap.smp_allocator;
+
     if (exec) |par_exec| {
         const par = par_exec.parallelism();
-        if (items.len >= 128 and par > 1) {
+        if (items.len >= 64 and par > 1) {
             const max_chunks: usize = 8;
-            const workers = @min(max_chunks, @min(@as(usize, @intCast(par)), items.len / 32));
+            const workers = @min(max_chunks, @min(@as(usize, @intCast(par)), items.len / 16));
             if (workers > 1) {
+                const predecoded = try decode_alloc.alloc(sender_recovery.Input, items.len);
                 const Chunk = struct {
                     items: []const std.json.Value,
                     txs: []const primitives.BlockBody.TransactionData,
+                    predecoded: []sender_recovery.Input,
+                    decode_alloc: std.mem.Allocator,
                     start: usize,
                     end: usize,
+                    decoded_end: usize = 0,
                     failed: bool = false,
+                    decode_failed: bool = false,
 
                     fn run(raw: *anyopaque) void {
                         const self: *@This() = @ptrCast(@alignCast(raw));
+                        self.decoded_end = self.start;
                         var i = self.start;
                         while (i < self.end) : (i += 1) {
                             const dst = @constCast(self.txs[i].raw);
@@ -2326,6 +2371,14 @@ fn parseEnginePayloadTransactionsWithExecutor(
                                 self.failed = true;
                                 return;
                             };
+                            if (!self.decode_failed) {
+                                if (tx_encoding.decodeEnvelope(self.decode_alloc, dst)) |env| {
+                                    self.predecoded[i] = .{ .decoded = env };
+                                    self.decoded_end = i + 1;
+                                } else |_| {
+                                    self.decode_failed = true;
+                                }
+                            }
                         }
                     }
                 };
@@ -2337,6 +2390,8 @@ fn parseEnginePayloadTransactionsWithExecutor(
                     chunks[i] = .{
                         .items = items,
                         .txs = transactions,
+                        .predecoded = predecoded,
+                        .decode_alloc = decode_alloc,
                         .start = begin,
                         .end = end,
                     };
@@ -2344,20 +2399,62 @@ fn parseEnginePayloadTransactionsWithExecutor(
                     begin = end;
                 }
                 par_exec.runBatch(tasks[0..workers]);
+                var any_failed = false;
+                var any_decode_failed = false;
                 for (chunks[0..workers]) |chunk| {
-                    if (chunk.failed) return error.InvalidParams;
+                    if (chunk.failed) any_failed = true;
+                    if (chunk.decode_failed) any_decode_failed = true;
                 }
-                return transactions;
+                if (any_failed or any_decode_failed) {
+                    for (chunks[0..workers]) |chunk| {
+                        var j = chunk.start;
+                        while (j < chunk.decoded_end) : (j += 1) {
+                            predecoded[j].decoded.deinit(decode_alloc);
+                        }
+                    }
+                    decode_alloc.free(predecoded);
+                    if (any_failed) return error.InvalidParams;
+                    return .{ .transactions = transactions };
+                }
+                return .{
+                    .transactions = transactions,
+                    .predecoded_inputs = predecoded,
+                    .decode_alloc = decode_alloc,
+                };
             }
         }
     }
 
+    const predecoded = try decode_alloc.alloc(sender_recovery.Input, items.len);
+    var decoded_count: usize = 0;
+    var decode_failed = false;
+    errdefer {
+        for (predecoded[0..decoded_count]) |*inp| inp.decoded.deinit(decode_alloc);
+        decode_alloc.free(predecoded);
+    }
     for (items, 0..) |item, index| {
         const dst = @constCast(transactions[index].raw);
         try rpc_parse.decodeHexDataInto(item, dst);
         tx_encoding.requireCanonicalEnvelope(dst) catch return error.InvalidParams;
+        if (!decode_failed) {
+            if (tx_encoding.decodeEnvelope(decode_alloc, dst)) |env| {
+                predecoded[index] = .{ .decoded = env };
+                decoded_count = index + 1;
+            } else |_| {
+                decode_failed = true;
+            }
+        }
     }
-    return transactions;
+    if (decode_failed) {
+        for (predecoded[0..decoded_count]) |*inp| inp.decoded.deinit(decode_alloc);
+        decode_alloc.free(predecoded);
+        return .{ .transactions = transactions };
+    }
+    return .{
+        .transactions = transactions,
+        .predecoded_inputs = predecoded,
+        .decode_alloc = decode_alloc,
+    };
 }
 
 fn validateExpectedBlobVersionedHashes(

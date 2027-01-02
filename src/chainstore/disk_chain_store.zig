@@ -24,6 +24,28 @@ pub const PendingTxLookup = struct {
     get: *const fn (ctx: *const anyopaque, tx_hash: [32]u8) ?TxLocation,
 };
 
+pub const PendingBlockField = enum {
+    header,
+    body,
+    receipts,
+};
+
+/// Optional host-provided overlay lookup for asynchronously queued non-canonical
+/// block payload writes (`stageEngineBlock`), keeping `DiskChainStore` OS-free.
+pub const PendingBlockLookup = struct {
+    ctx: *const anyopaque,
+    getNumber: *const fn (ctx: *const anyopaque, hash: [32]u8) ?u64,
+    getTd: *const fn (ctx: *const anyopaque, number: u64, hash: [32]u8) ?u256,
+    copyField: *const fn (
+        ctx: *const anyopaque,
+        field: PendingBlockField,
+        number: u64,
+        hash: [32]u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) anyerror!bool,
+};
+
 pub const BlockBundle = struct {
     number: u64,
     hash: [32]u8,
@@ -58,6 +80,7 @@ pub const DiskChainStore = struct {
     finalized: ?BlockPointer = null,
     scratch: std.ArrayList(u8) = .{},
     pending_tx_lookup: ?PendingTxLookup = null,
+    pending_block_lookup: ?PendingBlockLookup = null,
 
     pub fn open(allocator: std.mem.Allocator, kv: kv_mod.KvBackend) !DiskChainStore {
         var self = DiskChainStore{ .allocator = allocator, .kv = kv };
@@ -324,6 +347,9 @@ pub const DiskChainStore = struct {
     }
 
     pub fn getBlockNumberByHash(self: *DiskChainStore, hash: [32]u8) !?u64 {
+        if (self.pending_block_lookup) |hook| {
+            if (hook.getNumber(hook.ctx, hash)) |num| return num;
+        }
         const nk = hashToNumberKey(hash);
         if (!try self.kv.get(.headers, &nk, &self.scratch, self.allocator)) return null;
         if (self.scratch.items.len != 8) return error.Corrupt;
@@ -337,6 +363,9 @@ pub const DiskChainStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        if (self.pending_block_lookup) |hook| {
+            if (try hook.copyField(hook.ctx, .header, number, hash, out, allocator)) return true;
+        }
         const hk = headerKey(number, hash);
         return self.kv.get(.headers, &hk, out, allocator);
     }
@@ -348,6 +377,9 @@ pub const DiskChainStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        if (self.pending_block_lookup) |hook| {
+            if (try hook.copyField(hook.ctx, .body, number, hash, out, allocator)) return true;
+        }
         const bk = blockDataKey(number, hash);
         return self.kv.get(.bodies, &bk, out, allocator);
     }
@@ -359,11 +391,17 @@ pub const DiskChainStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        if (self.pending_block_lookup) |hook| {
+            if (try hook.copyField(hook.ctx, .receipts, number, hash, out, allocator)) return true;
+        }
         const bk = blockDataKey(number, hash);
         return self.kv.get(.receipts, &bk, out, allocator);
     }
 
     pub fn getTotalDifficulty(self: *DiskChainStore, number: u64, hash: [32]u8) !?u256 {
+        if (self.pending_block_lookup) |hook| {
+            if (hook.getTd(hook.ctx, number, hash)) |td| return td;
+        }
         const tk = tdKey(number, hash);
         if (!try self.kv.get(.headers, &tk, &self.scratch, self.allocator)) return null;
         if (self.scratch.items.len != 32) return error.Corrupt;
@@ -409,6 +447,9 @@ pub const DiskChainStore = struct {
         scratch: *std.ArrayList(u8),
         scratch_alloc: std.mem.Allocator,
     ) !?u64 {
+        if (self.pending_block_lookup) |hook| {
+            if (hook.getNumber(hook.ctx, hash)) |num| return num;
+        }
         const nk = hashToNumberKey(hash);
         if (!try self.kv.get(.headers, &nk, scratch, scratch_alloc)) return null;
         if (scratch.items.len != 8) return error.Corrupt;
@@ -436,6 +477,9 @@ pub const DiskChainStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        if (self.pending_block_lookup) |hook| {
+            if (try hook.copyField(hook.ctx, .header, number, hash, out, allocator)) return true;
+        }
         const hk = headerKey(number, hash);
         return self.kv.get(.headers, &hk, out, allocator);
     }
@@ -447,6 +491,9 @@ pub const DiskChainStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        if (self.pending_block_lookup) |hook| {
+            if (try hook.copyField(hook.ctx, .body, number, hash, out, allocator)) return true;
+        }
         const bk = blockDataKey(number, hash);
         return self.kv.get(.bodies, &bk, out, allocator);
     }
@@ -458,6 +505,9 @@ pub const DiskChainStore = struct {
         out: *std.ArrayList(u8),
         allocator: std.mem.Allocator,
     ) !bool {
+        if (self.pending_block_lookup) |hook| {
+            if (try hook.copyField(hook.ctx, .receipts, number, hash, out, allocator)) return true;
+        }
         const bk = blockDataKey(number, hash);
         return self.kv.get(.receipts, &bk, out, allocator);
     }

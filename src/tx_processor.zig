@@ -528,7 +528,7 @@ inline fn addBloomDigest(bloom: *[256]u8, digest: [32]u8) void {
 }
 
 fn addBloomValue(bloom: *[256]u8, value: []const u8) void {
-    addBloomDigest(bloom, primitives.Hash.keccak256(value));
+    addBloomDigest(bloom, fast_keccak.hashScalar(value));
 }
 
 inline fn accountHasEmptyCode(sm: *state_manager.StateManager, addr: primitives.Address, code_hash: [32]u8) bool {

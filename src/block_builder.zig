@@ -1318,7 +1318,7 @@ const OrderedTrieNode = struct {
             node.len = @intCast(rlp.len);
             node.is_hash = false;
         } else {
-            const digest = primitives.Hash.keccak256(rlp);
+            const digest = fast_keccak.hashScalar(rlp);
             node.buf[0] = 0xa0;
             @memcpy(node.buf[1..33], &digest);
             node.len = 33;
@@ -1621,12 +1621,12 @@ fn computeOrderedTrieRoot(
             }
             const root = patricializePrehashedRange(leaves, count, 0, count, 0);
             if (root.is_hash) return root.buf[1..33].*;
-            return primitives.Hash.keccak256(root.slice());
+            return fast_keccak.hashScalar(root.slice());
         }
     }
     const root = try patricializeOrderedRange(Source, allocator, source, count, 0, count, 0);
     if (root.is_hash) return root.buf[1..33].*;
-    return primitives.Hash.keccak256(root.slice());
+    return fast_keccak.hashScalar(root.slice());
 }
 
 fn orderedLeafStartNib(pos: usize, count: usize) usize {
@@ -1808,7 +1808,7 @@ fn computeOrderedTrieRootParallel(
 
     const root = patricializePrehashedRange(leaves, count, 0, count, 0);
     if (root.is_hash) return root.buf[1..33].*;
-    return primitives.Hash.keccak256(root.slice());
+    return fast_keccak.hashScalar(root.slice());
 }
 
 pub fn computeRawTransactionsRoot(
@@ -1874,6 +1874,201 @@ pub fn computeReceiptsRootParallel(
     };
     return computeOrderedTrieRootParallel(ReceiptSource, allocator, exec, .{ .items = receipts }, receipts.len);
 }
+
+/// Multi-worker advisory receipts-root + logs-bloom job designed to overlap
+/// cleanly with `stateRoot` computation without calling `exec.runBatch` inside
+/// a worker. Up to `max_chunks` advisory tasks encode/4-way-AVX2-hash disjoint
+/// leaf slices and fold local blooms; after `exec.drain()`, `finish()` merges
+/// the blooms and runs `patricializePrehashedRange` (~20 us).
+pub const AsyncReceiptsJob = struct {
+    pub const max_chunks: usize = 4;
+
+    const ReceiptLeafSource = struct {
+        items: []const primitives.Receipt.Receipt,
+
+        fn encodeLeaf(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize) !OrderedTrieNode {
+            const receipt = &self.items[idx];
+            const layout = try computeReceiptEnvelopeLayout(receipt);
+            var rcpt_stack: [1024]u8 = undefined;
+            const rcpt_heap: ?[]u8 = if (layout.total_len > rcpt_stack.len) try alloc.alloc(u8, layout.total_len) else null;
+            defer if (rcpt_heap) |b| alloc.free(b);
+            const rcpt_buf = if (rcpt_heap) |b| b else rcpt_stack[0..layout.total_len];
+            try writeReceiptEnvelopeWithLayout(rcpt_buf, receipt, layout);
+            return encodeOrderedLeafNode(alloc, key, level, rcpt_buf);
+        }
+
+        fn encodeLeafRlp(self: @This(), alloc: std.mem.Allocator, idx: usize, key: []const u8, level: usize, stack_buf: *[1024]u8) !EncodedLeafRlp {
+            const receipt = &self.items[idx];
+            const layout = try computeReceiptEnvelopeLayout(receipt);
+            var rcpt_stack: [1024]u8 = undefined;
+            const rcpt_heap: ?[]u8 = if (layout.total_len > rcpt_stack.len) try alloc.alloc(u8, layout.total_len) else null;
+            defer if (rcpt_heap) |b| alloc.free(b);
+            const rcpt_buf = if (rcpt_heap) |b| b else rcpt_stack[0..layout.total_len];
+            try writeReceiptEnvelopeWithLayout(rcpt_buf, receipt, layout);
+            return encodeOrderedLeafRlp(alloc, key, level, rcpt_buf, stack_buf);
+        }
+    };
+
+    const Chunk = struct {
+        source: ReceiptLeafSource = .{ .items = &.{} },
+        leaves: []OrderedTrieNode = &.{},
+        count: usize = 0,
+        start: usize = 0,
+        end: usize = 0,
+        alloc: std.mem.Allocator = undefined,
+        bloom: [256]u8 = [_]u8{0} ** 256,
+        err: ?anyerror = null,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var bloom: [256]u8 = [_]u8{0} ** 256;
+            for (self.source.items[self.start..self.end]) |*receipt| {
+                for (&bloom, receipt.logs_bloom) |*dst, src_byte| {
+                    dst.* |= src_byte;
+                }
+            }
+            self.bloom = bloom;
+
+            var pos = self.start;
+            if (comptime fast_keccak.simd4_beneficial) {
+                var stacks: [4][1024]u8 = undefined;
+                while (pos + 4 <= self.end) : (pos += 4) {
+                    var rlps = [_]EncodedLeafRlp{.{ .slice = &.{}, .heap = null }} ** 4;
+                    defer for (rlps) |r| r.deinit(self.alloc);
+                    var hash_lanes: [4]usize = undefined;
+                    var hash_slices: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} };
+                    var hash_n: usize = 0;
+                    inline for (0..4) |lane| {
+                        const p = pos + lane;
+                        const idx = orderedIndexAtPos(p, self.count);
+                        const key = RlpIndexKey.init(idx);
+                        const level = orderedLeafStartNib(p, self.count);
+                        rlps[lane] = self.source.encodeLeafRlp(self.alloc, idx, key.slice(), level, &stacks[lane]) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                        if (rlps[lane].slice.len < 32) {
+                            self.leaves[p] = OrderedTrieNode.fromRawRlp(rlps[lane].slice);
+                        } else {
+                            hash_lanes[hash_n] = p;
+                            hash_slices[hash_n] = rlps[lane].slice;
+                            hash_n += 1;
+                        }
+                    }
+                    if (hash_n == 4) {
+                        const digests = fast_keccak.hashSlices4(hash_slices);
+                        inline for (0..4) |lane| {
+                            var node: OrderedTrieNode = undefined;
+                            node.buf[0] = 0xa0;
+                            @memcpy(node.buf[1..33], &digests[lane]);
+                            node.len = 33;
+                            node.is_hash = true;
+                            self.leaves[hash_lanes[lane]] = node;
+                        }
+                    } else {
+                        for (0..hash_n) |k| {
+                            self.leaves[hash_lanes[k]] = OrderedTrieNode.fromRawRlp(hash_slices[k]);
+                        }
+                    }
+                }
+            }
+            while (pos < self.end) : (pos += 1) {
+                const idx = orderedIndexAtPos(pos, self.count);
+                const key = RlpIndexKey.init(idx);
+                const level = orderedLeafStartNib(pos, self.count);
+                self.leaves[pos] = self.source.encodeLeaf(self.alloc, idx, key.slice(), level) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+
+    items: []const primitives.Receipt.Receipt = &.{},
+    leaves: []OrderedTrieNode = &.{},
+    chunks: [max_chunks]Chunk = @splat(.{}),
+    spawned: [max_chunks]bool = @splat(false),
+    chunk_count: usize = 0,
+    any_spawned: bool = false,
+
+    pub fn start(
+        self: *AsyncReceiptsJob,
+        allocator: std.mem.Allocator,
+        exec: executor_mod.Executor,
+        items: []const primitives.Receipt.Receipt,
+    ) !bool {
+        self.* = .{ .items = items };
+        if (items.len == 0) return false;
+        const leaves = try allocator.alloc(OrderedTrieNode, items.len);
+        self.leaves = leaves;
+
+        const par: usize = @intCast(@max(exec.parallelism(), 1));
+        const workers: usize = if (items.len >= 96 and par > 2)
+            @min(max_chunks, @min(par - 1, items.len / 48))
+        else
+            1;
+        const worker_alloc: std.mem.Allocator = if (comptime builtin.single_threaded or builtin.target.cpu.arch.isWasm())
+            allocator
+        else
+            std.heap.smp_allocator;
+
+        var begin: usize = 0;
+        for (0..workers) |i| {
+            const end = begin + (items.len - begin) / (workers - i);
+            self.chunks[i] = .{
+                .source = .{ .items = items },
+                .leaves = leaves,
+                .count = items.len,
+                .start = begin,
+                .end = end,
+                .alloc = worker_alloc,
+            };
+            self.spawned[i] = exec.spawnAdvisory(.{
+                .ctx = @ptrCast(&self.chunks[i]),
+                .run = Chunk.run,
+            });
+            if (self.spawned[i]) self.any_spawned = true;
+            begin = end;
+        }
+        self.chunk_count = workers;
+        return self.any_spawned;
+    }
+
+    pub fn runUnspawned(self: *AsyncReceiptsJob) void {
+        for (0..self.chunk_count) |i| {
+            if (!self.spawned[i]) {
+                Chunk.run(@ptrCast(&self.chunks[i]));
+                self.spawned[i] = true;
+            }
+        }
+    }
+
+    pub fn finish(self: *AsyncReceiptsJob) !struct { root: [32]u8, bloom: [256]u8 } {
+        if (self.items.len == 0) {
+            return .{ .root = primitives.BlockHeader.EMPTY_RECEIPTS_ROOT, .bloom = [_]u8{0} ** 256 };
+        }
+        var bloom: [256]u8 = [_]u8{0} ** 256;
+        for (0..self.chunk_count) |i| {
+            if (self.chunks[i].err) |e| return e;
+            for (&bloom, self.chunks[i].bloom) |*dst, src_byte| {
+                dst.* |= src_byte;
+            }
+        }
+        const root_node = patricializePrehashedRange(self.leaves, self.items.len, 0, self.items.len, 0);
+        const root: [32]u8 = if (root_node.is_hash)
+            root_node.buf[1..33].*
+        else
+            fast_keccak.hashScalar(root_node.slice());
+        return .{ .root = root, .bloom = bloom };
+    }
+
+    pub fn deinit(self: *AsyncReceiptsJob, allocator: std.mem.Allocator) void {
+        if (self.leaves.len > 0) {
+            allocator.free(self.leaves);
+            self.leaves = &.{};
+        }
+    }
+};
 
 pub fn computeStateRoot(
     allocator: std.mem.Allocator,
@@ -3030,18 +3225,18 @@ pub fn computeHeaderHashWithRequestsHash(
         if (total_len <= stack_buf.len) {
             const written = writeHeaderWithRequestsHash(&stack_buf, header, hash, payload_len);
             std.debug.assert(written == total_len);
-            return primitives.Hash.keccak256(stack_buf[0..written]);
+            return fast_keccak.hashScalar(stack_buf[0..written]);
         }
         const encoded = try allocator.alloc(u8, total_len);
         defer allocator.free(encoded);
         const written = writeHeaderWithRequestsHash(encoded, header, hash, payload_len);
         std.debug.assert(written == total_len);
-        return primitives.Hash.keccak256(encoded[0..written]);
+        return fast_keccak.hashScalar(encoded[0..written]);
     }
     const encoded = try primitives.BlockHeader.rlpEncode(header, allocator);
     defer allocator.free(encoded);
 
-    return primitives.Hash.keccak256(encoded);
+    return fast_keccak.hashScalar(encoded);
 }
 
 fn appendRequestTypeHash(hashes: *[96]u8, len: *usize, request_type: u8, request_data: []const u8) void {

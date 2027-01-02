@@ -838,130 +838,179 @@ BMI2_NOINLINE void zevm_fe4_sqr_n_x2(zevm_fe4 *r0, zevm_fe4 *r1, int n) {
 }
 
 BMI2_INLINE void zevm_fe4_add(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b) {
-    __asm__ __volatile__(
-        "movq 0(%[a]), %%r8\n\t"
-        "movq 8(%[a]), %%r9\n\t"
-        "movq 16(%[a]), %%r10\n\t"
-        "movq 24(%[a]), %%r11\n\t"
-        "addq 0(%[b]), %%r8\n\t"
-        "adcq 8(%[b]), %%r9\n\t"
-        "adcq 16(%[b]), %%r10\n\t"
-        "adcq 24(%[b]), %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
+    uint64_t r0, r1, r2, r3, c;
+    __asm__(
+        "movq 0(%[a]), %[r0]\n\t"
+        "movq 8(%[a]), %[r1]\n\t"
+        "movq 16(%[a]), %[r2]\n\t"
+        "movq 24(%[a]), %[r3]\n\t"
+        "addq 0(%[b]), %[r0]\n\t"
+        "adcq 8(%[b]), %[r1]\n\t"
+        "adcq 16(%[b]), %[r2]\n\t"
+        "adcq 24(%[b]), %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
         "movabsq $0x1000003d1, %%rdx\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "addq %%rax, %%r8\n\t"
-        "adcq $0, %%r9\n\t"
-        "adcq $0, %%r10\n\t"
-        "adcq $0, %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "addq %%rax, %%r8\n\t"
-        "movq %%r8, 0(%[r])\n\t"
-        "movq %%r9, 8(%[r])\n\t"
-        "movq %%r10, 16(%[r])\n\t"
-        "movq %%r11, 24(%[r])\n\t"
-        :
-        : [r] "r" (r->d), [a] "r" (a->d), [b] "r" (b->d)
-        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a] "r" (a->d), [b] "r" (b->d), "m" (*a), "m" (*b)
+        : "rdx", "cc"
     );
+    r->d[0] = r0; r->d[1] = r1; r->d[2] = r2; r->d[3] = r3;
 }
 
 BMI2_INLINE void zevm_fe4_sub(zevm_fe4 *r, const zevm_fe4 *a, const zevm_fe4 *b) {
-    __asm__ __volatile__(
-        "movq 0(%[a]), %%r8\n\t"
-        "movq 8(%[a]), %%r9\n\t"
-        "movq 16(%[a]), %%r10\n\t"
-        "movq 24(%[a]), %%r11\n\t"
-        "subq 0(%[b]), %%r8\n\t"
-        "sbbq 8(%[b]), %%r9\n\t"
-        "sbbq 16(%[b]), %%r10\n\t"
-        "sbbq 24(%[b]), %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
+    uint64_t r0, r1, r2, r3, c;
+    __asm__(
+        "movq 0(%[a]), %[r0]\n\t"
+        "movq 8(%[a]), %[r1]\n\t"
+        "movq 16(%[a]), %[r2]\n\t"
+        "movq 24(%[a]), %[r3]\n\t"
+        "subq 0(%[b]), %[r0]\n\t"
+        "sbbq 8(%[b]), %[r1]\n\t"
+        "sbbq 16(%[b]), %[r2]\n\t"
+        "sbbq 24(%[b]), %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
         "movabsq $0x1000003d1, %%rdx\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "subq %%rax, %%r8\n\t"
-        "sbbq $0, %%r9\n\t"
-        "sbbq $0, %%r10\n\t"
-        "sbbq $0, %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "subq %%rax, %%r8\n\t"
-        "movq %%r8, 0(%[r])\n\t"
-        "movq %%r9, 8(%[r])\n\t"
-        "movq %%r10, 16(%[r])\n\t"
-        "movq %%r11, 24(%[r])\n\t"
-        :
-        : [r] "r" (r->d), [a] "r" (a->d), [b] "r" (b->d)
-        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+        "andq %%rdx, %[c]\n\t"
+        "subq %[c], %[r0]\n\t"
+        "sbbq $0, %[r1]\n\t"
+        "sbbq $0, %[r2]\n\t"
+        "sbbq $0, %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
+        "andq %%rdx, %[c]\n\t"
+        "subq %[c], %[r0]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a] "r" (a->d), [b] "r" (b->d), "m" (*a), "m" (*b)
+        : "rdx", "cc"
     );
+    r->d[0] = r0; r->d[1] = r1; r->d[2] = r2; r->d[3] = r3;
 }
 
 BMI2_INLINE void zevm_fe4_dbl(zevm_fe4 *r, const zevm_fe4 *a) {
-    __asm__ __volatile__(
-        "movq 0(%[a]), %%r8\n\t"
-        "movq 8(%[a]), %%r9\n\t"
-        "movq 16(%[a]), %%r10\n\t"
-        "movq 24(%[a]), %%r11\n\t"
-        "addq %%r8, %%r8\n\t"
-        "adcq %%r9, %%r9\n\t"
-        "adcq %%r10, %%r10\n\t"
-        "adcq %%r11, %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
+    uint64_t r0, r1, r2, r3, c;
+    __asm__(
+        "movq 0(%[a]), %[r0]\n\t"
+        "movq 8(%[a]), %[r1]\n\t"
+        "movq 16(%[a]), %[r2]\n\t"
+        "movq 24(%[a]), %[r3]\n\t"
+        "addq %[r0], %[r0]\n\t"
+        "adcq %[r1], %[r1]\n\t"
+        "adcq %[r2], %[r2]\n\t"
+        "adcq %[r3], %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
         "movabsq $0x1000003d1, %%rdx\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "addq %%rax, %%r8\n\t"
-        "adcq $0, %%r9\n\t"
-        "adcq $0, %%r10\n\t"
-        "adcq $0, %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "addq %%rax, %%r8\n\t"
-        "movq %%r8, 0(%[r])\n\t"
-        "movq %%r9, 8(%[r])\n\t"
-        "movq %%r10, 16(%[r])\n\t"
-        "movq %%r11, 24(%[r])\n\t"
-        :
-        : [r] "r" (r->d), [a] "r" (a->d)
-        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a] "r" (a->d), "m" (*a)
+        : "rdx", "cc"
     );
+    r->d[0] = r0; r->d[1] = r1; r->d[2] = r2; r->d[3] = r3;
 }
 
 BMI2_INLINE void zevm_fe4_mul3(zevm_fe4 *r, const zevm_fe4 *a) {
-    zevm_fe4 t;
-    zevm_fe4_dbl(&t, a);
-    zevm_fe4_add(r, &t, a);
+    uint64_t r0, r1, r2, r3, c;
+    __asm__(
+        "movq 0(%[a]), %[r0]\n\t"
+        "movq 8(%[a]), %[r1]\n\t"
+        "movq 16(%[a]), %[r2]\n\t"
+        "movq 24(%[a]), %[r3]\n\t"
+        "xorl %k[c], %k[c]\n\t"
+        "addq %[r0], %[r0]\n\t"
+        "adcq %[r1], %[r1]\n\t"
+        "adcq %[r2], %[r2]\n\t"
+        "adcq %[r3], %[r3]\n\t"
+        "adcq $0, %[c]\n\t"
+        "addq 0(%[a]), %[r0]\n\t"
+        "adcq 8(%[a]), %[r1]\n\t"
+        "adcq 16(%[a]), %[r2]\n\t"
+        "adcq 24(%[a]), %[r3]\n\t"
+        "adcq $0, %[c]\n\t"
+        "movabsq $0x1000003d1, %%rdx\n\t"
+        "imulq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a] "r" (a->d), "m" (*a)
+        : "rdx", "cc"
+    );
+    r->d[0] = r0; r->d[1] = r1; r->d[2] = r2; r->d[3] = r3;
+}
+
+BMI2_INLINE void zevm_fe4_mul4(zevm_fe4 *r, const zevm_fe4 *a) {
+    uint64_t r0, r1, r2, r3, c;
+    __asm__(
+        "movq 0(%[a]), %[r0]\n\t"
+        "movq 8(%[a]), %[r1]\n\t"
+        "movq 16(%[a]), %[r2]\n\t"
+        "movq 24(%[a]), %[r3]\n\t"
+        "movq %[r3], %[c]\n\t"
+        "shrq $62, %[c]\n\t"
+        "shldq $2, %[r2], %[r3]\n\t"
+        "shldq $2, %[r1], %[r2]\n\t"
+        "shldq $2, %[r0], %[r1]\n\t"
+        "shlq $2, %[r0]\n\t"
+        "movabsq $0x1000003d1, %%rdx\n\t"
+        "imulq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a] "r" (a->d), "m" (*a)
+        : "rdx", "cc"
+    );
+    r->d[0] = r0; r->d[1] = r1; r->d[2] = r2; r->d[3] = r3;
 }
 
 BMI2_INLINE void zevm_fe4_mul8(zevm_fe4 *r, const zevm_fe4 *a) {
-    __asm__ __volatile__(
-        "movq 0(%[a]), %%r8\n\t"
-        "movq 8(%[a]), %%r9\n\t"
-        "movq 16(%[a]), %%r10\n\t"
-        "movq 24(%[a]), %%r11\n\t"
-        "movq %%r11, %%rax\n\t"
-        "shrq $61, %%rax\n\t"
-        "shldq $3, %%r10, %%r11\n\t"
-        "shldq $3, %%r9, %%r10\n\t"
-        "shldq $3, %%r8, %%r9\n\t"
-        "shlq $3, %%r8\n\t"
+    uint64_t r0, r1, r2, r3, c;
+    __asm__(
+        "movq 0(%[a]), %[r0]\n\t"
+        "movq 8(%[a]), %[r1]\n\t"
+        "movq 16(%[a]), %[r2]\n\t"
+        "movq 24(%[a]), %[r3]\n\t"
+        "movq %[r3], %[c]\n\t"
+        "shrq $61, %[c]\n\t"
+        "shldq $3, %[r2], %[r3]\n\t"
+        "shldq $3, %[r1], %[r2]\n\t"
+        "shldq $3, %[r0], %[r1]\n\t"
+        "shlq $3, %[r0]\n\t"
         "movabsq $0x1000003d1, %%rdx\n\t"
-        "imulq %%rdx, %%rax\n\t"
-        "addq %%rax, %%r8\n\t"
-        "adcq $0, %%r9\n\t"
-        "adcq $0, %%r10\n\t"
-        "adcq $0, %%r11\n\t"
-        "sbbq %%rax, %%rax\n\t"
-        "andq %%rdx, %%rax\n\t"
-        "addq %%rax, %%r8\n\t"
-        "movq %%r8, 0(%[r])\n\t"
-        "movq %%r9, 8(%[r])\n\t"
-        "movq %%r10, 16(%[r])\n\t"
-        "movq %%r11, 24(%[r])\n\t"
-        :
-        : [r] "r" (r->d), [a] "r" (a->d)
-        : "rax", "rdx", "r8", "r9", "r10", "r11", "cc", "memory"
+        "imulq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        "adcq $0, %[r1]\n\t"
+        "adcq $0, %[r2]\n\t"
+        "adcq $0, %[r3]\n\t"
+        "sbbq %[c], %[c]\n\t"
+        "andq %%rdx, %[c]\n\t"
+        "addq %[c], %[r0]\n\t"
+        : [r0] "=&r" (r0), [r1] "=&r" (r1), [r2] "=&r" (r2), [r3] "=&r" (r3), [c] "=&r" (c)
+        : [a] "r" (a->d), "m" (*a)
+        : "rdx", "cc"
     );
+    r->d[0] = r0; r->d[1] = r1; r->d[2] = r2; r->d[3] = r3;
 }
 
 BMI2_INLINE void zevm_fe4_neg(zevm_fe4 *r, const zevm_fe4 *a) {
@@ -1071,8 +1120,7 @@ BMI2_NOINLINE void zevm_gej4_double(zevm_gej4 *r, const zevm_gej4 *a) {
     ZEVM_FE4_SQR_ASM(&B, &a->y);
     ZEVM_FE4_SQR_ASM(&C, &B);
     ZEVM_FE4_MUL_ASM(&D, &a->x, &B);
-    zevm_fe4_dbl(&D, &D);
-    zevm_fe4_dbl(&D, &D);
+    zevm_fe4_mul4(&D, &D);
     zevm_fe4_mul3(&M, &A);
     ZEVM_FE4_SQR_ASM(&X3, &M);
     zevm_fe4_dbl(&S, &D);

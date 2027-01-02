@@ -256,6 +256,269 @@ const BgTxIndexState = struct {
     }
 };
 
+
+/// Persistent single-thread asynchronous staged-block writer for `FullNodeHost`.
+///
+/// `stageEngineBlock` commits the `BlockLayer` to `FlatDb.layers` synchronously
+/// (~3 us), then transfers ownership of `header_rlp`/`body_rlp`/`receipts_bytes`
+/// here (zero copy). The background worker writes the 5 non-canonical `.headers`,
+/// `.bodies`, `.receipts` keys via `NativeFlatKv.commitConcurrent` while the
+/// Engine API HTTP round-trip runs; `promoteEngineHead` drains before writing
+/// canonical `head` so strict WAL ordering and crash-recovery safety are preserved.
+const BgBlockPersistState = struct {
+    const PendingItem = struct {
+        number: u64,
+        hash: [32]u8,
+        total_difficulty: u256,
+        header_rlp: []u8,
+        body_rlp: []u8,
+        receipts_bytes: []u8,
+
+        fn deinit(self: *PendingItem, allocator: std.mem.Allocator) void {
+            allocator.free(self.header_rlp);
+            allocator.free(self.body_rlp);
+            allocator.free(self.receipts_bytes);
+        }
+    };
+
+    allocator: std.mem.Allocator = undefined,
+    kv: platform_kv.KvBackend = undefined,
+    initialized: bool = false,
+    mutex: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    drained_cond: std.Thread.Condition = .{},
+    thread: ?std.Thread = null,
+    stopping: bool = false,
+    in_flight: bool = false,
+    err: ?anyerror = null,
+    queue: std.ArrayListUnmanaged(*PendingItem) = .empty,
+    pending: std.AutoHashMapUnmanaged([32]u8, *PendingItem) = .empty,
+
+    pub fn init(self: *BgBlockPersistState, allocator: std.mem.Allocator, kv: platform_kv.KvBackend) void {
+        self.allocator = allocator;
+        self.kv = kv;
+        self.initialized = true;
+    }
+
+    pub fn lookupHook(self: *const BgBlockPersistState) chain_store.PendingBlockLookup {
+        return .{
+            .ctx = @ptrCast(self),
+            .getNumber = getNumberOpaque,
+            .getTd = getTdOpaque,
+            .copyField = copyFieldOpaque,
+        };
+    }
+
+    fn getNumberOpaque(raw: *const anyopaque, hash: [32]u8) ?u64 {
+        const self: *BgBlockPersistState = @constCast(@ptrCast(@alignCast(raw)));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.pending.get(hash)) |item| return item.number;
+        return null;
+    }
+
+    fn getTdOpaque(raw: *const anyopaque, number: u64, hash: [32]u8) ?u256 {
+        const self: *BgBlockPersistState = @constCast(@ptrCast(@alignCast(raw)));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.pending.get(hash)) |item| {
+            if (item.number == number) return item.total_difficulty;
+        }
+        return null;
+    }
+
+    fn copyFieldOpaque(
+        raw: *const anyopaque,
+        field: chain_store.PendingBlockField,
+        number: u64,
+        hash: [32]u8,
+        out: *std.ArrayList(u8),
+        allocator: std.mem.Allocator,
+    ) anyerror!bool {
+        const self: *BgBlockPersistState = @constCast(@ptrCast(@alignCast(raw)));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const item = self.pending.get(hash) orelse return false;
+        if (item.number != number) return false;
+        const src: []const u8 = switch (field) {
+            .header => item.header_rlp,
+            .body => item.body_rlp,
+            .receipts => item.receipts_bytes,
+        };
+        out.clearRetainingCapacity();
+        try out.appendSlice(allocator, src);
+        return true;
+    }
+
+    fn encodeHeaderKey(number: u64, hash: [32]u8) [41]u8 {
+        var out: [41]u8 = undefined;
+        out[0] = 'h';
+        std.mem.writeInt(u64, out[1..9], number, .big);
+        out[9..41].* = hash;
+        return out;
+    }
+
+    fn encodeHashToNumKey(hash: [32]u8) [33]u8 {
+        var out: [33]u8 = undefined;
+        out[0] = 'n';
+        out[1..33].* = hash;
+        return out;
+    }
+
+    fn encodeTdKey(number: u64, hash: [32]u8) [41]u8 {
+        var out: [41]u8 = undefined;
+        out[0] = 't';
+        std.mem.writeInt(u64, out[1..9], number, .big);
+        out[9..41].* = hash;
+        return out;
+    }
+
+    fn encodeBlockDataKey(number: u64, hash: [32]u8) [40]u8 {
+        var out: [40]u8 = undefined;
+        std.mem.writeInt(u64, out[0..8], number, .big);
+        out[8..40].* = hash;
+        return out;
+    }
+
+    fn worker(self: *BgBlockPersistState) void {
+        var batch = std.ArrayListUnmanaged(*PendingItem).empty;
+        defer batch.deinit(self.allocator);
+
+        while (true) {
+            self.mutex.lock();
+            while (self.queue.items.len == 0 and !self.stopping) {
+                self.cond.wait(&self.mutex);
+            }
+            if (self.queue.items.len == 0 and self.stopping) {
+                self.mutex.unlock();
+                return;
+            }
+            std.mem.swap(std.ArrayListUnmanaged(*PendingItem), &self.queue, &batch);
+            self.in_flight = true;
+            self.mutex.unlock();
+
+            var write_err: ?anyerror = null;
+            for (batch.items) |item| {
+                if (write_err != null) break;
+                const hk = encodeHeaderKey(item.number, item.hash);
+                const nk = encodeHashToNumKey(item.hash);
+                var num_be: [8]u8 = undefined;
+                std.mem.writeInt(u64, &num_be, item.number, .big);
+                const tk = encodeTdKey(item.number, item.hash);
+                var td_be: [32]u8 = undefined;
+                std.mem.writeInt(u256, &td_be, item.total_difficulty, .big);
+                const bk = encodeBlockDataKey(item.number, item.hash);
+                const ops = [_]platform_kv.Op{
+                    .{ .column = .headers, .key = &hk, .value = item.header_rlp },
+                    .{ .column = .headers, .key = &nk, .value = &num_be },
+                    .{ .column = .headers, .key = &tk, .value = &td_be },
+                    .{ .column = .bodies, .key = &bk, .value = item.body_rlp },
+                    .{ .column = .receipts, .key = &bk, .value = item.receipts_bytes },
+                };
+                self.kv.write(&ops, false) catch |e| {
+                    write_err = e;
+                };
+            }
+
+            self.mutex.lock();
+            if (write_err) |e| {
+                if (self.err == null) self.err = e;
+            }
+            for (batch.items) |item| {
+                if (self.pending.get(item.hash)) |cur| {
+                    if (cur == item) _ = self.pending.remove(item.hash);
+                }
+            }
+            if (self.pending.count() == 0) {
+                self.pending.clearRetainingCapacity();
+            }
+            self.in_flight = false;
+            if (self.queue.items.len == 0) {
+                self.drained_cond.broadcast();
+            }
+            self.mutex.unlock();
+
+            for (batch.items) |item| {
+                item.deinit(self.allocator);
+                self.allocator.destroy(item);
+            }
+            batch.clearRetainingCapacity();
+        }
+    }
+
+    pub fn enqueue(
+        self: *BgBlockPersistState,
+        number: u64,
+        hash: [32]u8,
+        total_difficulty: u256,
+        header_rlp: []u8,
+        body_rlp: []u8,
+        receipts_bytes: []u8,
+    ) !void {
+        if (!self.initialized) return error.NotInitialized;
+        const item = try self.allocator.create(PendingItem);
+        errdefer self.allocator.destroy(item);
+        item.* = .{
+            .number = number,
+            .hash = hash,
+            .total_difficulty = total_difficulty,
+            .header_rlp = header_rlp,
+            .body_rlp = body_rlp,
+            .receipts_bytes = receipts_bytes,
+        };
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.err) |e| {
+            self.err = null;
+            return e;
+        }
+        while (self.queue.items.len >= 32 and self.thread != null) {
+            self.drained_cond.wait(&self.mutex);
+        }
+        if (self.thread == null) {
+            self.stopping = false;
+            self.thread = try std.Thread.spawn(.{}, worker, .{self});
+        }
+        try self.queue.ensureUnusedCapacity(self.allocator, 1);
+        try self.pending.ensureUnusedCapacity(self.allocator, 1);
+        self.queue.appendAssumeCapacity(item);
+        self.pending.putAssumeCapacity(hash, item);
+        self.cond.signal();
+    }
+
+    pub fn drain(self: *BgBlockPersistState) !void {
+        if (!self.initialized) return;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.queue.items.len > 0 or self.in_flight) {
+            self.drained_cond.wait(&self.mutex);
+        }
+        if (self.err) |e| {
+            self.err = null;
+            return e;
+        }
+    }
+
+    pub fn deinit(self: *BgBlockPersistState) void {
+        if (!self.initialized) return;
+        self.mutex.lock();
+        self.stopping = true;
+        self.cond.broadcast();
+        const th = self.thread;
+        self.thread = null;
+        self.mutex.unlock();
+        if (th) |t| t.join();
+        for (self.queue.items) |item| {
+            item.deinit(self.allocator);
+            self.allocator.destroy(item);
+        }
+        self.queue.deinit(self.allocator);
+        self.pending.deinit(self.allocator);
+        self.initialized = false;
+    }
+};
+
 /// Single-slot asynchronous FlatDb persistence worker.
 ///
 /// The main thread builds `PreparedFlush` using warm `ReadCache` pre-images
@@ -339,6 +602,11 @@ pub const FullNodeHost = if (enabled) struct {
     bg_flush: BgFlushState = .{},
     /// Persistent background `.tx_index` writer for non-durable FCU extensions.
     bg_tx_index: BgTxIndexState = .{},
+    /// Persistent background staged-block writer for `stageEngineBlock`.
+    bg_block_persist: BgBlockPersistState = .{},
+    /// O(1) cache of the most recently staged block's total difficulty.
+    last_staged_hash: ?[32]u8 = null,
+    last_staged_td: u256 = 0,
     /// Ordinary layer writes move the persisted marker without syncing the
     /// log. Only a successful durable checkpoint advances this height.
     /// Start conservatively after reopen, even if forkchoice survived.
@@ -398,6 +666,8 @@ pub const FullNodeHost = if (enabled) struct {
         if (comptime !@import("builtin").single_threaded) {
             host.bg_tx_index.init(allocator, kv_ptr.backend());
             host.node.chain.pending_tx_lookup = host.bg_tx_index.lookupHook();
+            host.bg_block_persist.init(allocator, kv_ptr.backend());
+            host.node.chain.pending_block_lookup = host.bg_block_persist.lookupHook();
         }
         return host;
     }
@@ -418,6 +688,10 @@ pub const FullNodeHost = if (enabled) struct {
         try self.bg_tx_index.drain();
     }
 
+    pub fn drainBackgroundBlockPersist(self: *FullNodeHost) !void {
+        try self.bg_block_persist.drain();
+    }
+
     pub fn acquireImportStateManager(self: *FullNodeHost) !*state_manager.StateManager {
         if (self.import_sm == null) {
             self.import_sm = try state_manager.StateManager.init(self.allocator, null);
@@ -427,6 +701,8 @@ pub const FullNodeHost = if (enabled) struct {
     }
 
     pub fn deinit(self: *FullNodeHost) void {
+        self.bg_block_persist.deinit();
+        self.node.chain.pending_block_lookup = null;
         self.bg_tx_index.deinit();
         self.node.chain.pending_tx_lookup = null;
         self.drainBackgroundFlush() catch |err| {
@@ -773,62 +1049,108 @@ pub fn stageEngineBlock(
     receipts: []const primitives.Receipt.Receipt,
     prune_empty: bool,
     prepared_layer: if (enabled) ?flat_layer.BlockLayer else void,
-    pre_encoded: ?*const PreEncodedStageBytes,
+    pre_encoded: ?*PreEncodedStageBytes,
 ) !void {
     if (comptime !enabled) return;
     var owned_layer = prepared_layer;
     errdefer if (owned_layer) |*l| l.deinit();
     const host = rt.full orelse return;
-    const header_rlp_owned: ?[]u8 = if (pre_encoded != null and pre_encoded.?.header_rlp != null)
-        null
-    else
-        try primitives.BlockHeader.rlpEncode(&block.header, rt.allocator);
-    defer if (header_rlp_owned) |b| rt.allocator.free(b);
-    const header_rlp = if (header_rlp_owned) |b| b else pre_encoded.?.header_rlp.?;
+    const alloc = host.allocator;
 
-    const body_rlp_owned: ?[]u8 = if (pre_encoded != null and pre_encoded.?.body_rlp != null)
-        null
-    else
-        try queries.encodeBlockBodyRlp(rt.allocator, &block);
-    defer if (body_rlp_owned) |b| rt.allocator.free(b);
-    const body_rlp = if (body_rlp_owned) |b| b else pre_encoded.?.body_rlp.?;
+    var header_rlp: ?[]u8 = if (pre_encoded) |pe| blk: {
+        const b = pe.header_rlp;
+        pe.header_rlp = null;
+        break :blk b;
+    } else null;
+    if (header_rlp == null) header_rlp = try primitives.BlockHeader.rlpEncode(&block.header, alloc);
+    errdefer if (header_rlp) |b| alloc.free(b);
 
-    const receipts_bytes_owned: ?[]u8 = if (pre_encoded != null and pre_encoded.?.receipts_bytes != null)
-        null
-    else
-        try queries.encodeBlockReceipts(rt.allocator, receipts);
-    defer if (receipts_bytes_owned) |b| rt.allocator.free(b);
-    const receipts_bytes = if (receipts_bytes_owned) |b| b else pre_encoded.?.receipts_bytes.?;
-    const parent_td: u256 = if (block.header.number > 0)
-        (try host.node.chain.getTotalDifficulty(block.header.number - 1, parent_hash)) orelse 0
-    else
-        0;
+    var body_rlp: ?[]u8 = if (pre_encoded) |pe| blk: {
+        const b = pe.body_rlp;
+        pe.body_rlp = null;
+        break :blk b;
+    } else null;
+    if (body_rlp == null) body_rlp = try queries.encodeBlockBodyRlp(alloc, &block);
+    errdefer if (body_rlp) |b| alloc.free(b);
 
-    const bundle = chain_store.BlockBundle{
-        .number = block.header.number,
-        .hash = block.hash,
-        .header_rlp = header_rlp,
-        .body_rlp = body_rlp,
-        .receipts_bytes = receipts_bytes,
-        .canonical = false,
-        .logs_bloom = block.header.logs_bloom,
-        .total_difficulty = parent_td +| block.header.difficulty,
-        .tx_hashes = &.{},
-    };
-    // The execution loop has already hashed each canonical raw transaction
-    // into its receipt. Copy only those hashes after a successful commit.
-    if (owned_layer) |layer| {
-        owned_layer = null;
-        _ = try host.node.commitPreparedLayer(sm, layer, block.header.state_root, bundle, false);
-    } else {
-        _ = try host.node.commitBlock(sm, .{
+    var receipts_bytes: ?[]u8 = if (pre_encoded) |pe| blk: {
+        const b = pe.receipts_bytes;
+        pe.receipts_bytes = null;
+        break :blk b;
+    } else null;
+    if (receipts_bytes == null) receipts_bytes = try queries.encodeBlockReceipts(alloc, receipts);
+    errdefer if (receipts_bytes) |b| alloc.free(b);
+
+    const parent_td: u256 = if (block.header.number > 0) blk: {
+        if (host.last_staged_hash) |lh| {
+            if (std.mem.eql(u8, &lh, &parent_hash)) break :blk host.last_staged_td;
+        }
+        break :blk (try host.node.chain.getTotalDifficulty(block.header.number - 1, parent_hash)) orelse 0;
+    } else 0;
+    const total_difficulty = parent_td +| block.header.difficulty;
+
+    const async_block_persist = (comptime !@import("builtin").single_threaded) and host.bg_block_persist.initialized;
+    if (async_block_persist) {
+        const layer = if (owned_layer) |l| blk: {
+            owned_layer = null;
+            break :blk l;
+        } else try fullnode.block_commit.buildBlockLayer(host.node.allocator, &host.node.flat, host.node.exec, sm, .{
             .block_number = block.header.number,
             .block_hash = block.hash,
             .parent_hash = parent_hash,
             .expected_state_root = block.header.state_root,
             .prune_empty = prune_empty,
-        }, bundle, false);
+        });
+        const inserted = try fullnode.block_commit.stageLayer(&host.node.flat, layer, block.header.state_root);
+        host.bg_block_persist.enqueue(
+            block.header.number,
+            block.hash,
+            total_difficulty,
+            header_rlp.?,
+            body_rlp.?,
+            receipts_bytes.?,
+        ) catch |err| {
+            if (inserted) host.node.flat.layers.removeLayer(block.hash);
+            return err;
+        };
+        header_rlp = null;
+        body_rlp = null;
+        receipts_bytes = null;
+        sm.resetOverlay();
+        if (host.node.flat.layers.count() >= host.node.options.max_unpersisted_layers) {
+            try host.drainBackgroundFlush();
+            try host.node.flushRetainingWindow(false);
+        }
+    } else {
+        defer if (header_rlp) |b| alloc.free(b);
+        defer if (body_rlp) |b| alloc.free(b);
+        defer if (receipts_bytes) |b| alloc.free(b);
+        const bundle = chain_store.BlockBundle{
+            .number = block.header.number,
+            .hash = block.hash,
+            .header_rlp = header_rlp.?,
+            .body_rlp = body_rlp.?,
+            .receipts_bytes = receipts_bytes.?,
+            .canonical = false,
+            .logs_bloom = block.header.logs_bloom,
+            .total_difficulty = total_difficulty,
+            .tx_hashes = &.{},
+        };
+        if (owned_layer) |layer| {
+            owned_layer = null;
+            _ = try host.node.commitPreparedLayer(sm, layer, block.header.state_root, bundle, false);
+        } else {
+            _ = try host.node.commitBlock(sm, .{
+                .block_number = block.header.number,
+                .block_hash = block.hash,
+                .parent_hash = parent_hash,
+                .expected_state_root = block.header.state_root,
+                .prune_empty = prune_empty,
+            }, bundle, false);
+        }
     }
+    host.last_staged_hash = block.hash;
+    host.last_staged_td = total_difficulty;
     host.staged_hashes.remember(&block, receipts);
 }
 
@@ -938,6 +1260,10 @@ pub fn promoteEngineHead(
     const state_first = try rewind.finalityNeedsState(host, head_hash, next_finalized);
     const is_reorg_or_shorten = disconnected.items.len > 0 or (previous_head_hash != null and old_canonical_max > head_number);
     const async_tx_index = comptime !@import("builtin").single_threaded;
+    // Guarantee strict WAL ordering (staged header/body/receipts always land
+    // before canonical head metadata). By the time FCU arrives over Engine RPC,
+    // bg_block_persist has usually already finished during the HTTP gap (~0 us).
+    try host.drainBackgroundBlockPersist();
     const defer_tx_index = async_tx_index and !is_reorg_or_shorten and !state_first and rev_new.items.len == 1 and rev_new.items[0].tx_hashes.len > 0;
     if (is_reorg_or_shorten or state_first) {
         try host.drainBackgroundTxIndex();
@@ -1056,6 +1382,7 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
     try host.pollBackgroundFlush();
     const durable = fin.number / 256 > host.synced_finalized / 256;
     if (durable) {
+        try host.drainBackgroundBlockPersist();
         try host.drainBackgroundTxIndex();
         try host.drainBackgroundFlush();
     } else if (host.bg_flush.isActive() and db.layers.count() < host.node.options.max_unpersisted_layers -| 4) {

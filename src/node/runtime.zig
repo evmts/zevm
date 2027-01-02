@@ -5083,7 +5083,7 @@ pub const NodeRuntime = struct {
         payload_block: primitives.Block.Block,
         requests_hash: ?[32]u8,
     ) anyerror!EnginePayloadImportResult {
-        return self.importEnginePayloadBlockWithOptions(payload_block, requests_hash, null);
+        return self.importEnginePayloadBlockWithOptions(payload_block, requests_hash, null, null);
     }
 
     /// Like `importEnginePayloadBlock`, for callers (such as Engine API JSON-RPC
@@ -5098,6 +5098,21 @@ pub const NodeRuntime = struct {
             payload_block,
             requests_hash,
             payload_block.header.transactions_root,
+            null,
+        );
+    }
+
+    pub fn importEnginePayloadBlockTrustedTxsRootWithDecoded(
+        self: *NodeRuntime,
+        payload_block: primitives.Block.Block,
+        requests_hash: ?[32]u8,
+        predecoded_inputs: ?[]const sender_recovery.Input,
+    ) anyerror!EnginePayloadImportResult {
+        return self.importEnginePayloadBlockWithOptions(
+            payload_block,
+            requests_hash,
+            payload_block.header.transactions_root,
+            predecoded_inputs,
         );
     }
 
@@ -5106,6 +5121,7 @@ pub const NodeRuntime = struct {
         payload_block: primitives.Block.Block,
         requests_hash: ?[32]u8,
         precomputed_transactions_root: ?[32]u8,
+        predecoded_inputs: ?[]const sender_recovery.Input,
     ) anyerror!EnginePayloadImportResult {
         var block = payload_block;
         var block_scope = telemetry.BlockScope.begin(.engine_new_payload, block.header.number);
@@ -5330,6 +5346,7 @@ pub const NodeRuntime = struct {
                 else
                     null,
                 .precomputed_transactions_root = precomputed_transactions_root,
+                .predecoded_inputs = predecoded_inputs,
                 .precomputed_recent_hashes = precomputed_recent_hashes,
                 .prewarm_target = if (comptime light_only_build) {} else if (using_full) &prewarm_target else null,
                 .state_root_hook = if (comptime light_only_build) {} else if (comptime !full_node_enabled)
@@ -6564,6 +6581,7 @@ const MaterializeImportedBlockOptions = struct {
     skip_block_checkpoint: bool = false,
     /// Optional precomputed transactions root (from Engine payload reconstruction).
     precomputed_transactions_root: ?[32]u8 = null,
+    predecoded_inputs: ?[]const sender_recovery.Input = null,
     /// Optional pre-resolved 256 ancestor hashes (oldest-to-newest) from `DiskChainStore`.
     precomputed_recent_hashes: ?[]const [32]u8 = null,
     /// Optional advisory prewarmer target fired once txs are decoded & senders recovered.
@@ -6775,11 +6793,14 @@ fn materializeImportedBlock(
         if (import_pool) |pool| pool.executor() else null
     else
         null;
-    var prepared = try PreparedTransactions.decodeOnly(
-        allocator,
-        block,
-        options.allow_impersonated_legacy,
-    );
+    var prepared = if (options.predecoded_inputs) |predecoded|
+        try PreparedTransactions.fromPredecoded(allocator, predecoded)
+    else
+        try PreparedTransactions.decodeOnly(
+            allocator,
+            block,
+            options.allow_impersonated_legacy,
+        );
     defer prepared.deinit(allocator);
 
     const will_run_parallel_evm = if (comptime NodeRuntime.full_node_enabled and evm_backend.guillotine_supported) blk: {
@@ -7235,45 +7256,15 @@ fn materializeImportedBlock(
             // Compute receiptsRoot with full multi-core leaf parallelism (~0.1ms for 1,000 receipts)
             // when the block has >= 128 receipts so thin-stateRoot blocks (e.g. 1,000 EOA transfers)
             // never stall waiting for a single-threaded receipts trie worker.
-            const run_rcpt_root_upfront = receipts.items.len >= 320;
-            if (run_rcpt_root_upfront) {
-                const t_rcpt = if (active_prof != null) telemetry.nowNs() else 0;
-                receipts_root = try block_builder.computeReceiptsRootParallel(allocator, exec, receipts.items);
-                if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt);
-            }
-
-            const ReceiptsTask = struct {
-                alloc: std.mem.Allocator,
-                items: []const primitives.Receipt.Receipt,
-                compute_root: bool,
-                encode_disk: bool,
-                root: [32]u8 = undefined,
-                bloom: [256]u8 = undefined,
-                receipts_bytes: ?[]u8 = null,
-                err: ?anyerror = null,
-
-                fn run(raw: *anyopaque) void {
-                    const self: *@This() = @ptrCast(@alignCast(raw));
-                    if (self.compute_root) {
-                        self.root = block_builder.computeReceiptsRoot(self.alloc, self.items) catch |e| {
-                            self.err = e;
-                            return;
-                        };
-                    }
-                    self.bloom = block_builder.aggregateLogsBloom(self.items);
-                    if (self.encode_disk) {
-                        self.receipts_bytes = runtime_full.queries.encodeBlockReceipts(self.alloc, self.items) catch |e| {
-                            self.err = e;
-                            return;
-                        };
-                    }
-                }
-            };
+            // Run receiptsRoot leaf hashing + logsBloom across up to 4 advisory
+            // workers concurrently with stateRoot (plus BodyTask encoding header/body/receipts).
             const BodyTask = struct {
                 alloc: std.mem.Allocator,
                 blk: *const primitives.Block.Block,
+                items: []const primitives.Receipt.Receipt,
                 header_rlp: ?[]u8 = null,
                 body_rlp: ?[]u8 = null,
+                receipts_bytes: ?[]u8 = null,
                 err: ?anyerror = null,
 
                 fn run(raw: *anyopaque) void {
@@ -7286,29 +7277,30 @@ fn materializeImportedBlock(
                         self.err = e;
                         return;
                     };
+                    self.receipts_bytes = runtime_full.queries.encodeBlockReceipts(self.alloc, self.items) catch |e| {
+                        self.err = e;
+                        return;
+                    };
                 }
             };
 
             const want_stage = options.pre_encoded_stage != null;
-            var rcpt_task = ReceiptsTask{
-                .alloc = host.allocator,
-                .items = receipts.items,
-                .compute_root = !run_rcpt_root_upfront,
-                .encode_disk = want_stage,
-            };
+            var rcpt_job = block_builder.AsyncReceiptsJob{};
             var body_task = BodyTask{
                 .alloc = host.allocator,
                 .blk = &block,
+                .items = receipts.items,
             };
             var active_tasks = false;
             defer {
                 if (active_tasks) host.exec.executor().drain();
-                if (rcpt_task.receipts_bytes) |b| host.allocator.free(b);
+                rcpt_job.deinit(host.allocator);
+                if (body_task.receipts_bytes) |b| host.allocator.free(b);
                 if (body_task.header_rlp) |b| host.allocator.free(b);
                 if (body_task.body_rlp) |b| host.allocator.free(b);
             }
 
-            const spawned_rcpt = exec.spawnAdvisory(.{ .ctx = @ptrCast(&rcpt_task), .run = ReceiptsTask.run });
+            const spawned_rcpt = try rcpt_job.start(host.allocator, exec, receipts.items);
             const spawned_body = if (want_stage)
                 exec.spawnAdvisory(.{ .ctx = @ptrCast(&body_task), .run = BodyTask.run })
             else
@@ -7330,25 +7322,25 @@ fn materializeImportedBlock(
             }
 
             const t_rcpt_wait = if (active_prof != null) telemetry.nowNs() else 0;
-            if (!spawned_rcpt) ReceiptsTask.run(@ptrCast(&rcpt_task));
+            rcpt_job.runUnspawned();
             if (want_stage and !spawned_body) BodyTask.run(@ptrCast(&body_task));
             if (active_tasks) {
                 exec.drain();
                 active_tasks = false;
             }
+            const rcpt_res = try rcpt_job.finish();
             if (active_prof) |p| p.receipts_root_ns +|= telemetry.elapsedNs(t_rcpt_wait);
 
-            if (rcpt_task.err) |e| return e;
             if (body_task.err) |e| return e;
-            if (!run_rcpt_root_upfront) receipts_root = rcpt_task.root;
-            logs_bloom = rcpt_task.bloom;
+            receipts_root = rcpt_res.root;
+            logs_bloom = rcpt_res.bloom;
             if (options.pre_encoded_stage) |stage| {
                 stage.header_rlp = body_task.header_rlp;
                 body_task.header_rlp = null;
                 stage.body_rlp = body_task.body_rlp;
                 body_task.body_rlp = null;
-                stage.receipts_bytes = rcpt_task.receipts_bytes;
-                rcpt_task.receipts_bytes = null;
+                stage.receipts_bytes = body_task.receipts_bytes;
+                body_task.receipts_bytes = null;
             }
         } else {
             var receipt_job = ReceiptCommitment{ .receipts = receipts.items };
@@ -7474,11 +7466,26 @@ fn materializeImportedBlock(
 const PreparedTransactions = struct {
     /// Decoded envelopes of the leading `inputs.len` transactions.
     /// `recover == false` marks an impersonated legacy transaction.
-    inputs: []sender_recovery.Input,
+    inputs: []const sender_recovery.Input,
     senders: []primitives.Address,
     /// Error decoding transaction `inputs.len`, when decoding stopped early.
     decode_error: ?anyerror,
     recovery_failure: ?sender_recovery.Failure,
+    owns_inputs: bool = true,
+
+    fn fromPredecoded(
+        allocator: std.mem.Allocator,
+        predecoded: []const sender_recovery.Input,
+    ) !PreparedTransactions {
+        const senders = try allocator.alloc(primitives.Address, predecoded.len);
+        return .{
+            .inputs = predecoded,
+            .senders = senders,
+            .decode_error = null,
+            .recovery_failure = null,
+            .owns_inputs = false,
+        };
+    }
 
     fn decodeOnly(
         allocator: std.mem.Allocator,
@@ -7534,9 +7541,12 @@ const PreparedTransactions = struct {
     }
 
     fn deinit(self: *PreparedTransactions, allocator: std.mem.Allocator) void {
-        const capacity = self.senders.len;
-        for (self.inputs) |*input| input.decoded.deinit(allocator);
-        allocator.free(self.inputs.ptr[0..capacity]);
+        if (self.owns_inputs) {
+            const capacity = self.senders.len;
+            const mutable = @constCast(self.inputs);
+            for (mutable) |*input| input.decoded.deinit(allocator);
+            allocator.free(mutable.ptr[0..capacity]);
+        }
         allocator.free(self.senders);
     }
 
