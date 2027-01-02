@@ -82,6 +82,10 @@ fn runSequential(
             .{
                 .backend = cfg.backend,
                 .hardfork_override = cfg.hardfork,
+                .receipt_type = tx_encoding.envelopeReceiptType(inp.decoded),
+                .max_fee_per_gas = tx_encoding.envelopeMaxFeePerGas(inp.decoded),
+                .max_priority_fee_per_gas = tx_encoding.envelopeMaxPriorityFeePerGas(inp.decoded),
+                .authorization_list = tx_encoding.envelopeAuthorizationList(inp.decoded),
                 .remaining_block_gas = cfg.block_gas_limit - cum_gas,
                 .canonical_tx_hash = tx_hash,
                 .reusable_evm = &reusable,
@@ -1037,4 +1041,165 @@ test "parallel_exec with real FlatDb backend and outer checkpoint tracks serial 
     try std.testing.expectEqual(@as(usize, 6), nocp_res.reexecuted_serial);
     try std.testing.expectEqualSlices(u8, &seq_root, &nocp_root);
     try std.testing.expectEqualSlices(u8, &seq_rr, &nocp_rr);
+}
+
+test "parallel_exec EIP-7702 zero-tip flush precedes authorization of the cold beneficiary" {
+    if (comptime !state_manager.state_backend_enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    // Signed Prague transaction on chain 1 from fixture key 43. Key 42 authorizes
+    // 0xd101 at nonce zero. The outer transaction calls 0xe101 with no value.
+    const encoded = "04f8c90180843b9aca008477359400830493e0940000000000000000000000000000" ++
+        "00000000e1018080c0f85cf85a0194000000000000000000000000000000000000d1" ++
+        "018001a00f6e5b564145786669f08de0f37b293de51e8a337bfc8bc49a2a5ba1f472" ++
+        "cf98a0764843ef318e4dcd507f8e67d30aa7e59384fde948efda9d5e23fa7eb58281" ++
+        "6f80a05ba0ae4b91db240519305a6370e167532a46beb086973e88c4efeb9538ece3" ++
+        "4ea07b8bb102bfc3433af561584b8f673328739af304e4d8b4ab1d7256f0df62a24d";
+    var bytes: [encoded.len / 2]u8 = undefined;
+    const raw = try std.fmt.hexToBytes(&bytes, encoded);
+    var decoded = try tx_encoding.decodeEnvelope(allocator, raw);
+    defer decoded.deinit(allocator);
+    const relayer = try tx_encoding.recoverEnvelopeSender(allocator, decoded);
+    const auths = tx_encoding.envelopeAuthorizationList(decoded);
+    try std.testing.expectEqual(@as(usize, 1), auths.len);
+    const coinbase = try auths[0].authority();
+    try std.testing.expect(relayer.equals(primitives.Address.fromU256(0xeb3025e7ac2764040384316b33476e048961a71f)));
+    try std.testing.expect(coinbase.equals(primitives.Address.fromU256(0xae3dffee97f92db0201d11cb8877c89738353bce)));
+    const sink = primitives.Address.fromU256(0xe101);
+
+    var owned = std.ArrayList([]u8).empty;
+    defer {
+        for (owned.items) |buf| allocator.free(buf);
+        owned.deinit(allocator);
+    }
+    var inputs = std.ArrayList(parallel_exec.TxInput).empty;
+    defer {
+        for (inputs.items) |*inp| if (inp.decoded == .legacy) inp.decoded.deinit(allocator);
+        inputs.deinit(allocator);
+    }
+    try appendJournalTx(allocator, &owned, &inputs, try makeSender(0), 0, sink, 0, &.{}, 21_000, 1_000_000_000, false);
+    try inputs.append(allocator, .{
+        .decoded = decoded,
+        .tx = tx_encoding.envelopeToLegacyLikeTx(decoded),
+        .sender = relayer,
+        .raw = raw,
+        .impersonated_legacy = false,
+    });
+    for (1..3) |i| {
+        const sender = try makeSender(@intCast(i));
+        try appendJournalTx(allocator, &owned, &inputs, sender, 0, sink, 0, &.{}, 21_000, 1_000_000_000, false);
+    }
+
+    var exec: native_exec.NativeExecutor = undefined;
+    try exec.init(allocator, 4);
+    defer exec.deinit();
+    const genesis = makeBlockHash(0x31, 0);
+    const block_hash = makeBlockHash(0x32, 1);
+    var ctx = std.mem.zeroes(guillotine_mini.BlockContext);
+    ctx.chain_id = 1;
+    ctx.block_number = 1;
+    ctx.block_timestamp = 1_750_000_000;
+    ctx.block_gas_limit = 30_000_000;
+    ctx.block_base_fee = 1_000_000_000;
+    ctx.blob_base_fee = 1;
+    ctx.block_coinbase = coinbase;
+    const cfg = parallel_exec.ParallelConfig{
+        .block_hash = block_hash,
+        .parent_hash = genesis,
+        .block_number = 1,
+        .block_gas_limit = 30_000_000,
+        .max_block_blob_gas = null,
+        .chain_id = 1,
+        .validate_tx_chain_id = true,
+        .hardfork = .PRAGUE,
+        .block_ctx = ctx,
+        .backend = .guillotine,
+        .reusable_evm = null,
+        .pq_precompiles = false,
+        .record_touched = false,
+        .force_parallel = true,
+    };
+    // The first transfer pays no tip. Its touch deletes the beneficiary,
+    // so the authorization cannot earn a refund for an existing account.
+    const expected_gas = [_]u256{ 21_000, 46_000, 21_000, 21_000 };
+    const delegate = primitives.Address.fromU256(0xd101);
+    const designation = [_]u8{ 0xef, 0x01, 0x00 } ++ delegate.bytes;
+    var roots: [2][32]u8 = undefined;
+    var receipt_roots: [2][32]u8 = undefined;
+    for (0..2) |i| {
+        var mem = kv_mod.MemKv.init(allocator);
+        defer mem.deinit();
+        var node = try fullnode.FullNode.open(allocator, mem.backend(), exec.executor(), .{
+            .cache_bytes = 0,
+            .max_unpersisted_layers = 1,
+            .reorg_window = 0,
+        });
+        defer node.deinit();
+        var sm = try state_manager.StateManager.init(allocator, null);
+        defer sm.deinit();
+        node.attachStateManager(&sm, node.head_hash);
+        for (inputs.items) |inp| try sm.setBalance(inp.sender, 1_000_000_000_000_000_000);
+        try sm.setBalance(sink, 1);
+        try sm.setBalance(coinbase, 0);
+        // Preserve an existing empty account in the parent. Its first access
+        // must be the zero-tip touch, without a prior presence read.
+        _ = try node.commitBlock(&sm, .{
+            .block_number = 0,
+            .block_hash = genesis,
+            .parent_hash = node.head_hash,
+            .prune_empty = false,
+        }, .{
+            .number = 0,
+            .hash = genesis,
+            .header_rlp = &.{},
+            .body_rlp = null,
+            .receipts_bytes = null,
+            .canonical = true,
+        }, false);
+        try node.flat.flushTo(genesis, false);
+        try std.testing.expect(!sm.journaled_state.account_cache.has(coinbase));
+        var receipts = std.ArrayList(primitives.Receipt.Receipt).empty;
+        defer receipts.deinit(allocator);
+        defer for (receipts.items) |r| r.deinit(allocator);
+        try sm.checkpoint();
+        if (i == 0) {
+            const gas = try runSequential(allocator, &sm, inputs.items, cfg, &receipts);
+            try std.testing.expectEqual(@as(u64, 109_000), gas);
+        } else {
+            var pool = parallel_exec.WorkerPool.init(allocator);
+            defer pool.deinit();
+            var adapter = host_adapter.HostAdapter{ .state = &sm };
+            const result = (try parallel_exec.executeBlockParallel(
+                allocator,
+                &sm,
+                &adapter,
+                &node.flat,
+                exec.executor(),
+                &pool,
+                inputs.items,
+                cfg,
+                null,
+                &receipts,
+            )) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 3), result.committed_parallel);
+            try std.testing.expectEqual(@as(usize, 1), result.reexecuted_serial);
+            try std.testing.expectEqual(@as(u64, 109_000), result.cumulative_gas_used);
+        }
+        try std.testing.expectEqual(@as(usize, 4), receipts.items.len);
+        var cumulative: u256 = 0;
+        for (receipts.items, expected_gas, inputs.items) |r, gas, inp| {
+            cumulative += gas;
+            try std.testing.expect((r.status orelse return error.TestUnexpectedResult).success);
+            try std.testing.expectEqual(gas, r.gas_used);
+            try std.testing.expectEqual(cumulative, r.cumulative_gas_used);
+            try std.testing.expectEqual(tx_encoding.envelopeReceiptType(inp.decoded), r.type);
+        }
+        try std.testing.expectEqual(@as(u64, 1), try sm.getNonce(coinbase));
+        try std.testing.expectEqual(@as(u256, 46_000_000_000_000), try sm.getBalance(coinbase));
+        try std.testing.expectEqualSlices(u8, &designation, try sm.getCode(coinbase));
+        sm.commit();
+        receipt_roots[i] = try block_builder.computeReceiptsRoot(allocator, receipts.items);
+        roots[i] = try commitFlatBlock(&node, &sm, 1, genesis, block_hash);
+    }
+    try std.testing.expectEqualSlices(u8, &roots[0], &roots[1]);
+    try std.testing.expectEqualSlices(u8, &receipt_roots[0], &receipt_roots[1]);
 }

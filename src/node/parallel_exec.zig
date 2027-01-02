@@ -2007,13 +2007,19 @@ test "parallel_exec EIP-7702 backend empty beneficiary removed on zero tip flush
     const untouched = primitives.Address.fromU256(0xE124);
     try backend.putAccount(beneficiary, state_manager.AccountState.init());
     try backend.putAccount(untouched, state_manager.AccountState.init());
-    try std.testing.expect((try sm.accountPresence(beneficiary)) == .empty);
     try sm.checkpoint();
-    defer sm.revert();
-    var touched = true;
-    var tip: u256 = 0;
-    try flushPendingCoinbase(&sm, &adapter, beneficiary, &tip, &touched);
-    try std.testing.expect(!touched);
-    try std.testing.expect((try sm.accountPresence(beneficiary)) == .absent);
-    try std.testing.expect((try sm.accountPresence(untouched)) == .empty);
+    {
+        errdefer sm.revert();
+        var touched = true;
+        var tip: u256 = 0;
+        try std.testing.expect(!sm.journaled_state.account_cache.has(beneficiary));
+        try flushPendingCoinbase(&sm, &adapter, beneficiary, &tip, &touched);
+        try std.testing.expect(!touched);
+        try std.testing.expect(sm.isAccountDeleted(beneficiary));
+        try std.testing.expect((try sm.accountPresence(beneficiary)) == .absent);
+        try std.testing.expect((try sm.accountPresence(untouched)) == .empty);
+    }
+    sm.revert();
+    try std.testing.expect(!sm.isAccountDeleted(beneficiary));
+    try std.testing.expect((try sm.accountPresence(beneficiary)) == .empty);
 }
