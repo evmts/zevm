@@ -7082,7 +7082,7 @@ fn materializeImportedBlock(
                     if (streaming_opt) |*sr| {
                         if (!sr.main_thread_helps and sr.isRecoveryComplete() and tx_index + 32 < block.body.transactions.len) {
                             serial_prep_started = true;
-                            sr.drain();
+                            sr.cancelAndDrain();
                             if (options.prewarm_target) |pt| {
                                 if (pt.rt.full) |host| {
                                     serial_prep = prep_guard.begin(host, block.header.parent_hash);
@@ -7755,16 +7755,7 @@ fn flushSerialCoinbase(
         cb_acct.balance = std.math.add(u256, cb_acct.balance, pending_tip.*) catch return error.StateError;
         try sm.journaled_state.putAccount(coinbase, cb_acct);
     } else if (hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
-        const journal = &sm.journaled_state;
-        const present = journal.account_cache.has(coinbase) or
-            journal.contract_cache.cache.contains(coinbase) or
-            journal.storage_cache.cache.contains(coinbase);
-        if (present) {
-            const cb_acct = try sm.getAccountReadOnly(coinbase);
-            if (cb_acct.nonce == 0 and cb_acct.balance == 0 and (try sm.getCode(coinbase)).len == 0) {
-                try adapter.deleteAccount(coinbase);
-            }
-        }
+        try tx_processor.deleteTouchedEmptyAccount(sm, adapter, coinbase);
     }
     pending_tip.* = 0;
     coinbase_touched.* = false;

@@ -216,45 +216,57 @@ fn buildSenderChains(
     heads: []u32,
     next: []?u32,
 ) !usize {
-    const ChainInfo = struct { tail: u32, slot: u32 };
-    var last_by_sender = std.AutoHashMapUnmanaged([20]u8, ChainInfo).empty;
+    var last_by_sender = std.AutoHashMapUnmanaged([20]u8, u32).empty;
     defer last_by_sender.deinit(allocator);
     try last_by_sender.ensureTotalCapacity(allocator, @intCast(@min(inputs.len, 2048)));
-    const chain_gas = try allocator.alloc(u64, inputs.len);
-    defer allocator.free(chain_gas);
     var count: usize = 0;
     for (inputs, 0..) |inp, i| {
         const gop = try last_by_sender.getOrPut(allocator, inp.sender.bytes);
-        const weight: u64 = if (inp.tx.to == null or inp.tx.data.len > 0) inp.tx.gas_limit else 21_000;
         if (gop.found_existing) {
-            next[gop.value_ptr.tail] = @intCast(i);
-            gop.value_ptr.tail = @intCast(i);
-            chain_gas[gop.value_ptr.slot] +|= weight;
+            next[gop.value_ptr.*] = @intCast(i);
+            gop.value_ptr.* = @intCast(i);
         } else {
             heads[count] = @intCast(i);
-            chain_gas[count] = weight;
-            gop.value_ptr.* = .{ .tail = @intCast(i), .slot = @intCast(count) };
+            gop.value_ptr.* = @intCast(i);
             count += 1;
         }
         next[i] = null;
     }
-    if (count > 1) {
-        const order = try allocator.alloc(u32, count);
-        defer allocator.free(order);
-        for (0..count) |k| order[k] = @intCast(k);
-        const SortCtx = struct {
-            weights: []const u64,
-            pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
-                return ctx.weights[a] > ctx.weights[b];
-            }
-        };
-        std.mem.sortUnstable(u32, order, SortCtx{ .weights = chain_gas[0..count] }, SortCtx.lessThan);
-        const sorted_heads = try allocator.alloc(u32, count);
-        defer allocator.free(sorted_heads);
-        for (order, 0..) |slot, k| sorted_heads[k] = heads[slot];
-        @memcpy(heads[0..count], sorted_heads);
-    }
     return count;
+}
+
+fn sortSenderChainsLpt(
+    allocator: std.mem.Allocator,
+    inputs: []const TxInput,
+    heads: []u32,
+    next: []const ?u32,
+) !void {
+    if (heads.len <= 1) return;
+    const weights = try allocator.alloc(u64, heads.len);
+    defer allocator.free(weights);
+    const order = try allocator.alloc(u32, heads.len);
+    defer allocator.free(order);
+    for (heads, 0..) |head, k| {
+        var w: u64 = 0;
+        var cur: ?u32 = head;
+        while (cur) |idx| : (cur = next[idx]) {
+            const inp = inputs[idx];
+            w +|= if (inp.tx.to == null or inp.tx.data.len > 0) inp.tx.gas_limit else 21_000;
+        }
+        weights[k] = w;
+        order[k] = @intCast(k);
+    }
+    const SortCtx = struct {
+        weights: []const u64,
+        pub fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+            return ctx.weights[a] > ctx.weights[b];
+        }
+    };
+    std.mem.sortUnstable(u32, order, SortCtx{ .weights = weights }, SortCtx.lessThan);
+    const sorted = try allocator.alloc(u32, heads.len);
+    defer allocator.free(sorted);
+    for (order, 0..) |slot, k| sorted[k] = heads[slot];
+    @memcpy(heads, sorted);
 }
 
 const WorkerCtx = struct {
@@ -364,6 +376,7 @@ pub fn executeBlockParallel(
     defer allocator.free(next);
     const unique_senders = try buildSenderChains(allocator, inputs, heads, next);
     if (unique_senders < 2) return null;
+    try sortSenderChainsLpt(allocator, inputs, heads[0..unique_senders], next);
 
     var base = try parallel_state.BaseSnapshot.init(sm, flat, cfg.parent_hash);
     const workers = @min(@min(max_workers, @as(usize, @intCast(exec.parallelism()))), unique_senders);
@@ -2452,18 +2465,18 @@ test "JournalMark tracks storage, code, clear, delete/recreate, nested revert, b
     };
     for (slots) |r| {
         const out = TxOutcome{ .read_storage = &.{r} };
-        try std.testing.expect(!try validateOutcome(&sm, &adapter, null, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
+        try std.testing.expect(!try validateOutcome(&sm, &adapter, null, .{0} ** 20, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
     }
     for ([_]primitives.Address{ acct_clear, acct_del }) |a| {
         const out = TxOutcome{ .read_has_storage = &.{.{ .address = a.bytes, .has_storage = true, .from_base = true }} };
-        try std.testing.expect(!try validateOutcome(&sm, &adapter, null, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
+        try std.testing.expect(!try validateOutcome(&sm, &adapter, null, .{0} ** 20, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs));
     }
     const expected_valid = [_]bool{ false, false, false, true, true, false };
     for (expected_valid, 0..) |want, idx| {
         const out = TxOutcome{ .read_accounts = spec.read_accounts.items[idx .. idx + 1] };
         try std.testing.expectEqual(
             want,
-            try validateOutcome(&sm, &adapter, null, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs),
+            try validateOutcome(&sm, &adapter, null, .{0} ** 20, &out, false, &dirty, &dirty_storage, &dirty_storage_addrs),
         );
     }
     try std.testing.expect(!sm.journaled_state.read_account_cache.contains(acct_untouched));

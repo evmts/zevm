@@ -1011,7 +1011,7 @@ test "parallel_exec with real FlatDb backend and outer checkpoint tracks serial 
     try std.testing.expectEqualSlices(u8, &seq_root, &par_root);
     try std.testing.expectEqualSlices(u8, &seq_rr, &par_rr);
 
-    // Without outer checkpoint: safely degrades to all_dirty == true and re-validates untouched base storage.
+    // Without outer checkpoint: executeBlockParallel opens an internal commit checkpoint so JournalMark still tracks exact dirty addresses.
     var adapter_nocp = host_adapter.HostAdapter{ .state = &sm_nocp };
     var nocp_receipts = std.ArrayList(primitives.Receipt.Receipt){};
     defer {
@@ -1031,7 +1031,7 @@ test "parallel_exec with real FlatDb backend and outer checkpoint tracks serial 
         &nocp_receipts,
     )).?;
     if (comptime @TypeOf(sm_nocp.journaled_state.read_storage_cache) != void) {
-        try std.testing.expect(sm_nocp.journaled_state.read_storage_cache.contains(.{ .address = contract_cold, .slot = 7 }));
+        try std.testing.expect(!sm_nocp.journaled_state.read_storage_cache.contains(.{ .address = contract_cold, .slot = 7 }));
     }
     const nocp_root = try commitFlatBlock(&node_nocp, &sm_nocp, 1, genesis_hash, block_hash);
     const nocp_rr = try block_builder.computeReceiptsRoot(allocator, nocp_receipts.items);

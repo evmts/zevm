@@ -587,9 +587,23 @@ pub const HostDatabase = struct {
                     return;
                 };
             } else if (self.hardfork.isAtLeast(.SPURIOUS_DRAGON)) {
-                const acct = sm.getAccountReadOnly(cb_addr) catch return;
-                if (acct.balance == 0 and acct.nonce == 0 and isEmptyCodeHash(acct.code_hash)) {
-                    host.deleteAccount(cb_addr);
+                if (comptime !@import("zevm_build_options").light_only_wasm) {
+                    if (sm.hasBackend()) {
+                        if ((sm.accountPresence(cb_addr) catch return) == .empty) {
+                            host.deleteAccount(cb_addr);
+                        }
+                        return;
+                    }
+                }
+                const journal = &sm.journaled_state;
+                const present = journal.account_cache.has(cb_addr) or
+                    journal.contract_cache.cache.contains(cb_addr) or
+                    journal.storage_cache.cache.contains(cb_addr);
+                if (present) {
+                    const acct = sm.getAccountReadOnly(cb_addr) catch return;
+                    if (acct.balance == 0 and acct.nonce == 0 and isEmptyCodeHash(acct.code_hash)) {
+                        host.deleteAccount(cb_addr);
+                    }
                 }
             }
         } else if (tip > 0) {
@@ -1905,7 +1919,9 @@ pub fn execute(
     if (comptime builtin.is_test) {
         var evm = ReusableEvm.init(allocator);
         defer evm.deinit();
-        return evm.execute(allocator, request);
+        var owned_req = request;
+        owned_req.borrow_reusable_result = false;
+        return evm.execute(allocator, owned_req);
     }
 
     if (tls_reusable == null) {

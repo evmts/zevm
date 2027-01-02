@@ -2783,7 +2783,10 @@ fn engineGetPayloadValue(
         exec_txs.items,
         block_ctx,
         build_opts,
-    ) catch return error.BuildBlockFailed;
+    ) catch |err| {
+        log.warn(.rpc, "engine_get_payload_build_failed error={s}", .{@errorName(err)});
+        return error.BuildBlockFailed;
+    };
     defer result.deinit(temp);
 
     build_state.revert();

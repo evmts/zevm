@@ -302,6 +302,7 @@ test "forkchoice safety: periodic sync survives earlier writes and retries a fai
             try fixtures.importAndPromote(&rt, &chain, n, n);
             rt.setEngineFinalityHeads(chain.at(n).hash, chain.at(n).hash);
         }
+        try host.drainBackgroundFlush();
         try std.testing.expectEqual(@as(u64, 240), db.persistedMarker().number);
         // Leave a single unflushed layer at 256, below both batching limits.
         if (!already_flushed) try host.node.flushHead(false);

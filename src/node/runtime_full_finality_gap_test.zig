@@ -206,6 +206,7 @@ test "finality gap: a full disk during forkchoice is retryable and leaves a data
         var rt = try fixtures.openFull(allocator, datadir.path);
         defer rt.deinit();
         try stage(&rt, &chain, 1, tip);
+        try rt.full.?.drainBackgroundBlockPersist();
         const staged_len = rt.full.?.kv.log_file.len;
         const rpc = fixtures.EngineRpc.init(&rt);
         BatchTap.install(&rt);

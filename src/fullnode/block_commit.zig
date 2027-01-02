@@ -1137,6 +1137,7 @@ fn stageDirtyStorage(
             var miss_slots: [4]u256 = undefined;
             var miss_be: [4][32]u8 = undefined;
             var miss_vals: [4]u256 = undefined;
+            var miss_pos: [4]usize = undefined;
             var miss_n: usize = 0;
             while (slots.next()) |slot| {
                 const key = slot.key_ptr.*;
@@ -1152,13 +1153,15 @@ fn stageDirtyStorage(
                     miss_slots[miss_n] = key;
                     std.mem.writeInt(u256, &miss_be[miss_n], key, .big);
                     miss_vals[miss_n] = value;
+                    miss_pos[miss_n] = gop.value_ptr.items.len;
+                    gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = undefined, .value = value });
                     miss_n += 1;
                     if (miss_n == 4) {
                         const digests = fast_keccak.hashFixed32x4(miss_be);
                         inline for (0..4) |lane| {
                             hashes.putSlotHash(miss_slots[lane], digests[lane]);
                             try layer.putStorage(flat_keys.storageKey(ah, digests[lane]), miss_vals[lane]);
-                            gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = digests[lane], .value = miss_vals[lane] });
+                            gop.value_ptr.items[miss_pos[lane]].slot_hash = digests[lane];
                         }
                         miss_n = 0;
                     }
@@ -1167,7 +1170,7 @@ fn stageDirtyStorage(
             for (0..miss_n) |lane| {
                 const sh = hashes.slotHash(miss_slots[lane]);
                 try layer.putStorage(flat_keys.storageKey(ah, sh), miss_vals[lane]);
-                gop.value_ptr.appendAssumeCapacity(.{ .slot_hash = sh, .value = miss_vals[lane] });
+                gop.value_ptr.items[miss_pos[lane]].slot_hash = sh;
             }
         } else {
             while (slots.next()) |slot| {

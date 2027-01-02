@@ -880,7 +880,7 @@ test "StreamingRecovery matches sequential recovery and reports earliest error o
 
     // Full success path
     {
-        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null);
+        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null, null, true);
         defer sr.deinit(a);
         try std.testing.expect(sr.start(pool.executor()));
         for (0..block.inputs.len) |i| {
@@ -896,7 +896,7 @@ test "StreamingRecovery matches sequential recovery and reports earliest error o
     block.inputs[17].decoded.legacy.s = @splat(0);
     block.inputs[95].decoded.legacy.s = @splat(0);
     {
-        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null);
+        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null, null, true);
         defer sr.deinit(a);
         try std.testing.expect(sr.start(pool.executor()));
         var failed_at: ?usize = null;
@@ -934,7 +934,7 @@ test "StreamingRecovery waitForTx work-helps solo without workers and preserves 
 
     // Without calling start(), waitForTx must still recover every batch via work-helping.
     {
-        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null);
+        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null, null, true);
         defer sr.deinit(a);
         for (0..block.inputs.len) |i| {
             try sr.waitForTx(i);
@@ -949,7 +949,7 @@ test "StreamingRecovery waitForTx work-helps solo without workers and preserves 
     block.inputs[13].decoded.legacy.s = @splat(0);
     block.inputs[29].decoded.legacy.s = @splat(0);
     {
-        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null);
+        var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, null, null, true);
         defer sr.deinit(a);
         var failed_at: ?usize = null;
         for (0..block.inputs.len) |i| {
@@ -1017,7 +1017,7 @@ test "StreamingRecovery phase-2 warming deduplicates repeated addresses" {
     try pool.init(a, 4);
     defer pool.deinit();
 
-    var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, counting_kv.backend());
+    var sr = try StreamingRecovery.init(a, block.inputs, raw_txs, .CANCUN, senders, counting_kv.backend(), null, true);
     defer sr.deinit(a);
     try std.testing.expect(sr.start(pool.executor()));
     sr.drain();

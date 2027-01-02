@@ -1399,18 +1399,21 @@ fn checkpointFinality(host: *FullNodeHost, fin: chain_store.BlockPointer) !void 
         const layer = db.layers.layers.get(fin.hash) orelse return;
         const count = db.layers.count();
         const has_sibling = std.mem.eql(u8, &fin.hash, &host.node.head_hash) and count > layer.layer_depth;
-        if (!durable and layer.layer_depth < 32 and !has_sibling) {
+        const has_branch = if (db.layers.layers.get(host.node.head_hash)) |head| head.layer_depth != count else true;
+        const retention_pressure = count >= host.node.options.max_unpersisted_layers -| 1;
+        if (!durable and layer.layer_depth < 16 and !has_sibling) {
             if (count < delayed_batch_threshold) return;
             // A straight chain can have many descendants above finality.
             // Only the finalized prefix is flushable. Keep that batch short
             // and leave room for the next import before the retention limit.
-            if (layer.layer_depth < 4 and count < host.node.options.max_unpersisted_layers -| 1) {
-                if (db.layers.layers.get(host.node.head_hash)) |head| {
-                    if (head.layer_depth == count) return;
-                }
+            if (layer.layer_depth < 4 and !retention_pressure and !has_branch) {
+                return;
             }
         }
-        if (durable or @import("builtin").single_threaded) {
+        // Flush synchronously on durable checkpoints, side-branch eviction,
+        // retention pressure, or small partial-prefix batches (< 16 layers).
+        // Full 16+ layer epoch flushes run asynchronously off the critical path.
+        if (durable or has_sibling or has_branch or retention_pressure or layer.layer_depth < 16 or @import("builtin").single_threaded) {
             try host.drainBackgroundFlush();
             try db.flushTo(fin.hash, durable);
         } else {
